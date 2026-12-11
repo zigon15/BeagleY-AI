@@ -119,7 +119,7 @@ def confirm_erase(prompt: str) -> bool:
 def main() -> None:
     images = available_images()
     if not images:
-        sys.exit("No built project images. Run make in the project directory first.")
+        sys.exit("No built project images. Run the project's build.py sd first.")
     project = select_label("Which project should be flashed?", list(images))
     image = images[project]
     cards = available_cards(image.stat().st_size)

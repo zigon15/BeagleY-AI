@@ -85,6 +85,29 @@ def prepare_fat_tools() -> None:
     subprocess.run(["dpkg-deb", "--extract", package, SDK_DIR / "mtools"], check=True)
 
 
+def cache_host_packages(directory: str, packages: list[str]) -> None:
+    """Download missing Debian/Ubuntu packages; installation is a separate host operation."""
+    cache = SDK_DIR / directory
+    (cache / "partial").mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["apt-get", "--download-only", "--no-install-recommends", "--no-upgrade", "--no-remove", "--yes",
+         "-o", f"Dir::Cache::archives={cache}", "-o", "Debug::NoLocking=1",
+         "install", *packages],
+        check=True,
+    )
+
+
+def prepare_kernel_build_tools() -> None:
+    cache_host_packages("kernel-build-debs", [
+        "build-essential", "bc", "bison", "flex", "pkg-config", "libssl-dev",
+        "libelf-dev", "kmod", "fakeroot", "xz-utils", "rsync", "fdisk", "e2fsprogs",
+    ])
+
+
+def prepare_network_boot_tools() -> None:
+    cache_host_packages("network-boot-debs", ["tio", "tftpd-hpa", "nfs-kernel-server", "rpcbind"])
+
+
 def prepare_rtos_sdk() -> None:
     """Install the J722S MCU+ component, its build tools and the board DDR profile."""
     release = "ti-processor-sdk-rtos-j722s-evm-11_02_00_10"
@@ -178,6 +201,10 @@ def main() -> None:
                 value=extract_and_install_sdk,
             ),
             questionary.Choice("Prepare BeagleY-AI boot files and SD tools", value=prepare_sd_build_inputs),
+            questionary.Choice("Cache Linux kernel build host tools (Debian/Ubuntu)",
+                               value=prepare_kernel_build_tools),
+            questionary.Choice("Cache manual network boot host tools (Debian/Ubuntu)",
+                               value=prepare_network_boot_tools),
             questionary.Choice("Prepare standalone R5 FreeRTOS and DSP SDK", value=prepare_rtos_sdk),
         ],
     ).unsafe_ask()
