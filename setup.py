@@ -24,9 +24,13 @@ URL = (
 )
 # Published at https://www.ti.com/tool/download/PROCESSOR-SDK-LINUX-AM67A/11.00.00.08
 SHA256 = "4a2d7cd292f185ddab981a813ec972437d69fdf221b30ce89637b955b90870ba"
-BOARD_IMAGE = SDK_DIR / "beagley-ai-edge-ai-11.00.00.08-2025-09-06.img.xz"
-BOARD_IMAGE_URL = f"https://files.beagle.cc/file/beagleboard-public-2021/images/{BOARD_IMAGE.name}"
-BOARD_IMAGE_SHA256 = "15590838f83501a636364199da2f1bf7cda501bbdc918c64beb36f18a92604e6"
+BOOT_RELEASE = "v2025.07-Beagle-11.01.05"
+BOOT_URL = f"https://github.com/beagleboard/u-boot-beagley-ai/releases/download/{BOOT_RELEASE}"
+BOOT_FILES = {
+    "tiboot3.bin": "02a4853aa6730d7f42031b3cc66698444ed1c7b7bbcb3a38815302ef42711efe",
+    "tispl.bin": "9aa2ba21648bed95a3783a33108d106c647c10e16daafeb50d70c205acc3ba47",
+    "u-boot.img": "4901ab69f9e27830f0ac4c2b20b7f22c4ff2f8d82c2af856aef730cbae1d654b",
+}
 
 
 def verified(path: Path, checksum: str) -> bool:
@@ -39,8 +43,8 @@ def download_verified(destination: Path, url: str, checksum: str) -> None:
         print(f"Already verified: {destination}")
         return
 
-    SDK_DIR.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=SDK_DIR) as temp:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as temp:
         partial = Path(temp) / destination.name
         print(f"Downloading {destination.name}...", flush=True)
         subprocess.run(
@@ -61,9 +65,24 @@ def download_and_verify_sdk() -> None:
     INSTALLER.chmod(INSTALLER.stat().st_mode | stat.S_IXUSR)
 
 
-def download_board_image() -> None:
-    """Fetch the BeagleY-AI bootable image that the project SD images extend."""
-    download_verified(BOARD_IMAGE, BOARD_IMAGE_URL, BOARD_IMAGE_SHA256)
+def prepare_sd_build_inputs() -> None:
+    """Fetch BeagleY-AI boot firmware and provide the FAT tools used by project builds."""
+    for name, checksum in BOOT_FILES.items():
+        download_verified(SDK_DIR / "beagley-boot" / name, f"{BOOT_URL}/{name}", checksum)
+
+    prepare_fat_tools()
+
+
+def prepare_fat_tools() -> None:
+    if all(shutil.which(tool) for tool in ("mformat", "mcopy", "mmd")):
+        return
+    package = SDK_DIR / "mtools_4.0.33-1+really4.0.32-1_amd64.deb"
+    download_verified(
+        package,
+        f"https://deb.debian.org/debian/pool/main/m/mtools/{package.name}",
+        "972e0857ff43dbfc4c9255844c97b5d2cb0287720216d04c95b4e7fa483aec99",
+    )
+    subprocess.run(["dpkg-deb", "--extract", package, SDK_DIR / "mtools"], check=True)
 
 
 def extract_and_install_sdk() -> None:
@@ -110,7 +129,7 @@ def main() -> None:
                 "Extract and install the SDK locally (downloads if needed)",
                 value=extract_and_install_sdk,
             ),
-            questionary.Choice("Download the BeagleY-AI base SD image", value=download_board_image),
+            questionary.Choice("Prepare BeagleY-AI boot files and SD tools", value=prepare_sd_build_inputs),
         ],
     ).unsafe_ask()
     if extract_and_install_sdk in stages and download_and_verify_sdk not in stages:

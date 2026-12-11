@@ -85,7 +85,7 @@ def main() -> None:
         if image.is_file() and (ROOT / "projects" / image.parent.name).is_dir()
     ]
     if not images:
-        sys.exit("No built project images. Run make first.")
+        sys.exit("No built project images. Run the project's build.sh first.")
     image = questionary.select("Which project should be flashed?", images).unsafe_ask()
     cards = available_cards(image.stat().st_size)
     if not cards:
