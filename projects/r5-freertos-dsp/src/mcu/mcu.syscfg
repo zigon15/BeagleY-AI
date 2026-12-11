@@ -1,0 +1,12 @@
+// Extend the MCU+ FreeRTOS startup configuration. UART0 is the board debug header.
+debug_log.uartLog.useMcuDomainPeripherals = false;
+debug_log.uartLog.useWakeupDomainPeripherals = false;
+debug_log.uartLog.UART.$assign = "USART0";
+debug_log.uartLog.UART.RXD.$assign = "UART0_RXD";
+debug_log.uartLog.UART.TXD.$assign = "UART0_TXD";
+const sharedPage = mpu_armv7.addInstance();
+sharedPage.$name = "SHARED_DDR";
+sharedPage.baseAddr = 0xb0000000;
+sharedPage.size = 12;  // 4 KiB
+sharedPage.attributes = "NonCached";
+sharedPage.allowExecute = false;

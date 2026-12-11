@@ -1,0 +1,11 @@
+--- mmcsd_v0.c
++++ mmcsd_v0.c
+@@ -1026,3 +1026,8 @@
++        /* The ROM has already read this card. BeagleY-AI needs the SDHCI
++         * card-detect test bits restored after reset (ti,fails-without-test-cd). */
++        CSL_REG8_FINS(&pReg->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_CD_TEST_LEVEL, 1U);
++        CSL_REG8_FINS(&pReg->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_CD_SIG_SEL, 1U);
++
+         /* Wait for card detect */
+         status = MMCSD_halIsCardInserted(attrs->ctrlBaseAddr);
+     }

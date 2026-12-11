@@ -85,6 +85,54 @@ def prepare_fat_tools() -> None:
     subprocess.run(["dpkg-deb", "--extract", package, SDK_DIR / "mtools"], check=True)
 
 
+def prepare_rtos_sdk() -> None:
+    """Install the J722S MCU+ component, its build tools and the board DDR profile."""
+    release = "ti-processor-sdk-rtos-j722s-evm-11_02_00_10"
+    component = Path(release) / "mcu_plus_sdk_j722s_11_02_00_18"
+    if not (SDK_DIR / component / "imports.mak").is_file():
+        archive = SDK_DIR / f"{release}.tar.gz"
+        download_verified(
+            archive,
+            "https://dr-download.ti.com/software-development/software-development-kit-sdk/"
+            f"MD-1bSfTnVt5d/11.02.00.10/{archive.name}",
+            "9d1a3a9836bc3872322cfc3083fce512f53ba149d5275eabeca89371ef827535",
+        )
+        with TemporaryDirectory(dir=SDK_DIR) as temp:
+            subprocess.run(["tar", "-xzf", archive, "-C", temp, component], check=True)
+            (SDK_DIR / release).mkdir(exist_ok=True)
+            (Path(temp) / component).rename(SDK_DIR / component)
+
+    tools = [
+        ("MD-ayxs93eZNN/4.0.4.LTS", "ti_cgt_armllvm_4.0.4.LTS_linux-x64_installer.bin",
+         "98c60ecc259a07a54be6fcc0f55990332f493bfe5dad460c0ba83963f5dcb06f",
+         SDK_DIR, "ti-cgt-armllvm_4.0.4.LTS/bin/tiarmclang"),
+        ("MD-707zYe3Rik/5.0.0.LTS", "ti_cgt_c7000_5.0.0.LTS_linux-x64_installer.bin",
+         "00679f852732ad23cea97e6fa3648d7c2d9aca26c244451e8b07a91c1d20ee7f",
+         SDK_DIR, "ti-cgt-c7000_5.0.0.LTS/bin/cl7x"),
+        ("MD-nsUM6f7Vvb/1.26.2.4477", "sysconfig-1.26.2_4477-setup.run",
+         "9a142af1eabc16dff5105d114163fc2d9cdfb0b213b5139d42f9a80285577e4f",
+         SDK_DIR / "sysconfig_1.26.2", "sysconfig_1.26.2/dist/cli.js"),
+    ]
+    for release_path, file, digest, prefix, executable in tools:
+        if (SDK_DIR / executable).is_file():
+            continue
+        installer = SDK_DIR / file
+        download_verified(
+            installer, "https://dr-download.ti.com/software-development/"
+            f"ide-configuration-compiler-or-debugger/{release_path}/{file}", digest,
+        )
+        installer.chmod(0o700)
+        subprocess.run([installer, "--mode", "unattended", "--prefix", prefix], check=True)
+
+    profile = "k3-am67a-beagley-ddr-lp4.dtsi"
+    download_verified(
+        SDK_DIR / "beagley-boot" / profile,
+        f"https://raw.githubusercontent.com/beagleboard/u-boot/v2025.07-Beagle/arch/arm/dts/{profile}",
+        "109a685aa4c72b50c69eba72323f59954816df348e74bf28b3e9afaa9efb3659",
+    )
+    prepare_fat_tools()
+
+
 def extract_and_install_sdk() -> None:
     """Run TI's self-extracting installer in the repository's versioned SDK directory."""
     complete = INSTALL_DIR / ".setup-complete"
@@ -130,6 +178,7 @@ def main() -> None:
                 value=extract_and_install_sdk,
             ),
             questionary.Choice("Prepare BeagleY-AI boot files and SD tools", value=prepare_sd_build_inputs),
+            questionary.Choice("Prepare standalone R5 FreeRTOS and DSP SDK", value=prepare_rtos_sdk),
         ],
     ).unsafe_ask()
     if extract_and_install_sdk in stages and download_and_verify_sdk not in stages:

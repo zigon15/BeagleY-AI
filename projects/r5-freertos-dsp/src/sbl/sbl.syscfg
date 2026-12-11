@@ -1,0 +1,16 @@
+// BeagleY-AI: Kingston 4 GiB LPDDR4, not the EVM memory configuration.
+ddr1.ddrConfigIncludeFileName = "../board-ddr.h";
+ddr1.sdramIdx = 16;
+ddr1.eccEnableFlag = false;
+
+// Drive the SD card power switch and select 3.3 V for MMC1 standard/high speed.
+const gpio = scripting.addModule("/drivers/gpio/gpio", {}, false);
+for (const [name, pin] of [["SD_IO_3V3", "MMC1_SDWP"], ["SD_POWER", "USB0_DRVVBUS"]]) {
+    const output = gpio.addInstance();
+    output.$name = name;
+    output.useMcuDomainPeripherals = false;
+    output.pinDir = "OUTPUT";
+    output.defaultValue = "1";
+    output.GPIO.$assign = "GPIO1";
+    output.GPIO.gpioPin.$assign = pin;
+}

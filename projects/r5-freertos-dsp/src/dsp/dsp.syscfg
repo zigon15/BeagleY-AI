@@ -1,0 +1,10 @@
+// Only the R5 owns the console. Override the cacheable DDR mapping for the mailbox.
+debug_log.enableUartLog = false;
+const sharedPage = mmu_armv8.addInstance();
+sharedPage.$name = "SHARED_DDR";
+sharedPage.vAddr = 0xb0000000;
+sharedPage.pAddr = 0xb0000000;
+sharedPage.size = 0x1000;
+sharedPage.attribute = "MAIR4";
+sharedPage.privExecute = false;
+sharedPage.userExecute = false;
