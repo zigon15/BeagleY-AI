@@ -1,6 +1,7 @@
 .DELETE_ON_ERROR:
 OUT := $(abspath ../../build/r5-freertos-dsp)
-OBJ := $(OUT)/obj
+OBJ := $(OUT)/work/obj
+SD := $(OUT)/sd
 TOOLS := $(abspath ../../sdk)
 MCU := $(TOOLS)/ti-processor-sdk-rtos-j722s-evm-11_02_00_10/mcu_plus_sdk_j722s_11_02_00_18
 SYSCFG := $(TOOLS)/sysconfig_1.26.2
@@ -25,8 +26,14 @@ SBL_BIN := $(OBJ)/sbl/sbl.bin
 MAILBOX := src/shared/mailbox.h
 export PATH := $(PATH):$(TOOLS)/mtools/usr/bin
 
-.PHONY: all clean
-all: $(OUT)/sd.img $(OUT)/stage/boot $(OUT)/build-info.txt
+.DEFAULT_GOAL := sd
+.PHONY: all sd _image clean
+all: sd
+sd:
+	+flock "$(CURDIR)" $(MAKE) --no-print-directory _image
+
+_image: $(OBJ)/sbl/tiboot3.bin $(OBJ)/app pack-sd.sh
+	bash pack-sd.sh "$(SD)" "$(OBJ)" "$(TOOLS)"
 
 # Reuse TI's core-specific startup, linker scripts, library order and SysConfig
 # generation. All generated files and objects stay in this project's output tree.
@@ -81,8 +88,5 @@ $(OBJ)/app: $(OBJ)/mcu/mcu.rprc $(OBJ)/dsp/dsp.rprc $(DM) Makefile
 		--loadaddr C2000000 --key $(KEY) --keyversion 1.5 --output $@
 	openssl x509 -inform DER -in $@ -noout
 
-$(OUT)/sd.img $(OUT)/stage/boot $(OUT)/build-info.txt &: $(OBJ)/sbl/tiboot3.bin $(OBJ)/app pack-sd.sh Makefile
-	bash pack-sd.sh "$(OUT)" "$(TOOLS)"
-
 clean:
-	rm -rf -- "$(OUT)"
+	flock "$(CURDIR)" rm -rf -- "$(OUT)"

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 out=$1
-tools=$2
+obj=$2
+tools=$3
+mkdir -p "$out"
 work=$(mktemp -d "$out/.pack.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 boot="$work/stage/boot"
 mkdir -p "$boot"
-install -m 0644 "$out/obj/sbl/tiboot3.bin" "$out/obj/app" "$boot/"
+install -m 0644 "$obj/sbl/tiboot3.bin" "$obj/app" "$boot/"
 image="$work/sd.img"
 truncate -s 33M "$image"
 printf 'label: dos\nstart=2048, size=65536, type=e, bootable\n' | sfdisk --quiet "$image"
