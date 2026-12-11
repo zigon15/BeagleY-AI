@@ -27,7 +27,7 @@ mkdir "$new"
 export GIT_OPTIONAL_LOCKS=0
 (
     echo "SDK: $(basename "$SDK")"
-    sha256sum src/linux/defconfig
+    sha256sum src/linux/defconfig src/linux/header-uart.dtsi
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
     cd "$KERNEL"
     git rev-parse HEAD
@@ -51,7 +51,7 @@ kbuild=("$make" -C "$KERNEL" "O=$obj" ARCH=arm64 "CROSS_COMPILE=$CROSS_COMPILE" 
 # mtime if the result is unchanged, allowing Kbuild to reuse existing objects.
 config=$(realpath --relative-to="$KERNEL/arch/arm64/configs" src/linux/defconfig)
 "${kbuild[@]}" "KBUILD_DEFCONFIG=$config" defconfig
-targets=(Image "ti/$DTB")
+targets=(Image)
 if grep -qx 'CONFIG_MODULES=y' "$obj/.config"; then targets+=(modules); fi
 "${kbuild[@]}" "${targets[@]}"
 release=$(cat "$obj/include/config/kernel.release")
@@ -62,7 +62,13 @@ if grep -qx 'CONFIG_MODULES=y' "$obj/.config"; then
     rm -f -- "$modules/$release/build" "$modules/$release/source"
 fi
 tar --numeric-owner --owner=0 --group=0 -cf "$new/modules.tar" -C "$modules" .
-install -m 0644 "$obj/arch/arm64/boot/Image" "$obj/arch/arm64/boot/dts/ti/$DTB" "$new/"
+install -m 0644 "$obj/arch/arm64/boot/Image" "$new/"
+# Compile the SDK board tree with the same console description used by SPL
+# and U-Boot. Keep the SDK source untouched.
+printf '#include "%s.dts"\n#include "header-uart.dtsi"\n' "${DTB%.dtb}" |
+    cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I src/linux \
+        -I "$KERNEL/arch/arm64/boot/dts/ti" -I "$KERNEL/include" - |
+    dtc -q -I dts -O dtb -o "$new/$DTB"
 cp "$obj/.config" "$new/config"
 echo "$release" > "$new/release"
 (cd "$new" && sha256sum "${artifacts[@]}" > SHA256SUMS)

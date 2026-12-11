@@ -24,12 +24,14 @@ URL = (
 )
 # Published at https://www.ti.com/tool/download/PROCESSOR-SDK-LINUX-AM67A/11.00.00.08
 SHA256 = "4a2d7cd292f185ddab981a813ec972437d69fdf221b30ce89637b955b90870ba"
-BOOT_RELEASE = "v2025.07-Beagle-11.01.05"
-BOOT_URL = f"https://github.com/beagleboard/u-boot-beagley-ai/releases/download/{BOOT_RELEASE}"
-BOOT_FILES = {
-    "tiboot3.bin": "02a4853aa6730d7f42031b3cc66698444ed1c7b7bbcb3a38815302ef42711efe",
-    "tispl.bin": "9aa2ba21648bed95a3783a33108d106c647c10e16daafeb50d70c205acc3ba47",
-    "u-boot.img": "4901ab69f9e27830f0ac4c2b20b7f22c4ff2f8d82c2af856aef730cbae1d654b",
+UBOOT_REV = "919ec3cd84f39e6960d1705d4ba7f810bc1067fc"  # v2025.07-Beagle
+FIRMWARE_REV = "33bec0e2ea9a25362c0c8243b2f1ed392dbc5b02"  # 11.01.05
+BOOT_FIRMWARE = {
+    "ti-sysfw/ti-fs-firmware-j722s-hs-cert.bin": "93b712860863682448fd83012736b86648b8efaf623a897fc16ad0d633d836ab",
+    "ti-sysfw/ti-fs-firmware-j722s-hs-enc.bin": "c1d263f2bf847bc0d05a3c70b72365257f01a0877f3e39a9206a0f3402d9b496",
+    "ti-sysfw/ti-fs-firmware-j722s-hs-fs-cert.bin": "a2e30b5b04295d6ba4f140c7f7fe06ba9533a934efdf87c0bfaf8cc87c75f1d4",
+    "ti-sysfw/ti-fs-firmware-j722s-hs-fs-enc.bin": "2accb9ea7f08aa6984900e1ca551a2039064b67adebf55007ff5dcad0340defe",
+    "ti-dm/j722s/ipc_echo_testb_mcu1_0_release_strip.xer5f": "6e253eaaa243ce517c5095efd9d19f22c5be424475ebb7b0b4c7c744b7796ea2",
 }
 
 
@@ -66,10 +68,23 @@ def download_and_verify_sdk() -> None:
 
 
 def prepare_sd_build_inputs() -> None:
-    """Fetch BeagleY-AI boot firmware and provide the FAT tools used by project builds."""
-    for name, checksum in BOOT_FILES.items():
-        download_verified(SDK_DIR / "beagley-boot" / name, f"{BOOT_URL}/{name}", checksum)
-
+    """Fetch the board bootloader source, TI firmware and host-side image tools."""
+    boot = SDK_DIR / "beagley-boot"
+    download_verified(
+        boot / "u-boot-919ec3c.tar.gz", f"https://codeload.github.com/beagleboard/u-boot/tar.gz/{UBOOT_REV}",
+        "d20afd925398afc1eba4bce653a27e304c0a3639c8c445b12d00aaaac0eb7a53",
+    )
+    for name, checksum in BOOT_FIRMWARE.items():
+        download_verified(boot / "ti-firmware" / name,
+                          f"https://raw.githubusercontent.com/beagleboard/ti-linux-firmware/{FIRMWARE_REV}/{name}",
+                          checksum)
+    env = boot / "venv"
+    if not (env / "bin/python").is_file():
+        subprocess.run(["uv", "venv", "--python", "/usr/bin/python3", env], check=True)
+    subprocess.run(["uv", "pip", "install", "--python", env / "bin/python",
+                    "pyelftools==0.32", "cryptography==46.0.7", "pycryptodomex==3.23.0",
+                    "yamllint==1.37.1", "jsonschema==4.25.1", "setuptools==80.9.0",
+                    "swig==4.2.1", "packaging==25.0"], check=True)
     prepare_fat_tools()
 
 
@@ -101,6 +116,7 @@ def prepare_kernel_build_tools() -> None:
     cache_host_packages("kernel-build-debs", [
         "build-essential", "bc", "bison", "flex", "pkg-config", "libssl-dev",
         "libelf-dev", "kmod", "fakeroot", "xz-utils", "rsync", "fdisk", "e2fsprogs",
+        "python3-dev", "libgnutls28-dev", "uuid-dev", "openssl", "device-tree-compiler",
     ])
 
 
@@ -150,7 +166,7 @@ def prepare_rtos_sdk() -> None:
     profile = "k3-am67a-beagley-ddr-lp4.dtsi"
     download_verified(
         SDK_DIR / "beagley-boot" / profile,
-        f"https://raw.githubusercontent.com/beagleboard/u-boot/v2025.07-Beagle/arch/arm/dts/{profile}",
+        f"https://raw.githubusercontent.com/beagleboard/u-boot/{UBOOT_REV}/arch/arm/dts/{profile}",
         "109a685aa4c72b50c69eba72323f59954816df348e74bf28b3e9afaa9efb3659",
     )
     prepare_fat_tools()

@@ -24,7 +24,8 @@ if grep -qx 'CONFIG_MODULES=y' "$kernel/config"; then depmod -b "$root" "$releas
 tar --numeric-owner -cpf "$tmp/work/rootfs.tar" -C "$root" .
 
 rsync -a --chown=0:0 boot/ "$boot/"
-install -m 0644 ../../sdk/beagley-boot/{tiboot3.bin,tispl.bin,u-boot.img} "$kernel/Image" "$kernel/$DTB" "$boot/"
+install -m 0644 "$SPL_R5" "$boot/tiboot3.bin"
+install -m 0644 "$SPL_A53" "$UBOOT" "$kernel/Image" "$kernel/$DTB" "$boot/"
 
 # Preserve the existing 64/128 MiB partitions for the examples; leave space
 # for additional modules or a larger kernel if the project config changes.
@@ -64,7 +65,7 @@ read -r config_digest _ < <(sha256sum "$kernel/config")
     if [[ "$PAYLOAD_CC" != "${CROSS_COMPILE}gcc" ]]; then "$PAYLOAD_CC" --version | sed -n '1p'; fi
 } > "$tmp/build-info.txt"
 cp "$tmp/build-info.txt" "$tmp/sd/build-info.txt"
-echo "BeagleY-AI U-Boot: v2025.07-Beagle-11.01.05" >> "$tmp/sd/build-info.txt"
+echo "BeagleY-AI U-Boot: 919ec3c + MAIN_UART1; TF-A 2.12; OP-TEE 4.5" >> "$tmp/sd/build-info.txt"
 (cd "$tmp/sd" && sha256sum sd.img >> build-info.txt)
 
 outputs=(work/stage work/rootfs.tar sd)

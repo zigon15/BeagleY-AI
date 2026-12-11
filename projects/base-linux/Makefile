@@ -11,6 +11,7 @@ PARTITION_ID := 0xbee10001
 PAYLOAD_CC := $(CROSS_COMPILE)gcc
 SKIP_LINUX ?= 0
 export SDK KERNEL CROSS_COMPILE OUT OBJ DTB PARTITION_ID PAYLOAD_CC
+include bootloader.mk
 
 .PHONY: all sd ethernet package _image _linux clean
 all: sd

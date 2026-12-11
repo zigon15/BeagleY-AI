@@ -1,0 +1,91 @@
+--- a/arch/arm/dts/k3-am67a-beagley-ai-u-boot.dtsi
++++ b/arch/arm/dts/k3-am67a-beagley-ai-u-boot.dtsi
+@@ -7,10 +7,10 @@
+  */
+ 
+ #include "k3-binman.dtsi"
++#include "header-uart.dtsi"
+ 
+ / {
+ 	chosen {
+-		stdout-path = "serial2:115200n8";
+ 		tick-timer = &main_timer0;
+ 	};
+ };
+--- a/board/beagle/beagley-ai/beagley-ai.env
++++ b/board/beagle/beagley-ai/beagley-ai.env
+@@ -7,8 +7,8 @@
+ #endif
+ 
+ name_kern=Image
+-console=ttyS2,115200n8
+-args_all=setenv optargs ${optargs} earlycon=ns16550a,mmio32,0x02800000
++console=ttyS1,115200n8
++args_all=setenv optargs ${optargs} earlycon=ns16550a,mmio32,0x02810000
+ 	${mtdparts}
+ run_kern=booti ${loadaddr} ${rd_spec} ${fdtaddr}
+ set_led_state_fail_load=led led-0 off
+--- a/arch/arm/mach-k3/r5/j722s/dev-data.c
++++ b/arch/arm/mach-k3/r5/j722s/dev-data.c
+@@ -50,6 +50,7 @@
+ 	PSC_DEV(36, &soc_lpsc_list[7]),
+ 	PSC_DEV(102, &soc_lpsc_list[7]),
+ 	PSC_DEV(146, &soc_lpsc_list[7]),
++	PSC_DEV(152, &soc_lpsc_list[7]),
+ 	PSC_DEV(166, &soc_lpsc_list[8]),
+ 	PSC_DEV(135, &soc_lpsc_list[9]),
+ 	PSC_DEV(170, &soc_lpsc_list[10]),
+--- a/arch/arm/mach-k3/r5/j722s/clk-data.c
++++ b/arch/arm/mach-k3/r5/j722s/clk-data.c
+@@ -125,6 +125,10 @@
+ 
+ static const char * const main_usart0_fclk_sel_out0_parents[] = {
+ 	"usart_programmable_clock_divider_out0",
++	"hsdiv4_16fft_main_1_hsdivout1_clk",
++};
++static const char * const main_usart1_fclk_sel_out0_parents[] = {
++	"usart_programmable_clock_divider_out1",
+ 	"hsdiv4_16fft_main_1_hsdivout1_clk",
+ };
+ 
+@@ -200,10 +204,12 @@
+ 	CLK_MUX("main_ospi_ref_clk_sel_out0", main_ospi_ref_clk_sel_out0_parents, 2, 0x108500, 0, 1, 0),
+ 	CLK_MUX("main_timerclkn_sel_out0", main_timerclkn_sel_out0_parents, 16, 0x1081b0, 0, 4, 0),
+ 	CLK_DIV_DEFFREQ("usart_programmable_clock_divider_out0", "hsdiv4_16fft_main_1_hsdivout0_clk", 0x108240, 0, 2, 0, 0, 48000000),
++	CLK_DIV_DEFFREQ("usart_programmable_clock_divider_out1", "hsdiv4_16fft_main_1_hsdivout0_clk", 0x108244, 0, 2, 0, 0, 48000000),
+ 	CLK_MUX("wkup_clkout_sel_out0", wkup_clkout_sel_out0_parents, 8, 0x43008020, 0, 3, 0),
+ 	CLK_MUX("wkup_clkout_sel_io_out0", wkup_clkout_sel_io_out0_parents, 2, 0x43008020, 24, 1, 0),
+ 	CLK_MUX("wkup_clksel_out0", wkup_clksel_out0_parents, 2, 0x43008010, 0, 1, 0),
+ 	CLK_MUX("main_usart0_fclk_sel_out0", main_usart0_fclk_sel_out0_parents, 2, 0x108280, 0, 1, 0),
++	CLK_MUX("main_usart1_fclk_sel_out0", main_usart1_fclk_sel_out0_parents, 2, 0x108284, 0, 1, 0),
+ 	CLK_DIV("sam62_pll_ctrl_wrap_main_0_chip_div24_clk_clk", "sam62_pll_ctrl_wrap_main_0_sysclkout_clk", 0x41011c, 0, 5, 0, 0),
+ 	CLK_DIV("sam62_pll_ctrl_wrap_mcu_0_chip_div24_clk_clk", "sam62_pll_ctrl_wrap_mcu_0_sysclkout_clk", 0x402011c, 0, 5, 0, 0),
+ };
+@@ -273,6 +279,10 @@
+ 	DEV_CLK(146, 1, "usart_programmable_clock_divider_out0"),
+ 	DEV_CLK(146, 2, "hsdiv4_16fft_main_1_hsdivout1_clk"),
+ 	DEV_CLK(146, 5, "sam62_pll_ctrl_wrap_main_0_chip_div1_clk_clk"),
++	DEV_CLK(152, 0, "main_usart1_fclk_sel_out0"),
++	DEV_CLK(152, 1, "usart_programmable_clock_divider_out1"),
++	DEV_CLK(152, 2, "hsdiv4_16fft_main_1_hsdivout1_clk"),
++	DEV_CLK(152, 5, "sam62_pll_ctrl_wrap_main_0_chip_div1_clk_clk"),
+ 	DEV_CLK(157, 54, "clkout0_ctrl_out0"),
+ 	DEV_CLK(157, 55, "hsdiv4_16fft_main_2_hsdivout1_clk"),
+ 	DEV_CLK(157, 56, "hsdiv4_16fft_main_2_hsdivout1_clk"),
+--- a/arch/arm/mach-k3/j722s/j722s_init.c
++++ b/arch/arm/mach-k3/j722s/j722s_init.c
+@@ -141,6 +141,14 @@
+ 			printf("Failed to initialize clk-k3!\n");
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_TARGET_J722S_R5_BEAGLEY_AI)) {
++		/* Latch the UART1 divider programmed by clk-k3 before using it. */
++		void __iomem *clkdiv = (void __iomem *)(CTRL_MMR0_BASE + 0x8244);
++
++		setbits_le32(clkdiv, BIT(16));
++		clrbits_le32(clkdiv, BIT(16));
++	}
++
+ 	preloader_console_init();
+ 
+ 	if (IS_ENABLED(CONFIG_CPU_V7R)) {

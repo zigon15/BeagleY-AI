@@ -11,6 +11,7 @@ PARTITION_ID := 0xbee10002
 PAYLOAD_CC := $(SDK)/k3r5-devkit/sysroots/x86_64-arago-linux/usr/bin/arm-oe-eabi/arm-oe-eabi-gcc
 SKIP_LINUX ?= 0
 export SDK KERNEL CROSS_COMPILE OUT OBJ DTB PARTITION_ID PAYLOAD_CC
+include bootloader.mk
 
 .PHONY: all sd ethernet package _image _linux clean
 all: sd
