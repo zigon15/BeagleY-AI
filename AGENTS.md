@@ -9,15 +9,15 @@ Give each setup stage its own named function in `setup.py`.
 
 ## Project layout: `projects/<name>/`
 
-- Each project owns its `Makefile`. Executable `build.sh` and `clean.sh` invoke that Makefile's default target and `clean` target, respectively. Keep SD packaging in `pack-sd.sh`. Share downloaded dependencies through `sdk/`; do not use a root Makefile or a shared base disk image.
+- Each project owns its `Makefile`, executable `build.py` and packaging scripts. Always repackage SD; `ethernet` also produces a network bundle. Linux projects own `src/linux/defconfig` and build against read-only SDK sources. `--skip-linux` may reuse only a verified kernel build from that project. `r5-freertos-dsp` supports only SD. `clean.sh` invokes `make clean`. Keep SD packaging in `pack-sd.sh`. Share downloaded dependencies through `sdk/`; do not use a root Makefile or a shared base disk image.
 - Keep source, linker scripts, and SysConfig inputs in `src/`. For `r5-freertos-dsp`, use `src/{sbl,mcu,dsp,shared}/` and put board-specific generators and patches in `board/`.
 - `overlay/` mirrors Linux `/`: `overlay/etc/example.conf` installs as `/etc/example.conf`. `boot/` mirrors the FAT partition root: `boot/extlinux/extlinux.conf` installs as `/extlinux/extlinux.conf` there. Omit `overlay/` for RTOS-only projects and `boot/` when all boot files are generated.
 
 ## Build layout: `build/<name>/`
 
-- Write all generated files under the repository-root `build/<name>/`, using the exact project directory name. Keep unstripped binaries, linker maps, generated configuration, and intermediates in `obj/`, grouped by core or boot stage for multicore projects.
-- On repackaging, assemble fresh `stage/boot/` (FAT contents) and, for Linux, `stage/rootfs/` (complete root filesystem). Install compiled payloads directly at their target paths and copy in the corresponding source trees (`boot/` and `overlay/`). Retain staging after success so the packaged contents can be inspected.
-- Publish the flashable image as `sd.img` beside `build-info.txt` (Git revision and dirty status, SDK and toolchain versions, image SHA-256). `flash.py` discovers `build/<name>/sd.img`; `clean.sh` removes only `build/<name>/`.
+- Write generated files under the repository-root `build/<name>/`, using the exact project directory name. Keep debug files and intermediates in `work/obj/`, grouped by core or boot stage for multicore projects.
+- Retain FAT contents in `sd/stage/boot/` and, for Linux, the prepared root in `work/stage/rootfs/`. Prepare a fresh root once per build, with the project kernel's modules, payload and `overlay/`. Make the SD root and Ethernet archive from the same fakeroot staging tree; retain `work/rootfs.tar`. Keep Kbuild objects in `work/obj/linux/` and the checked kernel set in `work/linux/`.
+- Publish `sd/sd.img` or `ethernet/{rootfs.tar,tftp/Image,tftp/k3-am67a-beagley-ai.dtb}`, with a `build-info.txt` in the target directory (Git revision and dirty status, SDK and toolchain versions, artifact SHA-256). `flash.py` prefers `sd/sd.img` to legacy `sd.img`. `clean.sh` removes only `build/<name>/`.
 
 ## Git commits
 
