@@ -23,6 +23,7 @@ int main(void)
     require(Bootloader_socOpenFirewalls() == SystemP_SUCCESS);
     System_init();
     Drivers_open();
+    DebugP_log("BeagleY-AI: loading RTOS firmware from SD\r\n");
     require(Board_driversOpen() == SystemP_SUCCESS);
 
     FF_FILE *file = ff_fopen("/sd0/app", "rb");
@@ -55,8 +56,14 @@ int main(void)
     require(Bootloader_isCorePresent(loader, dm));
     info.cpuInfo[dm].clkHz = Bootloader_socCpuGetClkDefault(dm);
     require(Bootloader_loadSelfCpu(loader, &info.cpuInfo[dm]) == SystemP_SUCCESS);
-    for (unsigned i = 0; i < 2; ++i)
-        require(Bootloader_runCpu(loader, &info.cpuInfo[cores[i]]) == SystemP_SUCCESS);
+    require(Bootloader_runCpu(loader, &info.cpuInfo[CSL_CORE_ID_C75SS0_0]) == SystemP_SUCCESS);
+    /* Finish transmitting before FreeRTOS takes over the same UART. */
+    UART_flushTxFifo(gUartHandle[CONFIG_HEADER_UART]);
+    Drivers_uartClose();
+    if (Bootloader_runCpu(loader, &info.cpuInfo[CSL_CORE_ID_MCU_R5FSS0_0]) != SystemP_SUCCESS) {
+        Drivers_uartOpen();
+        require(0);
+    }
 
     Bootloader_close(loader);
     Board_driversClose();

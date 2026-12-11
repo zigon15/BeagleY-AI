@@ -1,9 +1,10 @@
-// Extend the MCU+ FreeRTOS startup configuration. UART0 is the board debug header.
+// MAIN_UART1: HAT physical pin 8 TX, pin 10 RX.
+debug_log.uartLog.$name = "CONFIG_HEADER_UART";
 debug_log.uartLog.useMcuDomainPeripherals = false;
 debug_log.uartLog.useWakeupDomainPeripherals = false;
-debug_log.uartLog.UART.$assign = "USART0";
-debug_log.uartLog.UART.RXD.$assign = "UART0_RXD";
-debug_log.uartLog.UART.TXD.$assign = "UART0_TXD";
+debug_log.uartLog.UART.$assign = "USART1";
+debug_log.uartLog.UART.RXD.$assign = "MCASP0_AFSR";
+debug_log.uartLog.UART.TXD.$assign = "MCASP0_ACLKR";
 const sharedPage = mpu_armv7.addInstance();
 sharedPage.$name = "SHARED_DDR";
 sharedPage.baseAddr = 0xb0000000;
