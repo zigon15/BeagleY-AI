@@ -1,0 +1,15 @@
+#!/bin/sh
+# Linux owns the console. remoteproc numbers depend on probe order.
+for attempt in $(seq 1 20); do
+    for core in /sys/class/remoteproc/remoteproc*; do
+        [ -r "$core/name" ] && [ "$(cat "$core/name")" = "79000000.r5f" ] || continue
+        trace="/sys/kernel/debug/remoteproc/${core##*/}/trace0"
+        if [ -r "$trace" ] && IFS= read -r message < "$trace"; then
+            printf '%s\n' "$message"
+            exit 0
+        fi
+    done
+    sleep 1
+done
+echo "MCU R5F trace not available" >&2
+exit 1
