@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run --script
+#!/usr/bin/python3 -I
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["questionary==2.1.1"]
@@ -15,7 +15,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-import questionary
+try:
+    import questionary
+except ModuleNotFoundError as error:
+    if error.name != "questionary":
+        raise
+    questionary = None
 
 ROOT = Path(__file__).resolve().parent
 
@@ -78,32 +83,67 @@ def flash(image: Path, card: Card) -> None:
     print("Write complete.")
 
 
+def available_images() -> dict[str, Path]:
+    images = {}
+    for project in sorted((ROOT / "projects").iterdir()):
+        if project.is_dir():
+            directory = ROOT / "build" / project.name
+            for image in (directory / "sd/sd.img", directory / "sd.img"):
+                if image.is_file():
+                    images[project.name] = image
+                    break
+    return images
+
+
+def select_label(prompt: str, labels: list[str]) -> str:
+    if questionary is not None:
+        return questionary.select(prompt, choices=labels).unsafe_ask()
+
+    print(prompt)
+    numbered = {str(index): label for index, label in enumerate(labels, start=1)}
+    for number, label in numbered.items():
+        print(f"  {number}. {label}")
+    while True:
+        number = input("Selection: ").strip()
+        if number in numbered:
+            return numbered[number]
+        print(f"Enter a number from 1 to {len(labels)}.")
+
+
+def confirm_erase(prompt: str) -> bool:
+    if questionary is not None:
+        return questionary.confirm(prompt, default=False).unsafe_ask()
+    return input(f"{prompt} [y/N] ").strip().lower() in {"y", "yes"}
+
+
 def main() -> None:
-    images = [
-        questionary.Choice(image.parent.name, value=image)
-        for image in sorted((ROOT / "build").glob("*/sd.img"))
-        if image.is_file() and (ROOT / "projects" / image.parent.name).is_dir()
-    ]
+    images = available_images()
     if not images:
-        sys.exit("No built project images. Run the project's build.sh first.")
-    image = questionary.select("Which project should be flashed?", images).unsafe_ask()
+        sys.exit("No built project images. Run make in the project directory first.")
+    project = select_label("Which project should be flashed?", list(images))
+    image = images[project]
     cards = available_cards(image.stat().st_size)
     if not cards:
         sys.exit("No writable, unmounted SD card large enough for this image was found.")
-    card = questionary.select(
-        "Which SD device?", [questionary.Choice(c.label, value=c) for c in cards]
-    ).unsafe_ask()
-    confirmation = f"Erase {card.label} and write {image.parent.name}?"
-    if questionary.confirm(confirmation, default=False).unsafe_ask():
+    by_label = {card.label: card for card in cards}
+    card = by_label[select_label("Which SD device?", list(by_label))]
+    confirmation = f"Erase {card.label} and write {project}?"
+    if confirm_erase(confirmation):
         flash(image, card)
 
 
 if __name__ == "__main__":
     try:
+        # Keep the usual Questionary UI for a user with uv. Under sudo the
+        # system interpreter can run the entire flasher without user packages.
+        if questionary is None and os.geteuid() != 0 and shutil.which("uv"):
+            os.execvp("uv", ["uv", "run", "--script", __file__, *sys.argv[1:]])
         main()
     except KeyboardInterrupt:
         sys.exit(130)
-    except PermissionError:
-        sys.exit("Write access to the SD device is required. Run with permission to write that device.")
+    except PermissionError as error:
+        if os.geteuid() == 0:
+            sys.exit(str(error))
+        sys.exit("Write access to the SD device is required. Run sudo ./flash.py.")
     except (OSError, EOFError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
