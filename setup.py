@@ -122,6 +122,9 @@ def prepare_kernel_build_tools() -> None:
 
 def prepare_network_boot_tools() -> None:
     cache_host_packages("network-boot-debs", ["tio", "tftpd-hpa", "nfs-kernel-server", "rpcbind"])
+    # Populate uv's script environment without starting the host or any service.
+    subprocess.run(["uv", "run", "--script", SDK_DIR.parent / "netboot.py", "--help"],
+                   stdout=subprocess.DEVNULL, check=True)
 
 
 def prepare_rtos_sdk() -> None:
@@ -219,7 +222,7 @@ def main() -> None:
             questionary.Choice("Prepare BeagleY-AI boot files and SD tools", value=prepare_sd_build_inputs),
             questionary.Choice("Cache Linux kernel build host tools (Debian/Ubuntu)",
                                value=prepare_kernel_build_tools),
-            questionary.Choice("Cache manual network boot host tools (Debian/Ubuntu)",
+            questionary.Choice("Cache network boot host tools (Debian/Ubuntu)",
                                value=prepare_network_boot_tools),
             questionary.Choice("Prepare standalone R5 FreeRTOS and DSP SDK", value=prepare_rtos_sdk),
         ],

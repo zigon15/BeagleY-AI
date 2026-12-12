@@ -1,0 +1,9 @@
+[Unit]
+Description=Reboot the BeagleY-AI when the netboot host ends this session
+
+[Service]
+# Read through NFS on each poll; inotify cannot see changes made on the host.
+ExecStart=/bin/sh -c 'until read -r request < /.beagley-netboot-reboot && [ "$$request" = reboot ]; do sleep 1; done; exec systemctl --no-block reboot'
+
+[Install]
+WantedBy=multi-user.target
