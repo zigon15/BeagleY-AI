@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ethernet=$1
 export PATH="$PATH:$(realpath ../../sdk)/mtools/usr/bin"
+# Give unchanged staging trees the same on-disk identity on every repack.
+export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1735689600
+root_uuid="${PARTITION_ID#0x}-0000-4000-8000-000000000002"
 kernel="$OUT/work/linux"
 release=$(cat "$kernel/release")
 tmp=$(mktemp -d "$OUT/.package.XXXXXX")
@@ -21,7 +23,6 @@ install -D -m 0644 "$OBJ/mcu-r5.elf" "$root/usr/lib/firmware/j722s-mcu-r5f0_0-fw
 rsync -a --chown=0:0 --exclude='/.gitkeep' overlay/ "$root/"
 chmod "$root_mode" "$root"
 if grep -qx 'CONFIG_MODULES=y' "$kernel/config"; then depmod -b "$root" "$release"; fi
-tar --numeric-owner -cpf "$tmp/work/rootfs.tar" -C "$root" .
 
 rsync -a --chown=0:0 boot/ "$boot/"
 install -m 0644 "$SPL_R5" "$boot/tiboot3.bin"
@@ -44,13 +45,14 @@ start=2048, size=$((boot_mib * 2048)), type=c, bootable
 start=$(((1 + boot_mib) * 2048)), size=$((root_mib * 2048)), type=83
 MBR
 fat="$image@@1048576"
-mformat -i "$fat" -T "$((boot_mib * 2048))" -H 2048 -F -v BOOT ::
+mformat -i "$fat" -T "$((boot_mib * 2048))" -H 2048 -F -N "$PARTITION_ID" -v BOOT ::
 mcopy -i "$fat" "$boot/tiboot3.bin" ::
 shopt -s dotglob
 for entry in "$boot"/*; do
-    [[ $entry == "$boot/tiboot3.bin" ]] || mcopy -sm -i "$fat" "$entry" ::
+    [[ $entry == "$boot/tiboot3.bin" ]] || mcopy -s -i "$fat" "$entry" ::
 done
-mkfs.ext4 -q -F -b 4096 -L rootfs -E "offset=$(((1 + boot_mib) * 1048576))" \
+E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH mkfs.ext4 -q -F -b 4096 -L rootfs -U "$root_uuid" \
+    -E "offset=$(((1 + boot_mib) * 1048576)),hash_seed=$root_uuid,lazy_itable_init=0,lazy_journal_init=0" \
     -d "$root" "$image" "$((root_mib * 256))"
 
 state=clean
@@ -63,24 +65,12 @@ read -r config_digest _ < <(sha256sum "$kernel/config")
     echo "Linux config SHA-256: $config_digest"
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
     if [[ "$PAYLOAD_CC" != "${CROSS_COMPILE}gcc" ]]; then "$PAYLOAD_CC" --version | sed -n '1p'; fi
-} > "$tmp/build-info.txt"
-cp "$tmp/build-info.txt" "$tmp/sd/build-info.txt"
-echo "BeagleY-AI U-Boot: 919ec3c + MAIN_UART1; TF-A 2.12; OP-TEE 4.5" >> "$tmp/sd/build-info.txt"
-(cd "$tmp/sd" && sha256sum sd.img >> build-info.txt)
+    echo "BeagleY-AI U-Boot: 919ec3c + MAIN_UART1; TF-A 2.12; OP-TEE 4.5"
+    (cd "$tmp/sd" && sha256sum sd.img)
+} > "$tmp/sd/build-info.txt"
 
-outputs=(work/stage work/rootfs.tar sd)
-if [[ $ethernet == 1 ]]; then
-    net="$tmp/ethernet"
-    mkdir -p "$net/tftp"
-    cp "$kernel/Image" "$kernel/$DTB" "$net/tftp/"
-    cp --reflink=auto "$tmp/work/rootfs.tar" "$net/"
-    cp "$tmp/build-info.txt" "$net/build-info.txt"
-    (cd "$net" && sha256sum rootfs.tar tftp/Image "tftp/$DTB" >> build-info.txt)
-    outputs+=(ethernet)
-fi
-
-# Everything is complete before replacing any previous output. The Makefile
-# holds the project lock. Restore the old set if a rename fails.
+# Publish under the project lock; restore the old set if any rename fails.
+outputs=(work/stage sd)
 mkdir -p "$tmp/old/work"
 rollback() {
     local path

@@ -15,40 +15,25 @@ import questionary
 def main() -> None:
     project = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=f"Build {project.name} and repackage its SD image")
-    parser.add_argument("targets", nargs="*", metavar="TARGET",
-                        help="sd, ethernet (also builds SD), or netboot-sd (bootloader only)")
+    parser.add_argument("target", nargs="?", choices=["sd"], help="build SD without prompting")
     parser.add_argument("--skip-linux", action="store_true", help="reuse this project's last matching kernel build")
     parser.add_argument("-j", "--jobs", nargs="?", const="", metavar="N", help="parallel Make jobs")
     argv = sys.argv[1:]
     # Don't let argparse consume a target as the optional argument to bare -j.
     for index, arg in enumerate(argv[:-1]):
-        if arg in ("-j", "--jobs") and argv[index + 1] in ("sd", "ethernet", "netboot-sd"):
+        if arg in ("-j", "--jobs") and argv[index + 1] == "sd":
             argv[index] = "--jobs="
-    args = parser.parse_intermixed_args(argv)
-    for target in args.targets:
-        if target not in ("sd", "ethernet", "netboot-sd"):
-            parser.error(f"unknown target '{target}'; supported: sd, ethernet, netboot-sd")
+    args = parser.parse_args(argv)
     if args.jobs and (not args.jobs.isdecimal() or int(args.jobs) < 1):
         parser.error("-j requires a positive number of jobs")
 
-    jobs = [] if args.jobs is None else [f"-j{args.jobs}"]
-    if "netboot-sd" in args.targets:
-        if args.targets != ["netboot-sd"]:
-            parser.error("use netboot-sd alone for a bootloader-only SD image")
-        os.execvp("make", ["make", "-C", str(project), *jobs, "netboot-sd"])
-
-    ethernet = "ethernet" in args.targets
     skip_linux = args.skip_linux
-    if not args.targets and not skip_linux:
-        options = questionary.checkbox(
-            f"{project.name}: always build the payload and repackage rootfs and SD.",
-            choices=[questionary.Choice("Build the project Linux kernel and modules", value="linux", checked=True),
-                     questionary.Choice("Also package Ethernet boot files", value="ethernet")],
+    if args.target is None and not skip_linux:
+        skip_linux = not questionary.confirm(
+            f"{project.name}: build the Linux kernel and modules before packaging SD?", default=True
         ).unsafe_ask()
-        skip_linux = "linux" not in options
-        ethernet = "ethernet" in options
-    target = "ethernet" if ethernet else "sd"
-    os.execvp("make", ["make", "-C", str(project), *jobs, target, f"SKIP_LINUX={int(skip_linux)}"])
+    jobs = [] if args.jobs is None else [f"-j{args.jobs}"]
+    os.execvp("make", ["make", "-C", str(project), *jobs, "sd", f"SKIP_LINUX={int(skip_linux)}"])
 
 
 if __name__ == "__main__":

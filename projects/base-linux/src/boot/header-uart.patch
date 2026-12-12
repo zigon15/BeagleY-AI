@@ -25,6 +25,11 @@
  	${mtdparts}
  run_kern=booti ${loadaddr} ${rd_spec} ${fdtaddr}
  set_led_state_fail_load=led led-0 off
+@@ -17,3 +17,3 @@
+ boot_targets=mmc1
+-bootmeths=script extlinux efi pxe
++bootmeths=script extlinux efi
+ boot=mmc
 --- a/arch/arm/mach-k3/r5/j722s/dev-data.c
 +++ b/arch/arm/mach-k3/r5/j722s/dev-data.c
 @@ -50,6 +50,7 @@

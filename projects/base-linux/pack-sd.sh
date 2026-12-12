@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ethernet=$1
 export PATH="$PATH:$(realpath ../../sdk)/mtools/usr/bin"
+# Give unchanged staging trees the same on-disk identity on every repack.
+export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1735689600
+root_uuid="${PARTITION_ID#0x}-0000-4000-8000-000000000002"
 tmp=$(mktemp -d "$OUT/.package.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 root="$tmp/work/stage/rootfs"
@@ -15,11 +17,11 @@ install_boot_firmware() {
 
 fill_boot_partition() {
     local fat="$1@@1048576" boot_mib=$2 entry
-    mformat -i "$fat" -T "$((boot_mib * 2048))" -H 2048 -F -v BOOT ::
+    mformat -i "$fat" -T "$((boot_mib * 2048))" -H 2048 -F -N "$PARTITION_ID" -v BOOT ::
     mcopy -i "$fat" "$boot/tiboot3.bin" ::
     shopt -s dotglob
     for entry in "$boot"/*; do
-        [[ $entry == "$boot/tiboot3.bin" ]] || mcopy -sm -i "$fat" "$entry" ::
+        [[ $entry == "$boot/tiboot3.bin" ]] || mcopy -s -i "$fat" "$entry" ::
     done
 }
 
@@ -46,33 +48,6 @@ publish_outputs() {
     trap 'rm -rf -- "$tmp"' EXIT
 }
 
-if [[ $1 == netboot-sd ]]; then
-    install_boot_firmware
-    install -m 0644 src/netboot/uEnv.txt "$boot/"
-    # Pair this bootstrap with the host without assuming the board's IP.
-    key="$OUT/work/netboot.key"
-    token=$(cat "$key")
-    [[ $token =~ ^[0-9a-f]{32}$ ]] || { echo "Invalid $key" >&2; exit 1; }
-    printf 'netboot_key=%s\n' "$token" >> "$boot/uEnv.txt"
-    image="$tmp/sd/sd.img"
-    truncate -s 65M "$image"
-    printf 'label: dos\nlabel-id: 0xbee16701\nstart=2048, size=131072, type=c, bootable\n' | sfdisk --quiet "$image"
-    fill_boot_partition "$image" 64
-    state=clean
-    if [[ -n $(git status --porcelain) ]]; then state=dirty; fi
-    {
-        echo "Git: $(git rev-parse HEAD) ($state)"
-        echo "Ethernet bootstrap: BeagleY-AI HS-FS; U-Boot 919ec3c + MAIN_UART1; TF-A 2.12; OP-TEE 4.5"
-        echo "Processor SDK Linux AM67A: 11.00.00.08"
-        "${CROSS_COMPILE}gcc" --version | sed -n '1p'
-        (cd "$tmp/sd" && sha256sum sd.img)
-    } > "$tmp/sd/build-info.txt"
-    mv "$tmp/sd" "$tmp/netboot-sd"
-    publish_outputs netboot-sd
-    echo "Packaged $OUT/netboot-sd/sd.img (Ethernet bootstrap)"
-    exit 0
-fi
-
 kernel="$OUT/work/linux"
 release=$(cat "$kernel/release")
 mkdir -p "$root"
@@ -88,7 +63,6 @@ install -m 0755 "$OBJ/beagley-hello" "$root/usr/bin/beagley-hello"
 rsync -a --chown=0:0 --exclude='/.gitkeep' overlay/ "$root/"
 chmod "$root_mode" "$root"
 if grep -qx 'CONFIG_MODULES=y' "$kernel/config"; then depmod -b "$root" "$release"; fi
-tar --numeric-owner -cpf "$tmp/work/rootfs.tar" -C "$root" .
 
 rsync -a --chown=0:0 boot/ "$boot/"
 install_boot_firmware
@@ -111,7 +85,8 @@ start=2048, size=$((boot_mib * 2048)), type=c, bootable
 start=$(((1 + boot_mib) * 2048)), size=$((root_mib * 2048)), type=83
 MBR
 fill_boot_partition "$image" "$boot_mib"
-mkfs.ext4 -q -F -b 4096 -L rootfs -E "offset=$(((1 + boot_mib) * 1048576))" \
+E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH mkfs.ext4 -q -F -b 4096 -L rootfs -U "$root_uuid" \
+    -E "offset=$(((1 + boot_mib) * 1048576)),hash_seed=$root_uuid,lazy_itable_init=0,lazy_journal_init=0" \
     -d "$root" "$image" "$((root_mib * 256))"
 
 state=clean
@@ -124,21 +99,9 @@ read -r config_digest _ < <(sha256sum "$kernel/config")
     echo "Linux config SHA-256: $config_digest"
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
     if [[ "$PAYLOAD_CC" != "${CROSS_COMPILE}gcc" ]]; then "$PAYLOAD_CC" --version | sed -n '1p'; fi
-} > "$tmp/build-info.txt"
-cp "$tmp/build-info.txt" "$tmp/sd/build-info.txt"
-echo "BeagleY-AI U-Boot: 919ec3c + MAIN_UART1; TF-A 2.12; OP-TEE 4.5" >> "$tmp/sd/build-info.txt"
-(cd "$tmp/sd" && sha256sum sd.img >> build-info.txt)
+    echo "BeagleY-AI U-Boot: 919ec3c + MAIN_UART1; TF-A 2.12; OP-TEE 4.5"
+    (cd "$tmp/sd" && sha256sum sd.img)
+} > "$tmp/sd/build-info.txt"
 
-outputs=(work/stage work/rootfs.tar sd)
-if [[ $ethernet == 1 ]]; then
-    net="$tmp/ethernet"
-    mkdir -p "$net/tftp"
-    cp "$kernel/Image" "$kernel/$DTB" "$net/tftp/"
-    cp --reflink=auto "$tmp/work/rootfs.tar" "$net/"
-    cp "$tmp/build-info.txt" "$net/build-info.txt"
-    (cd "$net" && sha256sum rootfs.tar tftp/Image "tftp/$DTB" >> build-info.txt)
-    outputs+=(ethernet)
-fi
-
-publish_outputs "${outputs[@]}"
+publish_outputs work/stage sd
 echo "Packaged $OUT/sd/sd.img (Linux $release)"

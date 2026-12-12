@@ -13,30 +13,13 @@ SKIP_LINUX ?= 0
 export SDK KERNEL CROSS_COMPILE OUT OBJ DTB PARTITION_ID PAYLOAD_CC
 include bootloader.mk
 
-.PHONY: all sd ethernet netboot-sd package _image _linux _netboot-sd clean
+.PHONY: all sd _image _linux clean
 all: sd
-sd ethernet: package
-# Serialize the whole build (including kernel cache publication) against clean
-# and other invocations. sd + ethernet share one parallel prerequisite graph.
-package:
-	+flock "$(CURDIR)" $(MAKE) --no-print-directory _image WITH_ETHERNET=$(if $(filter ethernet,$(MAKECMDGOALS)),1,0)
+sd:
+	+flock "$(CURDIR)" $(MAKE) --no-print-directory _image
 
-_image: _linux $(OBJ)/beagley-hello _netboot-sd
-	fakeroot -- bash pack-sd.sh "$(WITH_ETHERNET)"
-
-# One bootstrap card can start any hosted Linux project. This target also
-# works from clean without compiling a kernel or extracting a rootfs.
-netboot-sd:
-	+flock "$(CURDIR)" $(MAKE) --no-print-directory _netboot-sd
-
-NETBOOT_SD := $(OUT)/netboot-sd
-_netboot-sd: $(NETBOOT_SD)/sd.img $(NETBOOT_SD)/build-info.txt $(NETBOOT_SD)/stage/boot
-$(OUT)/work/netboot.key:
-	@mkdir -p "$(@D)"
-	@umask 077; openssl rand -hex 16 > "$@.tmp" && mv "$@.tmp" "$@"
-
-$(NETBOOT_SD)/sd.img $(NETBOOT_SD)/build-info.txt $(NETBOOT_SD)/stage/boot &: $(SPL_R5) $(SPL_A53) $(UBOOT) $(OUT)/work/netboot.key src/netboot/uEnv.txt pack-sd.sh Makefile
-	bash pack-sd.sh netboot-sd
+_image: _linux $(OBJ)/beagley-hello
+	fakeroot -- bash pack-sd.sh
 
 _linux: | $(OBJ)
 	+bash build-linux.sh "$(MAKE)" "$(SKIP_LINUX)"

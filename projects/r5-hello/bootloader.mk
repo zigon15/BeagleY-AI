@@ -41,6 +41,8 @@ $(SPL_R5): $(UBOOT_SRC)/.prepared $(SYSFW)
 
 $(SPL_A53) $(UBOOT) &: $(UBOOT_SRC)/.prepared $(BL31) $(TEE) $(DM_FW)
 	PATH="$(BOOT_PATH)" $(MAKE) -C "$(UBOOT_SRC)" O="$(@D)" CROSS_COMPILE="$(CROSS_COMPILE)" am67a_beagley_ai_a53_defconfig
+	$(UBOOT_SRC)/scripts/config --file "$(@D)/.config" --disable CMD_NET --disable BOOTDEV_ETH
+	PATH="$(BOOT_PATH)" $(MAKE) -C "$(UBOOT_SRC)" O="$(@D)" CROSS_COMPILE="$(CROSS_COMPILE)" olddefconfig
 	PATH="$(BOOT_PATH)" $(MAKE) -C "$(UBOOT_SRC)" O="$(@D)" CROSS_COMPILE="$(CROSS_COMPILE)" BINMAN_INDIRS="$(FW)" \
 		CC="$(CROSS_COMPILE)gcc --sysroot=$(ROOTS)/aarch64-oe-linux" BL31="$(BL31)" TEE="$(TEE)"
 	test -s "$(SPL_A53)" && test -s "$(UBOOT)"

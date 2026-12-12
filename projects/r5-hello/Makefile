@@ -13,14 +13,13 @@ SKIP_LINUX ?= 0
 export SDK KERNEL CROSS_COMPILE OUT OBJ DTB PARTITION_ID PAYLOAD_CC
 include bootloader.mk
 
-.PHONY: all sd ethernet package _image _linux clean
+.PHONY: all sd _image _linux clean
 all: sd
-sd ethernet: package
-package:
-	+flock "$(CURDIR)" $(MAKE) --no-print-directory _image WITH_ETHERNET=$(if $(filter ethernet,$(MAKECMDGOALS)),1,0)
+sd:
+	+flock "$(CURDIR)" $(MAKE) --no-print-directory _image
 
 _image: _linux $(OBJ)/mcu-r5.elf $(OBJ)/mcu-r5.map
-	fakeroot -- bash pack-sd.sh "$(WITH_ETHERNET)"
+	fakeroot -- bash pack-sd.sh
 
 _linux: | $(OBJ)
 	+bash build-linux.sh "$(MAKE)" "$(SKIP_LINUX)"
