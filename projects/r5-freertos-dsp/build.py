@@ -11,6 +11,8 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser(description="Build FreeRTOS + DSP firmware and repackage the standalone SD image.")
 parser.add_argument("target", choices=["sd"], nargs="?", default="sd")
+parser.add_argument("--sd-mhz", type=int, choices=(25, 50, 100, 200),
+                    help="SD clock ceiling; the loader verifies the mode and falls back on failure")
 parser.add_argument("-j", "--jobs", nargs="?", const="", metavar="N", help="parallel Make jobs")
 argv = sys.argv[1:]
 for index, arg in enumerate(argv[:-1]):
@@ -20,4 +22,5 @@ args = parser.parse_args(argv)
 if args.jobs and (not args.jobs.isdecimal() or int(args.jobs) < 1):
     parser.error("-j requires a positive number of jobs")
 jobs = [] if args.jobs is None else [f"-j{args.jobs}"]
-os.execvp("make", ["make", "-C", str(Path(__file__).resolve().parent), *jobs, "sd"])
+speed = [f"SD_MHZ={args.sd_mhz}"] if args.sd_mhz else []
+os.execvp("make", ["make", "-C", str(Path(__file__).resolve().parent), *jobs, *speed, "sd"])

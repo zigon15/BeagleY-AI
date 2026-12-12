@@ -1,0 +1,11 @@
+--- uart_v0.c
++++ uart_v0.c
+@@ -1961,5 +1961,7 @@
+                 else
+                 {
+-                    UART_intrDisable(attrs->baseAddr, UART_INTR_THR);
++                    /* DebugP TX owns THR when no SDK write is active. */
++                    extern void consoleTxRefill(uint32_t base);
++                    consoleTxRefill(attrs->baseAddr);
+                 }
+             }

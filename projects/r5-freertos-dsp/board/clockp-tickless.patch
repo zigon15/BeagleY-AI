@@ -1,0 +1,30 @@
+--- ClockP_freertos.c
++++ ClockP_freertos.c
+@@ -51,5 +51,16 @@
+ {
+     void vPortTimerTickHandler(void);
+-
++
++    /* A level IRQ already consumed by the sleep handler is not another tick. */
++    if (!TimerP_isOverflowed(gClockCtrl.timerBaseAddr))
++        return;
++#if defined(BUILD_C75X)
++    /* IDLE needs live event delivery. The sleep path owns this interval. */
++    if (ticklessTimerInterrupt()) {
++        ClockP_timerClearOverflowInt(gClockCtrl.timerBaseAddr);
++        return;
++    }
++#endif
++
+     /* increment the systick counter */
+     gClockCtrl.ticks = gClockCtrl.ticks + 1U;
+@@ -268,7 +279,7 @@
+ /*
+- *  Get the current time in microseconds.
++ *  Initial clock until this core has verified the GTC across idle.
+  */
+-uint64_t ClockP_getTimeUsec(void)
++uint64_t ClockP_getPeriodicTimeUsec(void)
+ {
+     uint64_t ts = 0U;
+     volatile uint32_t timerCount;

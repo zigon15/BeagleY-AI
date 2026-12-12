@@ -4,35 +4,75 @@
 #include "ti_board_open_close.h"
 #include <drivers/bootloader.h>
 #include <kernel/dpl/CacheP.h>
+#include <kernel/dpl/ClockP.h>
+#include "console.h"
+#include "header-uart.h"
+#include "gtc_time.h"
 #include "mailbox.h"
+#include "sd_boot.h"
 
 /* Must match the signing address and the SBL linker script's APPIMAGE region. */
 static uint8_t image[4 * 1024 * 1024] __attribute__((aligned(128), section(".bss.filebuf")));
+static struct boot_timing timing;  /* SRAM until DDR is ready */
+static DDR_Params *pendingDDR;
+/* The J722S SDK exports these two stages of Bootloader_socCpuPowerOnReset. */
+int32_t Bootloader_socCpuPowerOnResetC7x(uint32_t cpuId, uintptr_t entry, uint32_t initRam);
+void Bootloader_socInitC7xL2Sram(uint32_t cpuId);
+
+void Sbl_authDone(void)
+{
+    timing.authenticated = gtcCount();
+}
+
+static void halt(void)
+{
+    Sbl_sdRestore();
+    consoleFlush();
+    for (;;) {}
+}
 
 static void require(int success, const char *stage)
 {
     if (!success) {
-        DebugP_log("RTOS boot failed: %s\r\n", stage);
-        UART_flushTxFifo(gUartHandle[CONFIG_HEADER_UART]);
-        for (;;) {}
+        DebugP_log("-{E} RTOS boot failed: %s\r\n-COMPLETE\r\n\r\n", stage);
+        halt();
     }
 }
 
-/* SysConfig calls this after Drivers_uartInit and before DDR or SD access. */
+/* Keep UART, UDMA and the card's initialization buffers in WKUP SRAM.
+ * Defer DDR until ACMD41 has started the card's power-up sequence. */
 int32_t Sbl_initDDR(DDR_Params *params)
 {
+    timing.uartStartUs = ClockP_getTimeUsec();
+    configureHeaderUart();
     Drivers_uartOpen();
     if (!gUartHandle[CONFIG_HEADER_UART])
         for (;;) {}
-    DebugP_log("BeagleY-AI RTOS: loading firmware from SD\r\n");
-    DebugP_log("LPDDR4: %u Hz, %u handshakes\r\n", (uint32_t)params->clk1Freq, params->fshcount);
+    consoleInit();
+    timing.uartReadyUs = ClockP_getTimeUsec();
+    DebugP_log("\r\n\r\n----- STARTUP r5-freertos-dsp -----\r\n"
+               "@INFO Loading BeagleY-AI RTOS firmware from SD:\r\n"
+               "-{I} LPDDR4: %u Hz, %u handshakes\r\n", (uint32_t)params->clk1Freq, params->fshcount);
+    pendingDDR = params;
+    return SystemP_SUCCESS;
+}
+
+void Sbl_trainDDR(void)
+{
+    DDR_Params *params = pendingDDR;
+    if (!params)
+        return;
+    pendingDDR = NULL;
+    timing.ddrStart = gtcCount();
     require(DDR_init(params) == SystemP_SUCCESS && DDR_isInitDone(), "DDR init");
+    timing.ddrDone = gtcCount();
     uint64_t rate;
     if (Sciclient_pmGetModuleClkFreq(TISCI_DEV_DDR32SS0, TISCI_DEV_DDR32SS0_DDRSS_DDR_PLL_CLK,
-                                    &rate, SystemP_WAIT_FOREVER) == SystemP_SUCCESS)
-        DebugP_log("DDR clock readback: %u Hz\r\n", (uint32_t)rate);
-    else
-        DebugP_log("DDR clock readback unavailable\r\n");
+                                    &rate, SystemP_WAIT_FOREVER) == SystemP_SUCCESS) {
+        timing.ddrHz = (uint32_t)rate;
+        DebugP_log("-{I} DDR clock readback: %u Hz\r\n", (uint32_t)rate);
+    } else
+        DebugP_log("-{W} DDR clock readback unavailable\r\n");
     /* Exercise external memory rather than just reading back the R5 cache. */
     volatile uint8_t *probe = image;
     for (unsigned i = 0; i < 512; ++i)
@@ -40,8 +80,107 @@ int32_t Sbl_initDDR(DDR_Params *params)
     CacheP_wbInv(image, 512, CacheP_TYPE_ALLD);
     for (unsigned i = 0; i < 512; ++i)
         require(probe[i] == (uint8_t)(i ^ (i >> 8) ^ 0xa5U), "DDR readback");
-    DebugP_log("DDR: OK\r\n");
-    return SystemP_SUCCESS;
+    DebugP_log("-{I} DDR: OK\r\n");
+    timing.ddrCheck = gtcCount();
+}
+
+/* Drivers_udmaOpen() is empty on this SDK. The work runs in System_init. */
+int32_t Sbl_initUdma(Udma_DrvHandle handle, const Udma_InitPrms *params)
+{
+    timing.dmaStartUs = ClockP_getTimeUsec();
+    int32_t status = Udma_init(handle, params);
+    timing.dmaReadyUs = ClockP_getTimeUsec();
+    return status;
+}
+
+/* While CMD11 holds the SD clock gated, prepare the DSP in reset. This is
+ * independent of the image; no code is copied or run until authentication. */
+void Sbl_prepareDsp(void)
+{
+    if (timing.ramReady)
+        return;
+    uint32_t dsp = CSL_CORE_ID_C75SS0_0;
+    timing.prepareStart = gtcCount();
+    require(Bootloader_socCpuRequest(dsp) == SystemP_SUCCESS, "request C75");
+    timing.requested = gtcCount();
+    require(Bootloader_socCpuSetClock(dsp, Bootloader_socCpuGetClkDefault(dsp)) == SystemP_SUCCESS, "C75 clock");
+    timing.clocked = gtcCount();
+    require(Bootloader_socCpuPowerOnResetC7x(dsp, 0, 0) == SystemP_SUCCESS, "C75 power/reset");
+    timing.powered = gtcCount();
+    Bootloader_socInitC7xL2Sram(dsp);
+    timing.ramReady = gtcCount();
+}
+
+static void closeCard(void)
+{
+    Drivers_mmcsdClose();
+    if (Sbl_sdPowerDown()) {
+        Sbl_sdRestore();
+        ClockP_usleep(5000);
+    }
+}
+
+static bool openCard(unsigned ceiling)
+{
+    /* Compare the MBR at both speeds before trusting FAT or the app. The
+     * aligned image buffer is still scratch space here. CMD6 uses PIO. */
+    Sbl_sdBegin(ceiling);
+    MMCSD_Config *card = MMCSD_open(CONFIG_MMCSD0, &gMmcsdParams[CONFIG_MMCSD0]);
+    gMmcsdHandle[CONFIG_MMCSD0] = card;
+    if (!card)
+        return false;
+    require(!pendingDDR && DDR_isInitDone(), "DDR during MMC1 open");
+    if (!timing.sdReady)
+        timing.sdOpen = gtcCount();
+    timing.sdTap = 0;
+    require(MMCSD_getBlockSize(card) == 512, "MMC1 sector size");
+    if (MMCSD_read(card, image, 0, 1) != SystemP_SUCCESS)
+        return false;
+    CacheP_inv(image, 512, CacheP_TYPE_ALLD);
+    if (image[510] != 0x55 || image[511] != 0xaa)
+        return false;
+    uint32_t dma = card->object->enableDma;
+    card->object->enableDma = false;
+    timing.sdMHz = Sbl_sdSelect(card, &timing.sdTap);
+    card->object->enableDma = dma;
+    if (!timing.sdMHz)
+        return false;
+    if (timing.sdMHz == 25)
+        return true;
+    memset(image + 512, 0, 512);
+    if (MMCSD_read(card, image + 512, 0, 1) != SystemP_SUCCESS)
+        return false;
+    CacheP_inv(image + 512, 512, CacheP_TYPE_ALLD);
+    return !memcmp(image, image + 512, 512);
+}
+
+static bool readApp(void)
+{
+    Drivers_ffOpen();
+    if (!gFFDisks[FF_PARTITION_SD0].pxIOManager ||
+        !FF_Mounted(gFFDisks[FF_PARTITION_SD0].pxIOManager))
+        return false;
+    timing.mounted = gtcCount();
+    FF_FILE *file = ff_fopen("/sd0/app", "rb");
+    if (!file)
+        return false;
+    size_t size = ff_filelength(file);
+    require(size > 0 && size <= sizeof(image), "app size");
+    timing.imageBytes = size;
+    timing.fileOpen = gtcCount();
+    /* Let even the last long line drain concurrently with the SD transfer. */
+    MMCSD_Config *card = gMmcsdHandle[CONFIG_MMCSD0];
+    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)card->attrs->ctrlBaseAddr;
+    timing.sdWidth = CSL_REG8_FEXT(&regs->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_DATA_WIDTH) ? 4 : 1;
+    timing.sdDma = card->object->enableDma;
+    DebugP_log("-{I} Loading /sd0/app (%u bytes) at %u MHz\r\n"
+               "-{I} Targets: C75SS0 and WKUP R5F application + device manager\r\n",
+               (unsigned)size, (unsigned)timing.sdMHz);
+    timing.readStart = gtcCount();
+    size_t bytes = ff_fread(image, 1, size, file);
+    timing.readEnd = gtcCount();
+    ff_fclose(file);
+    return bytes == size;
 }
 
 int main(void)
@@ -50,21 +189,36 @@ int main(void)
         Bootloader_socOpenFirewalls() != SystemP_SUCCESS)
         for (;;) {}
     System_init();
-    /* UART is already open. SysConfig mounts the first partition as /sd0. */
-    Drivers_mmcsdOpen();
-    require(gMmcsdHandle[CONFIG_MMCSD0] != NULL, "MMC1 open");
-    Drivers_udmaOpen();
-    Drivers_ffOpen();
-    require(FF_Mounted(gFFDisks[FF_PARTITION_SD0].pxIOManager), "FAT mount");
-    require(Board_driversOpen() == SystemP_SUCCESS, "board drivers");
+    /* Pair WKUP_TIMER0 with the newly enabled GTC. Their epochs differ. */
+    timing.gtcHz = gtcFrequency();
+    timing.initUs = ClockP_getTimeUsec();
+    timing.initCount = gtcCount();
 
-    FF_FILE *file = ff_fopen("/sd0/app", "rb");
-    require(file != NULL, "open /sd0/app");
-    size_t size = ff_filelength(file);
-    require(size > 0 && size <= sizeof(image), "app size");
-    DebugP_log("Loading /sd0/app (%u bytes)\r\n", (unsigned)size);
-    require(ff_fread(image, 1, size, file) == size, "read app");
-    ff_fclose(file);
+    unsigned ceiling = SD_MAX_MHZ;
+    while (!openCard(ceiling)) {
+        closeCard();
+        require(ceiling > 25, "MMC1 open and verification");
+        DebugP_log("-{W} MMC1 setup failed; retrying at up to %u MHz\r\n", ceiling / 2);
+        ceiling /= 2;
+    }
+    timing.sdReady = gtcCount();
+    Drivers_udmaOpen();
+    require(Board_driversOpen() == SystemP_SUCCESS, "board drivers");
+    timing.dmaOpen = gtcCount();
+    timing.mountStart = timing.dmaOpen;
+    while (!readApp()) {
+        require(timing.sdMHz > 25, "mount or read /sd0/app");
+        ceiling = timing.sdMHz > 50 ? 50 : 25;
+        DebugP_log("-{W} SD read failed, retrying at up to %u MHz\r\n", ceiling);
+        Drivers_ffClose();
+        closeCard();
+        if (!openCard(ceiling)) {
+            closeCard();
+            require(ceiling != 25 && openCard(25), "SD fallback");
+        }
+        timing.mountStart = gtcCount();
+    }
+    Sbl_sdPowerDown();
 
     Bootloader_Params params;
     Bootloader_Params_init(&params);
@@ -74,35 +228,55 @@ int main(void)
     ((Bootloader_Config *)loader)->scratchMemPtr = image;
     Bootloader_BootImageInfo info;
     Bootloader_BootImageInfo_init(&info);
+    timing.parseStart = gtcCount();
     require(Bootloader_parseMultiCoreAppImage(loader, &info) == SystemP_SUCCESS, "parse app");
+    timing.parsed = gtcCount();
 
-    memset((void *)MAILBOX_ADDRESS, 0, sizeof(struct mailbox));
-    CacheP_wbInv((void *)MAILBOX_ADDRESS, sizeof(struct mailbox), CacheP_TYPE_ALLD);
-    const uint32_t cores[] = {CSL_CORE_ID_MCU_R5FSS0_0, CSL_CORE_ID_C75SS0_0};
-    for (unsigned i = 0; i < 2; ++i) {
-        uint32_t id = cores[i];
-        require(Bootloader_isCorePresent(loader, id), "missing application core");
-        info.cpuInfo[id].clkHz = Bootloader_socCpuGetClkDefault(id);
-        require(Bootloader_loadCpu(loader, &info.cpuInfo[id]) == SystemP_SUCCESS, "load application core");
-    }
+    /* Never request, clock or release the MCU R5F. Drop any inherited device
+     * vote without shutting down the MCU domain used for warm resets. */
+    require(!Bootloader_isCorePresent(loader, CSL_CORE_ID_MCU_R5FSS0_0), "unexpected MCU image");
+    if (Sciclient_pmSetModuleState(TISCI_DEV_MCU_R5FSS0_CORE0, TISCI_MSG_VALUE_DEVICE_SW_STATE_AUTO_OFF,
+                                   TISCI_MSG_FLAG_AOP, SystemP_WAIT_FOREVER) != SystemP_SUCCESS)
+        DebugP_log("-{W} Could not release MCU R5F power vote\r\n");
+    uint32_t dsp = CSL_CORE_ID_C75SS0_0;
+    require(Bootloader_isCorePresent(loader, dsp), "missing DSP");
     uint32_t dm = CSL_CORE_ID_WKUP_R5FSS0_0;
     require(Bootloader_isCorePresent(loader, dm), "missing device manager");
+    Sbl_prepareDsp();
+    info.cpuInfo[dsp].clkHz = Bootloader_socCpuGetClkDefault(dsp);
+    timing.copyStart = gtcCount();
+    require(Bootloader_rprcImageLoad(loader, &info.cpuInfo[dsp]) == SystemP_SUCCESS, "load DSP");
+    timing.dspLoaded = gtcCount();
+    memset((void *)MAILBOX_ADDRESS, 0, sizeof(struct mailbox));
+    timing.launchCount = gtcCount();
+    CacheP_wbInv((void *)MAILBOX_ADDRESS, sizeof(struct mailbox), CacheP_TYPE_ALLD);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    timing.cacheDone = gtcCount();
+    require(Bootloader_runCpu(loader, &info.cpuInfo[dsp]) == SystemP_SUCCESS, "start DSP");
+    timing.dspReleased = gtcCount();
+    Sbl_sdRestore();
+    timing.sdRestored = gtcCount();
+    /* C75 now boots concurrently with the load of the disjoint WKUP image. */
     info.cpuInfo[dm].clkHz = Bootloader_socCpuGetClkDefault(dm);
     require(Bootloader_loadSelfCpu(loader, &info.cpuInfo[dm]) == SystemP_SUCCESS, "load device manager");
-    DebugP_log("Starting C75SS0 and MCU R5F; handing WKUP R5F to the device manager\r\n");
-    require(Bootloader_runCpu(loader, &info.cpuInfo[CSL_CORE_ID_C75SS0_0]) == SystemP_SUCCESS, "start DSP");
+    timing.dmLoaded = gtcCount();
     /* Finish transmitting before FreeRTOS takes over the same UART. */
-    UART_flushTxFifo(gUartHandle[CONFIG_HEADER_UART]);
+    DebugP_log("-COMPLETE\r\n\r\n");
+    timing.flushStart = gtcCount();
+    consoleFlush();
+    timing.flushed = gtcCount();
+    timing.blockedUs = consoleBlockedUs();
     Drivers_uartClose();
-    if (Bootloader_runCpu(loader, &info.cpuInfo[CSL_CORE_ID_MCU_R5FSS0_0]) != SystemP_SUCCESS) {
-        Drivers_uartOpen();
-        require(0, "start MCU R5F");
-    }
-
     Bootloader_close(loader);
     Board_driversClose();
     Drivers_close();
+    /* The signed image is in DDR; only release the SD controller, not DDR. */
+    (void)SOC_moduleClockEnable(TISCI_DEV_MMCSD1, 0);
+    timing.handoff = gtcCount();
+    *BOOT_TIMING = timing;
+    CacheP_wbInv((void *)BOOT_TIMING, sizeof(timing), CacheP_TYPE_ALLD);
+    __asm__ volatile ("dsb sy" ::: "memory");
     Dpl_deinit();
-    Bootloader_JumpSelfCpu();  /* Transfer WKUP R5 to TI's device manager. */
+    Bootloader_JumpSelfCpu();  /* Same R5, now running SCI Server and the application. */
     return 0;
 }

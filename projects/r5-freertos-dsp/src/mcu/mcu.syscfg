@@ -1,5 +1,11 @@
 // MAIN_UART1: HAT physical pin 8 TX, pin 10 RX.
+debug_log.enableCssLog = false;
 debug_log.uartLog.$name = "CONFIG_HEADER_UART";
+debug_log.uartLog.intrEnable = "ENABLE";
+debug_log.uartLog.txTrigLvl = "32";
+debug_log.uartLog.rxTrigLvl = "1";
+debug_log.uartLog.readMode = "CALLBACK";
+debug_log.uartLog.readCallbackFxn = "task_Uart_RxDone";
 debug_log.uartLog.useMcuDomainPeripherals = false;
 debug_log.uartLog.useWakeupDomainPeripherals = false;
 debug_log.uartLog.UART.$assign = "USART1";
@@ -11,3 +17,11 @@ sharedPage.baseAddr = 0xb0000000;
 sharedPage.size = 12;  // 4 KiB
 sharedPage.attributes = "NonCached";
 sharedPage.allowExecute = false;
+
+const ipc = scripting.addModule("/drivers/ipc/ipc");
+ipc.enableLinuxIpc = false;
+ipc.vringAllocationPDK = false;
+ipc.mcu_r5fss0_0 = "NONE";
+ipc.main_r5fss0_0 = "NONE";
+ipc.c75ss1_0 = "NONE";
+ipc.c75ss0_0 = "notify";

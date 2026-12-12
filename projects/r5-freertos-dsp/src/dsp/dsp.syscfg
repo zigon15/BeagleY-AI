@@ -1,10 +1,35 @@
-// Only the R5 owns the console. Override the cacheable DDR mapping for the mailbox.
+// @cliArgs --device "J722S_TDA4VEN_TDA4AEN_AM67" --package "AMW" --part "Default" --context "c75ss0-0" --product "J722-FREERTOS-SDK@11.02.00"
+const debug_log = scripting.addModule("/kernel/dpl/debug_log");
 debug_log.enableUartLog = false;
-const sharedPage = mmu_armv8.addInstance();
-sharedPage.$name = "SHARED_DDR";
-sharedPage.vAddr = 0xb0000000;
-sharedPage.pAddr = 0xb0000000;
-sharedPage.size = 0x1000;
-sharedPage.attribute = "MAIR4";
-sharedPage.privExecute = false;
-sharedPage.userExecute = false;
+debug_log.enableCssLog = false;
+
+// Use aligned blocks instead of mapping 2 GiB of DDR and splitting it into
+// hundreds of descriptors for the CCS console and shared mailbox overrides.
+const mmu = scripting.addModule("/kernel/dpl/mmu_armv8", {}, false);
+for (const [name, base, size, attr] of [
+    ["MAIN_REGISTERS", 0, 0x40000000, "MAIR0"],
+    ["WKUP_REGISTERS", 0x40000000, 0x24000000, "MAIR0"],
+    ["CLEC_DRU", 0x7c200000, 0x400000, "MAIR0"],
+    ["LOCAL_L2", 0x7e000000, 0x200000, "MAIR4"],
+    ["C75_DDR", 0xa3000000, 0x1000000, "MAIR7"],
+    ["SHARED_DDR", 0xb0000000, 0x1000, "MAIR4"],
+]) {
+    const region = mmu.addInstance();
+    region.$name = name;
+    region.vAddr = base;
+    region.pAddr = base;
+    region.size = size;
+    region.attribute = attr;
+    region.privExecute = attr === "MAIR7";
+    region.userExecute = attr === "MAIR7";
+    if (attr === "MAIR0")
+        region.accessPermissions = "Privilege RW, User RW";
+}
+
+const ipc = scripting.addModule("/drivers/ipc/ipc");
+ipc.enableLinuxIpc = false;
+ipc.vringAllocationPDK = false;
+ipc.wkup_r5fss0_0 = "notify";
+ipc.main_r5fss0_0 = "NONE";
+ipc.c75ss1_0 = "NONE";
+ipc.mcu_r5fss0_0 = "NONE";

@@ -1,5 +1,7 @@
 // MAIN_UART1: HAT physical pin 8 TX, pin 10 RX.
 debug_log.uartLog.$name = "CONFIG_HEADER_UART";
+debug_log.uartLog.intrEnable = "ENABLE";
+debug_log.uartLog.txTrigLvl = "32";
 debug_log.uartLog.useWakeupDomainPeripherals = false;
 debug_log.uartLog.useMcuDomainPeripherals = false;
 debug_log.uartLog.UART.$assign = "USART1";
@@ -11,7 +13,7 @@ ddr1.ddrConfigIncludeFileName = "../board-ddr.h";
 ddr1.sdramIdx = 16;
 ddr1.eccEnableFlag = false;
 
-// Drive the SD card power switch and select 3.3 V for MMC1 standard/high speed.
+// Start MMC1 at 3.3 V. Only an accepted CMD11 may select 1.8 V signalling.
 const gpio = scripting.addModule("/drivers/gpio/gpio", {}, false);
 for (const [name, pin] of [["SD_IO_3V3", "MMC1_SDWP"], ["SD_POWER", "USB0_DRVVBUS"]]) {
     const output = gpio.addInstance();

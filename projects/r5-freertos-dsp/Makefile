@@ -10,22 +10,40 @@ TI_FLAGS := MCU_PLUS_SDK_PATH=$(MCU) TOOLS_PATH=$(TOOLS) SYSCFG_PATH=$(SYSCFG) \
 BOOT_TOOLS := $(MCU)/tools/boot
 SIGN := $(BOOT_TOOLS)/signing
 KEY := $(SIGN)/app_degenerateKey.pem
-DM := $(MCU)/tools/sysfw/sciserver_binary/j722s/sciclient_get_version.release.rprc
-HELLO := $(MCU)/examples/hello_world/j722s-evm
-R5 := $(HELLO)/mcu-r5fss0-0_freertos
-C75 := $(HELLO)/c75ss0-0_freertos
+R5 := $(MCU)/examples/drivers/sciclient/sciclient_get_version/j722s-evm/wkup-r5fss0-0_freertos
+SERVER := $(MCU)/source/drivers/device_manager/sciserver
+SERVER_MK := makefile.j722s.wkup-r5f.ti-arm-clang
+C75 := $(MCU)/examples/hello_world/j722s-evm/c75ss0-0_freertos
 SBL := $(MCU)/examples/drivers/boot/sbl_sd/j722s-evm/wkup-r5fss0-0_nortos
 DDR := $(TOOLS)/beagley-boot/k3-am67a-beagley-ddr-lp4.dtsi
 DDR_DRIVER := $(MCU)/source/drivers/ddr/v1/ddr.c
 DDR_REGS := $(MCU)/source/drivers/ddr/v1/soc/j722s/board_ddrReginit.h
 MMC := $(MCU)/source/drivers/mmcsd/v0/mmcsd_v0.c
+UART := $(MCU)/source/drivers/uart/v0/uart_v0.c
+RPRC := $(MCU)/source/drivers/bootloader/bootloader_rprc.c
 FW := $(MCU)/source/drivers/sciclient/soc/j722s
 BOARDCFG := $(MCU)/source/drivers/sciclient/sciclient_default_boardcfg/j722s
 NODE := $(SYSCFG)/nodejs/node
-R5_ELF := $(OBJ)/mcu/mcu.out
+R5_ELF := $(OBJ)/wkup/wkup.out
+KERNEL := $(MCU)/source/kernel/freertos
+R5_LIB := $(OBJ)/wkup/freertos/freertos.j722s.r5f.ti-arm-clang.release.lib
+DSP_LIB := $(OBJ)/dsp/freertos/freertos.j722s.c75x.ti-c7000.release.lib
+SERVER_LIB := $(OBJ)/wkup/sciserver/sciserver.j722s.wkup-r5f.ti-arm-clang.release.lib
+SMALL_PRINTF := -DPRINTF_DISABLE_SUPPORT_FLOAT -DPRINTF_DISABLE_SUPPORT_EXPONENTIAL
+R5_CFLAGS := -Oz -I$(abspath src/mcu) -I$(abspath src/shared)
+DSP_CFLAGS := --c99 -Dxdc_target_name__=C71 --opt_level=3 --opt_for_speed=0 -DBUILD_C75X \
+	-I$(abspath src/dsp) -I$(abspath src/shared)
+R5_RTOS := src/mcu/application.h src/mcu/rtosprint.h src/mcu/task_Monitor.h src/mcu/task_Monitor.c \
+	src/mcu/boot_profile.h src/mcu/boot_profile.c \
+	src/mcu/task_Uart.h src/mcu/task_Uart.c src/mcu/hardware.c src/mcu/hardware.h
 DSP_ELF := $(OBJ)/dsp/dsp.out
 SBL_BIN := $(OBJ)/sbl/sbl.bin
-MAILBOX := src/shared/mailbox.h
+SD_MHZ ?= 200
+APP_SHARED := src/shared/mailbox.h src/shared/gtc_time.h src/shared/dsp_notify.h src/shared/tickless.c
+R5_SHARED := src/shared/mailbox.h src/shared/gtc_time.h src/shared/console.c src/shared/console.h ../../src/header-uart.h
+# Only redirect SysConfig's putchar_ hook. DebugP still serializes complete reports.
+CONSOLE_FLAGS := --eval='ti_dpl_config.obj: firmware.mk' \
+	--eval='ti_dpl_config.obj: private DEFINES += -DDebugP_uartLogWriterPutChar=consolePutChar'
 export PATH := $(PATH):$(TOOLS)/mtools/usr/bin
 
 .DEFAULT_GOAL := sd
@@ -37,41 +55,107 @@ sd:
 _image: $(OBJ)/sbl/tiboot3.bin $(OBJ)/app pack-sd.sh
 	bash pack-sd.sh "$(OUT)" "$(OBJ)" "$(TOOLS)"
 
-# Reuse TI's core-specific startup, linker scripts, library order and SysConfig
-# generation. All generated files and objects stay in this project's output tree.
-$(R5_ELF): src/mcu/main.c $(MAILBOX) src/mcu/mcu.syscfg $(R5)/main.c $(R5)/example.syscfg $(R5)/ti-arm-clang/linker.cmd $(R5)/ti-arm-clang/makefile Makefile
+# TI's archive omits the tickless scheduler paths. Use the same configuration
+# for the kernel, DPL and application, with all outputs outside the SDK.
+$(R5_LIB): KERNEL_MK := makefile.j722s.r5f.ti-arm-clang
+$(R5_LIB): KERNEL_FLAGS := CFLAGS_release='$(R5_CFLAGS) $(SMALL_PRINTF)'
+$(R5_LIB): $(KERNEL)/makefile.j722s.r5f.ti-arm-clang $(KERNEL)/config/j722s/r5f/FreeRTOSConfig.h src/mcu/FreeRTOSConfig.h
+$(DSP_LIB): KERNEL_MK := makefile.j722s.c75x.ti-c7000
+# C75's idle hook is strong. Keep it out of the scheduler's path; the
+# project hook handles short sleeps and the port handles longer sleeps.
+$(DSP_LIB): KERNEL_FLAGS := CFLAGS_release='$(DSP_CFLAGS) $(SMALL_PRINTF) --symdebug:none' \
+	--eval='vpath CycleCounterP_c75.c $(dir $(DSP_LIB))' \
+	--eval='MmuP_c75.obj: private CFLAGS += --opt_for_speed=5' \
+	--eval='port.obj: private DEFINES += -DvApplicationIdleHook=tiPeriodicIdleHook'
+$(dir $(DSP_LIB))CycleCounterP_c75.c: $(KERNEL)/../nortos/dpl/c75/CycleCounterP_c75.c Makefile
+	mkdir -p $(@D)
+	# Runtime accounting uses the GTC. Drop TI's unused million-NOP TSC calibration.
+	sed 's/^#define C7X_ENABLE_TSC_CALIBRATION (1)/#define C7X_ENABLE_TSC_CALIBRATION (0)/' $< > $@
+	grep -q '^#define C7X_ENABLE_TSC_CALIBRATION (0)' $@
+$(DSP_LIB): $(KERNEL)/makefile.j722s.c75x.ti-c7000 $(KERNEL)/config/j722s/c75x/FreeRTOSConfig.h src/dsp/FreeRTOSConfig.h $(dir $(DSP_LIB))CycleCounterP_c75.c
+$(R5_LIB) $(DSP_LIB): $(KERNEL)/FreeRTOS-Kernel/tasks.c $(KERNEL)/dpl/common/ClockP_freertos.c \
+		src/shared/freertos_tasks_c_additions.h src/shared/tickless.h board/clockp-tickless.patch Makefile
+	mkdir -p $(@D)
+	tr -d '\r' < $(KERNEL)/dpl/common/ClockP_freertos.c > $(@D)/ClockP_freertos.c
+	patch -s --fuzz=0 $(@D)/ClockP_freertos.c < board/clockp-tickless.patch
+	# SDK makefiles do not track flag changes in their dependency files.
+	rm -rf -- $(@D)/obj
+	rm -f $@
+	$(MAKE) -C $(KERNEL) -f $(KERNEL_MK) $(TI_FLAGS) $(KERNEL_FLAGS) \
+		--eval='vpath ClockP_freertos.c $(@D)' OBJDIR=$(@D)/obj/ LIBDIR=$(@D) all
+
+$(SERVER_LIB): $(SERVER)/$(SERVER_MK) $(wildcard $(SERVER)/*.c $(SERVER)/j722s/*.c) Makefile
+	$(MAKE) -C $(SERVER) -f $(SERVER_MK) $(TI_FLAGS) ENABLE_DM_TRACE=no \
+		OBJDIR=$(@D)/obj/ LIBDIR=$(@D) all
+
+# The outer targets handle incremental builds. Force the nested SDK recipes
+# to pick up changed compiler flags even for unchanged SysConfig outputs.
+$(OBJ)/wkup/uart_v0.c $(OBJ)/sbl/uart_v0.c: $(UART) board/uart-tx-ring.patch
+	mkdir -p $(@D)
+	tr -d '\r' < $< > $@
+	patch -s --fuzz=0 $@ < board/uart-tx-ring.patch
+
+$(R5_ELF): src/mcu/main.c src/mcu/startup.c $(R5_LIB) $(SERVER_LIB) $(R5_RTOS) $(R5_SHARED) $(APP_SHARED) \
+		$(OBJ)/wkup/uart_v0.c src/mcu/mcu.syscfg $(R5)/example.syscfg $(R5)/ti-arm-clang/linker.cmd $(R5)/ti-arm-clang/makefile Makefile
 	mkdir -p $(@D)
 	cat $(R5)/example.syscfg src/mcu/mcu.syscfg > $(@D)/example.syscfg
-	cp $(R5)/main.c $(R5)/ti-arm-clang/linker.cmd $(MAILBOX) $(@D)/
-	cp $< $(@D)/hello_world.c
-	sed 's|\.\./example\.syscfg|example.syscfg|g' $(R5)/ti-arm-clang/makefile > $(@D)/firmware.mk
-	$(MAKE) -C $(@D) -f firmware.mk $(TI_FLAGS) OUTNAME=$(@F) $(@F)
+	cp $(R5)/ti-arm-clang/linker.cmd $(sort $(R5_SHARED) $(APP_SHARED)) $(R5_RTOS) $(@D)/
+	cp src/mcu/startup.c $(@D)/main.c
+	cp $< $(@D)/application.c
+	sed -e 's|\.\./example\.syscfg|example.syscfg|g' \
+		-e 's|sciclient_get_version\.c|application.c|g' \
+		-e 's|$${MCU_PLUS_SDK_PATH}/source/kernel/freertos/lib|freertos|g' \
+		-e 's|$${MCU_PLUS_SDK_PATH}/source/drivers/device_manager/sciserver/lib|sciserver|g' \
+		$(R5)/ti-arm-clang/makefile > $(@D)/firmware.mk
+	$(MAKE) -B -C $(@D) -f firmware.mk $(TI_FLAGS) $(CONSOLE_FLAGS) CFLAGS_release='$(R5_CFLAGS)' \
+		FILES_release='uart_v0.c console.c tickless.c $(notdir $(filter %.c,$(R5_RTOS)))' OUTNAME=$(@F) $(@F)
 
-$(DSP_ELF): src/dsp/main.c $(MAILBOX) src/dsp/dsp.syscfg $(C75)/main.c $(C75)/example.syscfg $(C75)/ti-c7000/linker.cmd $(C75)/ti-c7000/makefile Makefile
+$(DSP_ELF): src/dsp/main.c $(DSP_LIB) $(APP_SHARED) src/dsp/dsp.syscfg $(C75)/main.c $(C75)/ti-c7000/linker.cmd $(C75)/ti-c7000/makefile Makefile
 	mkdir -p $(@D)
-	cat $(C75)/example.syscfg src/dsp/dsp.syscfg > $(@D)/example.syscfg
-	cp $(C75)/main.c $(C75)/ti-c7000/linker.cmd $(MAILBOX) $(@D)/
+	cp src/dsp/dsp.syscfg $(@D)/example.syscfg
+	cp $(C75)/main.c $(APP_SHARED) $(@D)/
+	# No simulator arguments. Zero the task stacks, heap and BSS in local L2.
+	sed -e '/^--args /d' -e '/^[[:space:]]*\.bss[[:space:]]/s/C7X_DDR_SPACE/L2SRAM/' \
+		$(C75)/ti-c7000/linker.cmd > $(@D)/linker.cmd
+	grep -Eq '^[[:space:]]*\.bss[[:space:]]+> *L2SRAM' $(@D)/linker.cmd
 	cp $< $(@D)/hello_world.c
-	sed 's|\.\./example\.syscfg|example.syscfg|g' $(C75)/ti-c7000/makefile > $(@D)/firmware.mk
-	$(MAKE) -C $(@D) -f firmware.mk $(TI_FLAGS) OUTNAME=$(@F) \
-		CFLAGS_release='--c99 --symdebug:dwarf -Dxdc_target_name__=C71 --opt_level=3 -DBUILD_C75X' $(@F)
+	sed -e 's|\.\./example\.syscfg|example.syscfg|g' \
+		-e 's|$${MCU_PLUS_SDK_PATH}/source/kernel/freertos/lib|freertos|g' \
+		$(C75)/ti-c7000/makefile > $(@D)/firmware.mk
+	$(MAKE) -B -C $(@D) -f firmware.mk $(TI_FLAGS) OUTNAME=$(@F) \
+		FILES_release='tickless.c' CFLAGS_release='$(DSP_CFLAGS) --symdebug:dwarf' $(@F)
 
-$(SBL_BIN): src/sbl/main.c $(MAILBOX) src/sbl/sbl.syscfg board/board-ddr.py board/mmc1-card-detect.patch \
+.PHONY: check-speed
+$(OBJ)/sbl/sd_speed.h: check-speed
+	@mkdir -p $(@D)
+	@case "$(SD_MHZ)" in 25|50|100|200) ;; *) echo "Unsupported SD_MHZ"; exit 1;; esac
+	@echo '#define SD_MAX_MHZ $(SD_MHZ)U' | cmp -s - $@ || echo '#define SD_MAX_MHZ $(SD_MHZ)U' > $@
+
+$(SBL_BIN): src/sbl/main.c $(R5_SHARED) $(OBJ)/sbl/uart_v0.c src/sbl/sd_high_speed.inc src/sbl/sd_boot.h $(OBJ)/sbl/sd_speed.h \
+		$(RPRC) board/profile-auth.patch \
+		src/sbl/sbl.syscfg board/board-ddr.py board/mmc1-card-detect.patch board/sd-startup.patch \
 		board/ddr-clock-error.patch $(DDR_DRIVER) $(DDR) $(DDR_REGS) $(MMC) \
 		$(SBL)/example.syscfg $(SBL)/ti-arm-clang/makefile $(SBL)/ti-arm-clang/linker.cmd Makefile
 	mkdir -p $(@D)
 	cat $(SBL)/example.syscfg src/sbl/sbl.syscfg > $(@D)/example.syscfg
 	python3 board/board-ddr.py $(DDR) $(DDR_REGS) > $(@D)/board-ddr.h
-	cp $(SBL)/ti-arm-clang/linker.cmd $(MAILBOX) $(@D)/
+	cp $(SBL)/ti-arm-clang/linker.cmd $(R5_SHARED) src/sbl/sd_boot.h $(@D)/
 	cp $< $(@D)/main.c
+	tr -d '\r' < $(RPRC) > $(@D)/bootloader_rprc.c
+	patch -s --fuzz=0 $(@D)/bootloader_rprc.c < board/profile-auth.patch
 	tr -d '\r' < $(DDR_DRIVER) > $(@D)/ddr.c
 	patch -s --fuzz=0 $(@D)/ddr.c < board/ddr-clock-error.patch
 	tr -d '\r' < $(MMC) > $(@D)/mmcsd_v0.c
 	patch -s --fuzz=0 $(@D)/mmcsd_v0.c < board/mmc1-card-detect.patch
+	patch -s --fuzz=0 $(@D)/mmcsd_v0.c < board/sd-startup.patch
+	cat src/sbl/sd_high_speed.inc >> $(@D)/mmcsd_v0.c
 	sed 's|\.\./example\.syscfg|example.syscfg|g' $(SBL)/ti-arm-clang/makefile > $(@D)/firmware.mk
-	# Route only SysConfig's DDR call through our early UART and DDR checks.
-	$(MAKE) -C $(@D) -f firmware.mk $(TI_FLAGS) --eval='ti_drivers_config.obj: private DEFINES += -DDDR_init=Sbl_initDDR' \
-		FILES_release='ddr.c mmcsd_v0.c' OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
+	# Time the actual DDR and UDMA work inside SysConfig's System_init.
+	$(MAKE) -B -C $(@D) -f firmware.mk $(TI_FLAGS) $(CONSOLE_FLAGS) \
+		--eval='bootloader_rprc.obj: private DEFINES += -DSW_VERSION=$(SW_VERSION)' \
+		--eval='ti_drivers_config.obj: firmware.mk' \
+		--eval='ti_drivers_config.obj: private DEFINES += -DDDR_init=Sbl_initDDR -DUdma_init=Sbl_initUdma' \
+		FILES_release='ddr.c mmcsd_v0.c uart_v0.c console.c bootloader_rprc.c' OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
 
 $(OBJ)/sbl/tiboot3.bin: $(SBL_BIN) $(BOARDCFG)/boardcfg_blob.bin $(BOARDCFG)/boardcfg_sbldata_blob.bin \
 		$(FW)/sysfw-hs-fs-enc.bin $(FW)/sysfw-hs-fs-enc-cert.bin $(SIGN)/rom_image_gen.py $(KEY)
@@ -82,17 +166,19 @@ $(OBJ)/sbl/tiboot3.bin: $(SBL_BIN) $(BOARDCFG)/boardcfg_blob.bin $(BOARDCFG)/boa
 		--key $(KEY) --rom-image $@
 	openssl x509 -inform DER -in $@ -noout
 
-$(OBJ)/mcu/mcu.rprc: $(R5_ELF)
-	$(NODE) $(BOOT_TOOLS)/out2rprc/elf2rprc.js $< 0 $@
+# The SBL rejects any RPRC whose version differs from the SDK's SW_VERSION.
+ifneq ($(MAKECMDGOALS),clean)
+include $(MCU)/imports.mak
+endif
+
+$(OBJ)/%.rprc: $(OBJ)/%.out $(MCU)/imports.mak $(BOOT_TOOLS)/out2rprc/elf2rprc.js Makefile
+	$(NODE) $(BOOT_TOOLS)/out2rprc/elf2rprc.js $< "$(SW_VERSION)" $@
 	test -s $@
 
-$(OBJ)/dsp/dsp.rprc: $(DSP_ELF)
-	$(NODE) $(BOOT_TOOLS)/out2rprc/elf2rprc.js $< 0 $@
-	test -s $@
-
-$(OBJ)/app: $(OBJ)/mcu/mcu.rprc $(OBJ)/dsp/dsp.rprc $(DM) Makefile
+$(OBJ)/app: $(OBJ)/wkup/wkup.rprc $(OBJ)/dsp/dsp.rprc board/check-rprc.py Makefile
+	python3 board/check-rprc.py "$(SW_VERSION)" $(filter %.rprc,$^)
 	cd $(OBJ) && $(NODE) $(BOOT_TOOLS)/multicoreImageGen/multicoreImageGen.js --devID 55 \
-		--out app.multicore mcu/mcu.rprc@0 $(DM)@1 dsp/dsp.rprc@3
+		--out app.multicore wkup/wkup.rprc@1 dsp/dsp.rprc@3
 	cd $(OBJ) && python3 $(SIGN)/appimage_x509_cert_gen.py --bin app.multicore --authtype 0 \
 		--loadaddr C2000000 --key $(KEY) --keyversion 1.5 --output $@
 	openssl x509 -inform DER -in $@ -noout

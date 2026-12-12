@@ -1,0 +1,10 @@
+--- bootloader_rprc.c
++++ bootloader_rprc.c
+@@ -498,5 +498,7 @@
+             {
+                 /* Device is HS, verify image. */
++                extern void Sbl_authDone(void);
+                 status = Bootloader_verifyMulticoreImage(handle);
++                Sbl_authDone();
+             }
+             else

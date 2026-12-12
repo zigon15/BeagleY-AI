@@ -1,0 +1,37 @@
+--- mmcsd_v0.c
++++ mmcsd_v0.c
+@@ -44,4 +44,5 @@
+ #include <string.h>
+ #include <drivers/mmcsd.h>
++#include "sd_boot.h"
+ #include <kernel/dpl/SemaphoreP.h>
+ #include <kernel/dpl/HwiP.h>
+@@ -1152,10 +1153,14 @@
+                 MMCSD_initTransaction(&trans);
+                 trans.cmd = MMCSD_SD_ACMD(41);
+-                trans.arg = (1 << 30) | (0x01FFU << 15); /* 30th bit - High Cap, 24:15 bits - VDD wild card */
++                trans.arg = Sbl_sdOcrArgument(handle);
+                 trans.retries = MMCSD_TRANS_RETRIES;
+                 status = MMCSD_transfer(handle, &trans);
++                /* The card's internal initialization runs during DDR training. */
++                if (status != SystemP_SUCCESS)
++                    return status;
++                Sbl_trainDDR();
+             }
+-
+-            ocrb31 = (trans.response[0] & (1 << 31));
++
++            ocrb31 = trans.response[0] & (1U << 31);
+             retry--;
+         }
+@@ -1175,3 +1180,4 @@
+         obj->sdData->ocr  = trans.response[0];
+-        obj->isHC = ((obj->sdData->ocr >> 30) & 0x01) ? TRUE : FALSE;
++        obj->isHC = ((obj->sdData->ocr >> 30) & 0x01) ? TRUE : FALSE;
++        status = Sbl_sdVoltage(handle);
+     }
+@@ -1223,3 +1229,3 @@
+     {
+-        while(CSL_REG32_FEXT(&pReg->PRESENTSTATE, MMC_CTLCFG_PRESENTSTATE_SDIF_DAT0IN) != 1U);
++        status = MMCSD_halPollDat0Line(handle, 100);
+     }
