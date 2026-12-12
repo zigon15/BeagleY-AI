@@ -12,10 +12,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
 import questionary
+from tqdm import tqdm
 
 from projects.netboot import deploy
 
@@ -23,14 +25,77 @@ ROOT = Path(__file__).resolve().parent
 
 
 @contextmanager
-def build_lock(project: Path):
+def build_lock(project: Path, *, wait=True):
     """Serialize cache publication with other converters, builds and cleans."""
     fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield
     finally:
         os.close(fd)
+
+
+def build_stamp(source: Path):
+    """Detect repacks and in-place repairs without hashing an idle SD image."""
+    if source.name == "sd.img":
+        paths = [source.with_name("build-info.txt"), source]
+    else:
+        paths = [source / "build-info.txt", *(source / name for name, _, _ in deploy.SLOTS)]
+    stamp = []
+    for path in paths:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            stamp.append(None)
+        else:
+            stamp.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return source, stamp
+
+
+@contextmanager
+def watch_build(name, project, key, args):
+    """Publish verified responders without blocking UDP while a project builds or converts."""
+    current = stamp = None
+    stop = threading.Event()
+
+    def refresh():
+        nonlocal current, stamp
+        with build_lock(project, wait=current is None):
+            source = deploy.bundle_source(ROOT, name)
+            revision = build_stamp(source) if source is not None else None
+            if current is not None and revision == stamp:
+                return
+            # Record failed attempts too. Retry when the build is replaced or repaired.
+            stamp = revision
+            if source is None:
+                raise ValueError(f"No compatible build for {name}")
+            desc, parts = deploy.snapshot(name, source)
+
+        candidate = deploy.Responder(key, desc, parts, args.force, args.window, args.block_size,
+                                     packet_auth=args.packet_auth)
+        if current is None:
+            current = candidate
+        elif candidate.build != current.build:
+            current = candidate
+            tqdm.write(f"@INFO Reloaded {deploy.display_name(name)} {current.build.hex()} for new transfers.")
+
+    def watch():
+        while not stop.wait(0.5):
+            try:
+                refresh()
+            except BlockingIOError:
+                continue  # A build or clean still holds the project lock.
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                tqdm.write(f"@WARN Cannot reload {name}: {error}. Keeping {current.build.hex()}.")
+
+    refresh()
+    worker = threading.Thread(target=watch, name="netboot-reload")
+    worker.start()
+    try:
+        yield lambda: current
+    finally:
+        stop.set()
+        worker.join()
 
 
 def local_network(host: str) -> ipaddress.IPv4Network:
@@ -47,6 +112,7 @@ def main() -> None:
         description=__doc__,
         epilog="""Build a project normally with ./projects/<project>/build.py sd.
 Its verified sd/sd.img is converted on demand into build/<project>/deploy/.
+Leave the server running: verified rebuilds are picked up automatically for new transfers.
 Use --prepare-only to check and cache a conversion offline, without a paired card.
 
 Build the V2 card with ./projects/netboot/build.py sd and flash netboot once.
@@ -94,18 +160,18 @@ Only bundles with a matching layout tag and verified SHA-256 entries are served.
         parser.error(f"no compatible deployment for {name}; available: {', '.join(options)}")
 
     project, source = options[name]
-    with build_lock(project):
-        desc, parts = deploy.snapshot(name, source)
     if args.prepare_only:
+        with build_lock(project):
+            desc, parts = deploy.snapshot(name, source)
         for (filename, _, _), data in zip(deploy.SLOTS, parts):
             if data:
                 print(f"  {filename:<16} {len(data):>12,} bytes")
         print(f"Verified {name}: {desc[-32:].hex()}")
         return
     key = deploy.read_key(keyfile)
-    deploy.serve(name, key, desc, parts, local_network(deploy.SERVER), args.force,
-                 pace_us=args.pace_us, window=args.window, block_size=args.block_size, stats=args.stats,
-                 packet_auth=args.packet_auth)
+    network = local_network(deploy.SERVER)
+    with watch_build(name, project, key, args) as latest:
+        deploy.serve(name, latest, network, pace_us=args.pace_us, stats=args.stats)
 
 
 if __name__ == "__main__":

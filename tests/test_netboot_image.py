@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import queue
 import shutil
 import struct
 import subprocess
@@ -9,8 +10,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import netboot
 from projects.netboot import deploy, image
 
 TOOLS = deploy.HERE.parents[1] / "sdk/mtools/usr/bin"
@@ -77,6 +80,27 @@ class ImageTests(unittest.TestCase):
         project, source = deploy.bundles(self.root)["sample"]
         self.assertEqual((project, source), (self.project, self.sd))
         return deploy.snapshot("sample", source)
+
+    def test_live_rebuild_rejects_bad_checksum_and_recovers(self):
+        self.make_sd()
+        args = SimpleNamespace(force=True, window=16, block_size=1280, packet_auth=True)
+        messages = queue.Queue()
+        with patch.object(netboot, "ROOT", self.root), patch.object(netboot.tqdm, "write", messages.put):
+            with netboot.watch_build("sample", self.project, bytes(32), args) as latest:
+                original = latest()
+                with netboot.build_lock(self.project):
+                    fat("mcopy", self.fat, "-o", "-", "::app", data=b"updated firmware")
+                self.assertIn("checksum", messages.get(timeout=5))
+                self.assertIs(latest(), original)
+                self.assertEqual(fat("mcopy", self.cache / "boot.img", "::app", "-"), APP)
+                with netboot.build_lock(self.project):
+                    self.sign()
+                self.assertIn("Reloaded sample", messages.get(timeout=5))
+                updated = latest()
+                self.assertNotEqual(updated.build, original.build)
+                self.assertEqual((updated.force, updated.window, updated.block_size, updated.packet_auth),
+                                 (1, 16, 1280, True))
+                self.assertEqual(fat("mcopy", self.cache / "boot.img", "::app", "-"), b"updated firmware")
 
     def test_rtos_cache_and_deterministic_fat(self):
         self.make_sd()

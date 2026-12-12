@@ -112,34 +112,36 @@ def display_name(name):
             "netboot-alt": "Recovery Firmware (netboot-alt)"}.get(name, name)
 
 
-def bundles(root):
-    """Discover standalone sources, explicit V2 bundles and the two built-in images."""
-    options = {}
-    for project in sorted((root / "projects").iterdir()):
-        if not project.is_dir() or project.name in ("netboot", "netboot-alt"):
-            continue
-        build = root / "build" / project.name
+def bundle_source(root, name):
+    """Resolve just the selected project, including after a clean or repack."""
+    if name in ("netboot", "netboot-alt"):
+        path = root / "build/netboot/sd/stage" / ("raw" if name == "netboot" else "local")
+    else:
+        build = root / "build" / name
         sd = build / "sd/sd.img"
         if sd.is_file():
             # Never fall back to a stale bundle if the current image fails verification.
-            if sd.with_name("build-info.txt").is_file():
-                options[project.name] = (project, sd)
-            continue
+            return sd if sd.with_name("build-info.txt").is_file() else None
         path = build / "deploy"
-        try:
-            info = (path / "build-info.txt").read_text()
-        except FileNotFoundError:
-            continue
-        if SOURCE_TAG not in info and compatible(info) and (path / "tiboot3.bin").is_file():
-            options[project.name] = (project, path)
-    for name, stage in (("netboot", "raw"), ("netboot-alt", "local")):
-        path = root / "build/netboot/sd/stage" / stage
-        try:
-            info = (path / "build-info.txt").read_text()
-        except FileNotFoundError:
-            continue
-        if (path / "tiboot3.bin").is_file() and compatible(info):
-            options[name] = (root / "projects/netboot", path)
+    try:
+        info = (path / "build-info.txt").read_text()
+    except (FileNotFoundError, UnicodeDecodeError):
+        return None
+    if SOURCE_TAG not in info and compatible(info) and (path / "tiboot3.bin").is_file():
+        return path
+    return None
+
+
+def bundles(root):
+    """Discover standalone sources, explicit V2 bundles and the two built-in images."""
+    options = {}
+    names = [p.name for p in sorted((root / "projects").iterdir())
+             if p.is_dir() and p.name not in ("netboot", "netboot-alt")]
+    for name in [*names, "netboot", "netboot-alt"]:
+        source = bundle_source(root, name)
+        if source is not None:
+            project = "netboot" if name == "netboot-alt" else name
+            options[name] = (root / "projects" / project, source)
     return options
 
 
@@ -458,53 +460,63 @@ class TransferProgress:
         return text
 
 
-def serve(name, key, desc, parts, network, force, *, pace_us=0, window=DEFAULT_WINDOW, block_size=BLOCK,
-          stats=False, packet_auth=False):
+def serve(name, latest, network, *, pace_us=0, stats=False):
+    """Pin each session to the immutable responder that supplied its manifest."""
     # Firmware builds also run this module with plain Python for header/provision.
     from tqdm import tqdm
 
-    server = Responder(key, desc, parts, force, window, block_size, packet_auth=packet_auth)
     clock = time.perf_counter_ns
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((SERVER, PORT))
-        print(f"Serving {display_name(name)} {desc[-32:].hex()} on {SERVER}:{PORT}/udp"
-              f"{' (forced)' if force else ''}. Pacing {pace_us} us. Ctrl-C stops serving.", flush=True)
+        server = latest()
+        print(f"Serving {display_name(name)} {server.build.hex()} on {SERVER}:{PORT}/udp"
+              f"{' (forced)' if server.force else ''}. Pacing {pace_us} us. Ctrl-C stops serving.", flush=True)
         active = {}
         runs = {}
         try:
             while True:
+                # Only live sessions should retain old images while recvfrom blocks.
+                server = None
                 request, peer = sock.recvfrom(2048)
                 client = peer[0]
                 if ipaddress.IPv4Address(client) not in network:
                     continue
                 received = clock()
+                server, progress = active.get(peer, (None, None))
+                if server is None:
+                    server = latest()
                 parsed = server.request(request)
                 if not parsed:
                     continue
                 session, op, offset, mask, block, magic = parsed
-                progress = active.get(peer)
                 if not op:
+                    # The board retries manifests for 4 x 500 ms. A reboot can
+                    # reuse a session ID after a lost completion datagram.
                     if (progress is None or progress.session != session or progress.flags != mask or
-                            progress.started is not None):
+                            received - progress.last_request > 2_000_000_000):
                         if progress is not None:
                             progress.close()
-                        progress = active[peer] = TransferProgress(session, mask)
+                            server = latest()
+                        progress = TransferProgress(session, mask)
+                        progress.last_request = received
+                        active[peer] = server, progress
                         tqdm.write(f"{client}: requested manifest (v{progress.version}, "
-                                   f"{progress.window} x {progress.block} bytes)")
+                                    f"{progress.window} x {progress.block} bytes)")
                 elif (progress is None or progress.session != session or progress.block != block or
                       magic != progress.magic):
                     continue
-                elif op <= len(parts):
-                    if not progress.accepts(parsed, len(parts[op - 1])):
+                elif op <= len(server.parts):
+                    size = len(server.parts[op - 1])
+                    if not progress.accepts(parsed, size):
                         continue
-                    total = progress.total(len(parts[op - 1]))
+                    total = progress.total(size)
                     progress.requested(op, offset, mask, received)
                 elif op != FAILED and (op == BENCH_DONE) != progress.benchmark:
                     continue
                 ready = clock()
                 for pos, packet in server.packets(parsed, progress):
                     progress.preparation += clock() - ready
-                    if pace_us and 1 <= op <= len(parts) and progress.last_send is not None:
+                    if pace_us and 1 <= op <= len(server.parts) and progress.last_send is not None:
                         start = clock()
                         deadline = progress.last_send + pace_us * 1000
                         # Sleeping for tens of microseconds overshoots significantly on Linux.
@@ -516,7 +528,8 @@ def serve(name, key, desc, parts, network, force, *, pace_us=0, window=DEFAULT_W
                     sock.sendto(packet, peer)
                     if op in (DONE, FAILED, BENCH_DONE):
                         finished = clock()
-                        active.pop(peer).close()
+                        del active[peer]
+                        progress.close()
                         if op == FAILED:
                             action = "benchmark" if progress.benchmark else "installation"
                             tqdm.write(f"{client}: {action} failed")
@@ -526,7 +539,8 @@ def serve(name, key, desc, parts, network, force, *, pace_us=0, window=DEFAULT_W
                             label = "Benchmark complete" if op == BENCH_DONE else "Installation confirmed"
                             tqdm.write(f"{client}: {label}: {progress.summary(finished, stats)}")
                             if stats:
-                                key_id = (peer, op, progress.sent, progress.block, progress.window, progress.version)
+                                key_id = (peer, server.build, op, progress.sent, progress.block,
+                                          progress.window, progress.version)
                                 samples = runs.setdefault(key_id, deque(maxlen=3))
                                 samples.append((finished - progress.started) / 1e9)
                                 if len(samples) == 3:
@@ -539,7 +553,7 @@ def serve(name, key, desc, parts, network, force, *, pace_us=0, window=DEFAULT_W
                         progress.record(client, op, pos, total, clock())
                     ready = clock()
         finally:
-            for progress in active.values():
+            for _, progress in active.values():
                 progress.close()
 
 

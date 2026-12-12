@@ -19,22 +19,23 @@ class ServerTests(unittest.TestCase):
         self.parts = (self.data, b"", b"", b"", b"")
         self.peer = ("192.168.68.50", 49170)
 
-    def request(self, op, mask=0, offset=0, *, version=2, session=1):
+    def request(self, op, mask=0, offset=0, *, version=2, session=1, desc=None):
         magic = f"BYQ{version if op else 1}".encode()
-        build = self.desc[-32:] if op else bytes(32)
+        build = (desc or self.desc)[-32:] if op else bytes(32)
         if not op and version == 3:
             build = b"BYQ3"
         body = deploy.HEADER.pack(magic, session, op, build, offset, mask)
         return body + hmac.digest(self.key, body, "sha256")
 
-    def serve(self, requests, **options):
+    def serve(self, requests, *, pace_us=0, **options):
         stream = io.StringIO()
+        server = deploy.Responder(self.key, self.desc, self.parts, True, **options)
         with patch.object(deploy.socket, "socket") as socket, redirect_stdout(stream):
             sock = socket.return_value.__enter__.return_value
             sock.recvfrom.side_effect = [(q, self.peer) for q in requests] + [KeyboardInterrupt()]
             with self.assertRaises(KeyboardInterrupt):
-                deploy.serve("example", self.key, self.desc, self.parts,
-                             ipaddress.ip_network("192.168.68.0/24"), True, stats=True, **options)
+                deploy.serve("example", lambda: server, ipaddress.ip_network("192.168.68.0/24"),
+                             pace_us=pace_us, stats=True)
         packets = []
         for call in sock.sendto.call_args_list:
             packet, peer = call.args
@@ -55,6 +56,47 @@ class ServerTests(unittest.TestCase):
                 payload = packet[deploy.HEADER.size:-32]
             packets.append((header, payload))
         return packets, stream.getvalue()
+
+    def test_reload_pins_manifest_retries_and_data_to_each_session(self):
+        old = deploy.Responder(self.key, self.desc, self.parts, False)
+        data = b"\x30\x82" + b"new" * 200
+        desc = deploy.manifest("example", {"tiboot3.bin": data})
+        new = deploy.Responder(self.key, desc, (data, b"", b"", b"", b""), False)
+        current = old
+        other = ("192.168.68.51", 49170)
+        manifest = self.request(0, deploy.CAPS | 8 << 8)
+
+        def requests():
+            nonlocal current
+            yield manifest, self.peer
+            yield self.request(1, 1), self.peer
+            current = new
+            yield manifest, self.peer  # delayed duplicate
+            yield manifest, other
+            yield self.request(1, 1, desc=desc), self.peer  # wrong build
+            yield self.request(1, 1, desc=desc), other
+            yield self.request(1, 1, 1024), self.peer  # beyond the new file's size
+            yield self.request(deploy.DONE), self.peer
+            yield manifest, self.peer
+            current = old
+            clock.perf_counter_ns.return_value += 3_000_000_000
+            yield manifest, other  # reboot after a lost DONE, same session ID
+            raise KeyboardInterrupt
+
+        with (patch.object(deploy.socket, "socket") as socket, patch.object(deploy, "time") as clock,
+              redirect_stdout(io.StringIO())):
+            clock.perf_counter_ns.return_value = 1
+            sock = socket.return_value.__enter__.return_value
+            sock.recvfrom.side_effect = requests()
+            with self.assertRaises(KeyboardInterrupt):
+                deploy.serve("example", lambda: current, ipaddress.ip_network("192.168.68.0/24"))
+        packets = [call.args[0] for call in sock.sendto.call_args_list]
+        self.assertEqual([deploy.HEADER.unpack_from(p)[3] for p in packets],
+                         [old.build, old.build, old.build, new.build, new.build,
+                          old.build, old.build, new.build, old.build])
+        self.assertEqual(packets[0], packets[2])
+        self.assertEqual(packets[4][deploy.HEADER.size:-32], data)
+        self.assertEqual(packets[5][deploy.HEADER.size:-32], self.data[1024:2048])
 
     def test_chunk_proofs_cover_exact_windows_without_extra_datagrams(self):
         # A 16 KiB board negotiates eight 1280-byte packets per chunk.
