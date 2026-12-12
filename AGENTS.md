@@ -2,6 +2,8 @@
 
 This workspace is for experimenting with the BeagleY-AI development board and learning how to use it.
 
+Do not create README files anywhere in this repository.
+
 ## Setup
 
 `./setup.py` must download all software required for this repository.
@@ -18,6 +20,7 @@ Give each setup stage its own named function in `setup.py`.
 - Write generated files under the repository-root `build/<name>/`, using the exact project directory name. Keep debug files and intermediates in `work/obj/`, grouped by core or boot stage for multicore projects.
 - Retain FAT contents in `sd/stage/boot/` and, for Linux, the prepared root in `work/stage/rootfs/`. Prepare a fresh root once per build, with the project kernel's modules, payload and `overlay/`. Make the SD root and Ethernet archive from the same fakeroot staging tree; retain `work/rootfs.tar`. Keep Kbuild objects in `work/obj/linux/` and the checked kernel set in `work/linux/`.
 - Publish `sd/sd.img` or `ethernet/{rootfs.tar,tftp/Image,tftp/k3-am67a-beagley-ai.dtb}`, with a `build-info.txt` in the target directory (Git revision and dirty status, SDK and toolchain versions, artifact SHA-256). `flash.py` prefers `sd/sd.img` to legacy `sd.img`. `clean.sh` removes only `build/<name>/`.
+- The explicit `base-linux` target `netboot-sd` packages only the boot chain and `uEnv.txt` in `netboot-sd/sd.img`. Keep it separate from full SD images. The bootstrap gets a LAN lease via DHCP and pulls the host's selected bundle; building never configures the host network, runs servers, or writes a device.
 
 ## Git commits
 
