@@ -6,15 +6,24 @@ tools=$3
 mkdir -p "$out"
 work=$(mktemp -d "$out/.pack.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-boot="$work/stage/boot"
+sd="$work/sd"
+boot="$sd/stage/boot"
 mkdir -p "$boot"
 install -m 0644 "$obj/sbl/tiboot3.bin" "$obj/app" "$boot/"
-image="$work/sd.img"
+if (( $(stat -c %s "$boot/app") > 4 * 1024 * 1024 )); then
+    echo "Signed app exceeds the SBL's 4 MiB image buffer" >&2
+    exit 1
+fi
+
+# Repack on every build, keeping the MBR and FAT metadata reproducible.
+export TZ=UTC SOURCE_DATE_EPOCH=946684800
+image="$sd/sd.img"
 truncate -s 33M "$image"
-printf 'label: dos\nstart=2048, size=65536, type=e, bootable\n' | sfdisk --quiet "$image"
+printf 'label: dos\nlabel-id: 0xbee10003\nstart=2048, size=65536, type=e, bootable\n' | sfdisk --quiet "$image"
 fat="$image@@1048576"
-mformat -i "$fat" -T 65536 -H 2048 -v R5DSP ::
+mformat -i "$fat" -T 65536 -H 2048 -N 0xbee10003 -v R5DSP ::
 mcopy -i "$fat" "$boot/tiboot3.bin" "$boot/app" ::
+
 revision=$(git rev-parse HEAD)
 state=clean
 if [[ -n $(git status --porcelain) ]]; then state=dirty; fi
@@ -25,11 +34,12 @@ if [[ -n $(git status --porcelain) ]]; then state=dirty; fi
     printf 'C7000 CGT: '
     "$tools/ti-cgt-c7000_5.0.0.LTS/bin/cl7x" --compiler_revision
     echo "SysConfig: 1.26.2.4477"
-    (cd "$work" && sha256sum sd.img)
-} > "$work/build-info.txt"
-exec 9< "$out"
-flock 9
-if [[ -d "$out/stage" ]]; then mv "$out/stage" "$work/previous"; fi
-mv "$work/stage" "$out/stage"
-mv "$work/build-info.txt" "$out/build-info.txt"
-mv "$image" "$out/sd.img"
+    (cd "$sd" && sha256sum sd.img)
+} > "$sd/build-info.txt"
+
+if [[ -d "$out/sd" ]]; then mv "$out/sd" "$work/old"; fi
+if ! mv "$sd" "$out/sd"; then
+    if [[ -d "$work/old" ]]; then mv "$work/old" "$out/sd"; fi
+    exit 1
+fi
+echo "Packaged $out/sd/sd.img"

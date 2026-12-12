@@ -1,7 +1,6 @@
 .DELETE_ON_ERROR:
 OUT := $(abspath ../../build/r5-freertos-dsp)
 OBJ := $(OUT)/work/obj
-SD := $(OUT)/sd
 TOOLS := $(abspath ../../sdk)
 MCU := $(TOOLS)/ti-processor-sdk-rtos-j722s-evm-11_02_00_10/mcu_plus_sdk_j722s_11_02_00_18
 SYSCFG := $(TOOLS)/sysconfig_1.26.2
@@ -36,7 +35,7 @@ sd:
 	+flock "$(CURDIR)" $(MAKE) --no-print-directory _image
 
 _image: $(OBJ)/sbl/tiboot3.bin $(OBJ)/app pack-sd.sh
-	bash pack-sd.sh "$(SD)" "$(OBJ)" "$(TOOLS)"
+	bash pack-sd.sh "$(OUT)" "$(OBJ)" "$(TOOLS)"
 
 # Reuse TI's core-specific startup, linker scripts, library order and SysConfig
 # generation. All generated files and objects stay in this project's output tree.

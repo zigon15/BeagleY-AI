@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 
-parser = argparse.ArgumentParser(description="Build standalone firmware and repackage its SD image")
+parser = argparse.ArgumentParser(description="Build FreeRTOS + DSP firmware and repackage the standalone SD image.")
 parser.add_argument("target", choices=["sd"], nargs="?", default="sd")
 parser.add_argument("-j", "--jobs", nargs="?", const="", metavar="N", help="parallel Make jobs")
 argv = sys.argv[1:]
