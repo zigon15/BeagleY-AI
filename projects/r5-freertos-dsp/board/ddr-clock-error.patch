@@ -1,0 +1,12 @@
+--- ddr.c
++++ ddr.c
+@@ -174,5 +174,8 @@
+     if(status != SystemP_SUCCESS)
+     {
+-        DebugP_logError("SOC_moduleSetClockFrequency failed !!!\n");
++        /* Do not acknowledge a training request at the wrong PLL rate. */
++        DebugP_logError("DDR clock request %u Hz failed (status %d)\r\n",
++                        (uint32_t)freq, status);
++        DebugP_assert(FALSE);
+     }
+ }

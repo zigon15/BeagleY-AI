@@ -17,6 +17,9 @@ R5 := $(HELLO)/mcu-r5fss0-0_freertos
 C75 := $(HELLO)/c75ss0-0_freertos
 SBL := $(MCU)/examples/drivers/boot/sbl_sd/j722s-evm/wkup-r5fss0-0_nortos
 DDR := $(TOOLS)/beagley-boot/k3-am67a-beagley-ddr-lp4.dtsi
+DDR_DRIVER := $(MCU)/source/drivers/ddr/v1/ddr.c
+DDR_REGS := $(MCU)/source/drivers/ddr/v1/soc/j722s/board_ddrReginit.h
+MMC := $(MCU)/source/drivers/mmcsd/v0/mmcsd_v0.c
 FW := $(MCU)/source/drivers/sciclient/soc/j722s
 BOARDCFG := $(MCU)/source/drivers/sciclient/sciclient_default_boardcfg/j722s
 NODE := $(SYSCFG)/nodejs/node
@@ -54,18 +57,25 @@ $(DSP_ELF): src/dsp/main.c $(MAILBOX) src/dsp/dsp.syscfg $(C75)/main.c $(C75)/ex
 	$(MAKE) -C $(@D) -f firmware.mk $(TI_FLAGS) OUTNAME=$(@F) \
 		CFLAGS_release='--c99 --symdebug:dwarf -Dxdc_target_name__=C71 --opt_level=3 -DBUILD_C75X' $(@F)
 
-$(SBL_BIN): src/sbl/main.c $(MAILBOX) src/sbl/sbl.syscfg board/board-ddr.py board/mmc1-card-detect.patch $(DDR) $(SBL)/example.syscfg $(SBL)/ti-arm-clang/makefile $(SBL)/ti-arm-clang/linker.cmd Makefile
+$(SBL_BIN): src/sbl/main.c $(MAILBOX) src/sbl/sbl.syscfg board/board-ddr.py board/mmc1-card-detect.patch \
+		board/ddr-clock-error.patch $(DDR_DRIVER) $(DDR) $(DDR_REGS) $(MMC) \
+		$(SBL)/example.syscfg $(SBL)/ti-arm-clang/makefile $(SBL)/ti-arm-clang/linker.cmd Makefile
 	mkdir -p $(@D)
 	cat $(SBL)/example.syscfg src/sbl/sbl.syscfg > $(@D)/example.syscfg
-	python3 board/board-ddr.py $(DDR) $(MCU)/source/drivers/ddr/v1/soc/j722s/board_ddrReginit.h > $(@D)/board-ddr.h
+	python3 board/board-ddr.py $(DDR) $(DDR_REGS) > $(@D)/board-ddr.h
 	cp $(SBL)/ti-arm-clang/linker.cmd $(MAILBOX) $(@D)/
 	cp $< $(@D)/main.c
-	tr -d '\r' < $(MCU)/source/drivers/mmcsd/v0/mmcsd_v0.c > $(@D)/mmcsd_v0.c
+	tr -d '\r' < $(DDR_DRIVER) > $(@D)/ddr.c
+	patch -s --fuzz=0 $(@D)/ddr.c < board/ddr-clock-error.patch
+	tr -d '\r' < $(MMC) > $(@D)/mmcsd_v0.c
 	patch -s --fuzz=0 $(@D)/mmcsd_v0.c < board/mmc1-card-detect.patch
 	sed 's|\.\./example\.syscfg|example.syscfg|g' $(SBL)/ti-arm-clang/makefile > $(@D)/firmware.mk
-	$(MAKE) -C $(@D) -f firmware.mk $(TI_FLAGS) FILES_release=mmcsd_v0.c OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
+	# Route only SysConfig's DDR call through our early UART and DDR checks.
+	$(MAKE) -C $(@D) -f firmware.mk $(TI_FLAGS) --eval='ti_drivers_config.obj: private DEFINES += -DDDR_init=Sbl_initDDR' \
+		FILES_release='ddr.c mmcsd_v0.c' OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
 
-$(OBJ)/sbl/tiboot3.bin: $(SBL_BIN) $(BOARDCFG)/boardcfg_blob.bin $(BOARDCFG)/boardcfg_sbldata_blob.bin
+$(OBJ)/sbl/tiboot3.bin: $(SBL_BIN) $(BOARDCFG)/boardcfg_blob.bin $(BOARDCFG)/boardcfg_sbldata_blob.bin \
+		$(FW)/sysfw-hs-fs-enc.bin $(FW)/sysfw-hs-fs-enc-cert.bin $(SIGN)/rom_image_gen.py $(KEY)
 	cd $(OBJ)/sbl && python3 $(SIGN)/rom_image_gen.py --swrv 1 --sbl-bin $< --sbl-loadaddr 0x43c40000 \
 		--sysfw-bin $(FW)/sysfw-hs-fs-enc.bin --sysfw-inner-cert $(FW)/sysfw-hs-fs-enc-cert.bin --sysfw-loadaddr 0x40000 \
 		--boardcfg-blob $(BOARDCFG)/boardcfg_blob.bin --bcfg-loadaddr 0x67000 --enable-sbldata yes \
