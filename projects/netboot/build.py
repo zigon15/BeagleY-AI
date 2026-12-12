@@ -1,0 +1,62 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser(
+    description="Build the BeagleY-AI Boot Manager development card or Phase 1 ROM diagnostics.",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    epilog="""Use ./setup.py's standalone R5 SDK stage. Select netboot in sudo ./flash.py.
+
+Phase 2.2: ./projects/netboot/build.py sd builds a compact 360 MiB V2 template.
+Physical order: active P3 Boot Manager at 8 MiB, P1 project at 40 MiB, P2 rootfs at 104 MiB.
+Use sudo ./flash.py to expand P2 to the end of the card.
+Open ./uart.sh at 115200 8N1 (3.3 V, board TX pin 8, RX 10, GND 6).
+Boot Manager: press a key within 3s or let the automatic network update start.
+  Enter (or b)  Verify and boot the installed project without using Ethernet.
+  n             Check for a network update now.
+  l             Install and boot Recovery Firmware from protected SD storage.
+  r (or a)      Restart Boot Manager.
+  d             Read-only performance diagnostics and SD mode selection.
+Diagnostics: 1 authenticated RX, 2 SHA-256, 3 HMAC, 4 SD read sweep,
+5 last timings, s retest SRAM, p PIO/ADMA2, h test/toggle 50 MHz, m return.
+Every Boot Manager start validates two fixed 128 KiB MCU SRAM buffers.
+An SRAM test failure halts the manager before any SD writes.
+MMC1 tries 50 MHz after comparing reads at 25 MHz, with PIO fallback.
+Use ./netboot.py base-linux --stats with 1 to measure RX.
+Protocol v3 checks an authenticated SHA-256 per chunk before writing and
+the whole file on readback. V1/V2 hosts retain per-packet HMAC.
+Returning from Recovery Firmware can reuse the previous Linux filesystems.
+Use --force to reinstall the original filesystem seed and discard runtime changes.
+Run ./netboot.py netboot for Test Firmware or netboot-alt for Recovery Firmware.
+In either firmware: m (or a) returns to Boot Manager; r restarts the firmware.
+Keep build/netboot/work/netboot.key paired with this card across cleans.
+
+Phase 1: ./projects/netboot/build.py phase1 builds four standalone ROM probes.
+Use sudo ./flash.py --phase1 CASE on a test SD, then ./uart.sh and power on:
+  p3       P3 active, both FATs populated: expect A. Press b for raw B,
+           then r for another B without touching DEVSTAT. Power cycle for A.
+  p1       Identical except P1 active: expect C.
+  empty    P3 active, P1 formatted but empty: expect A.
+  damaged  P3 active, P1 FAT32 boot records erased: expect A.""",
+)
+targets = ("sd", "phase1")
+parser.add_argument("target", choices=targets, nargs="?", default="sd")
+parser.add_argument("--small-sha", action="store_true", help="build the size-optimized SHA-256 baseline")
+parser.add_argument("-j", "--jobs", nargs="?", const="", metavar="N", help="parallel Make jobs")
+argv = sys.argv[1:]
+for index, arg in enumerate(argv[:-1]):
+    if arg in ("-j", "--jobs") and argv[index + 1] in targets:
+        argv[index] = "--jobs="
+args = parser.parse_args(argv)
+if args.jobs and (not args.jobs.isdecimal() or int(args.jobs) < 1):
+    parser.error("-j requires a positive number of jobs")
+jobs = [] if args.jobs is None else [f"-j{args.jobs}"]
+os.execvp("make", ["make", "-C", str(Path(__file__).resolve().parent), *jobs,
+                  "SHA_MODE=" + ("small" if args.small_sha else "fast"), args.target])

@@ -1,0 +1,138 @@
+--- mmcsd_v0.c
++++ mmcsd_v0.c
+@@ -239,3 +239,4 @@
+ /** \brief Global ADMA2 Descriptor */
+-MMCSD_ADMA2Descriptor gADMA2Desc[3U];
++MMCSD_ADMA2Descriptor gADMA2Desc[3U] __attribute__((aligned(128)));
++extern void netboot_sd_poll(void);
+ 
+@@ -1293,6 +1294,49 @@
+     return status;
+ }
+ 
++/* The SDK's SD path ends at ACMD6 (bus width), still running at 25 MHz.
++ * Only negotiate SD High Speed at 3.3 V. No UHS or signal voltage switch. */
++int32_t netboot_sd_high_speed(MMCSD_Handle handle)
++{
++    MMCSD_Config *card = handle;
++    const MMCSD_Attrs *attrs = card->attrs;
++    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)attrs->ctrlBaseAddr;
++    const CSL_mmc_sscfgRegs *phy = (const CSL_mmc_sscfgRegs *)attrs->ssBaseAddr;
++    /* SysConfig supplies the aligned, 512-byte initialization buffer. */
++    uint8_t *data = card->object->tempDataBuf;
++    if (!(attrs->supportedModes & MMCSD_SUPPORT_SD_HS) ||
++        !(regs->CAPABILITIES & CSL_MMC_CTLCFG_CAPABILITIES_HIGH_SPEED_SUPPORT_MASK) ||
++        card->object->sdData->specVersion == 0U || card->object->enableDma)
++        return SystemP_FAILURE;
++
++    /* SD CMD6: first check group 1 function 1 is supported and not busy,
++     * then switch and require the selected function in the status block. */
++    for (unsigned mode = 0; mode < 2; ++mode)
++    {
++        MMCSD_Transaction trans;
++        MMCSD_initTransaction(&trans);
++        trans.cmd = MMCSD_SD_CMD(6);
++        trans.arg = (mode << 31U) | 0x00fffff1U;
++        trans.dir = MMCSD_CMD_XFER_TYPE_READ;
++        trans.blockSize = 64U;
++        trans.dataBuf = data;
++        memset(data, 0, 64);
++        if (MMCSD_transfer(handle, &trans) != SystemP_SUCCESS ||
++            !(data[13] & 2U) || (data[30] & 2U) || (mode && (data[16] & 15U) != 1U))
++            return SystemP_FAILURE;
++    }
++
++    /* J722S sdhci1 ti,otap-del-sel-sd-hs and ti,itap-del-sel-sd-hs. */
++    CSL_REG16_FINS(&regs->CLOCK_CONTROL, MMC_CTLCFG_CLOCK_CONTROL_SD_CLK_ENA, 0U);
++    CSL_REG8_FINS(&regs->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_HIGH_SPEED_ENA, 1U);
++    CSL_REG32_FINS(&phy->PHY_CTRL_4_REG, MMC_SSCFG_PHY_CTRL_4_REG_OTAPDLYSEL, 0U);
++    CSL_REG32_FINS(&phy->PHY_CTRL_4_REG, MMC_SSCFG_PHY_CTRL_4_REG_ITAPCHGWIN, 1U);
++    CSL_REG32_FINS(&phy->PHY_CTRL_4_REG, MMC_SSCFG_PHY_CTRL_4_REG_ITAPDLYSEL, 0U);
++    CSL_REG32_FINS(&phy->PHY_CTRL_4_REG, MMC_SSCFG_PHY_CTRL_4_REG_ITAPDLYENA, 1U);
++    CSL_REG32_FINS(&phy->PHY_CTRL_4_REG, MMC_SSCFG_PHY_CTRL_4_REG_ITAPCHGWIN, 0U);
++    return MMCSD_halSetBusFreq(attrs->ctrlBaseAddr, attrs->inputClkFreq, 50000000U, 0U);
++}
++
+ static int32_t MMCSD_initEMMC(MMCSD_Handle handle)
+ {
+     int32_t status = SystemP_SUCCESS;
+@@ -1716,3 +1760,4 @@
+-                if((SystemP_SUCCESS == status) && (isRetuneNeeded == TRUE))
++                /* MMCSD_retune dereferences emmcData, which is NULL for SD. */
++                if(status == SystemP_SUCCESS && isRetuneNeeded && obj->cardType == MMCSD_CARD_TYPE_EMMC)
+                 {
+                     status = MMCSD_retune(handle);
+@@ -1835,5 +1880,7 @@
+-            CacheP_wbInv(obj->dataBufIdx, (trans->blockSize * trans->blockCount), CacheP_TYPE_ALL);
+-
+             if(obj->enableDma == TRUE)
+             {
++                if (trans->dir == MMCSD_CMD_XFER_TYPE_READ)
++                    CacheP_wbInv(obj->dataBufIdx, trans->blockSize * trans->blockCount, CacheP_TYPE_ALLD);
++                else
++                    CacheP_wb(obj->dataBufIdx, trans->blockSize * trans->blockCount, CacheP_TYPE_ALLD);
+                 /* Setup ADMA2 descriptor */
+@@ -1893,5 +1940,4 @@
+ 
+-                SemaphoreP_post(&obj->cmdMutex);
+-
+             }
++            SemaphoreP_post(&obj->cmdMutex);
+ 
+@@ -1918,5 +1964,6 @@
+ 
+-                SemaphoreP_post(&obj->xferMutex);
+             }
++            /* A timed-out DMA must release its mutex before the SDK retries. */
++            SemaphoreP_post(&obj->xferMutex);
+         }
+         else
+@@ -1963,5 +2010,5 @@
+ 
+-                SemaphoreP_post(&obj->cmdMutex);
+             }
++            SemaphoreP_post(&obj->cmdMutex);
+         }
+     }
+@@ -2951,5 +2998,9 @@
+         {
+             MMCSD_xferStatusPollingFxn(handle, trans);
++            if (trans->enableDma && obj->xferInProgress && !obj->cmdError)
++            {
++                netboot_sd_poll();
++            }
+ 
+             if((ClockP_getTimeUsec() - curTime) > (uint64_t)timeoutMilliSec * 1000U)
+             {
+@@ -2960,5 +3011,7 @@
+ #endif
++        if (trans->enableDma && (obj->cmdError || !obj->xferComp))
++            status = SystemP_FAILURE;
+     }
+     else
+     {
+         status = SystemP_FAILURE;
+@@ -2992,3 +3045,3 @@
+     /* Read data received from media */
+-    if(normalIntrStatus & CSL_MMC_CTLCFG_NORMAL_INTR_STS_BUF_RD_READY_MASK)
++    if(!trans->enableDma && (normalIntrStatus & CSL_MMC_CTLCFG_NORMAL_INTR_STS_BUF_RD_READY_MASK))
+     {
+@@ -3019,3 +3072,3 @@
+     /* Write data to media */
+-    if(normalIntrStatus & CSL_MMC_CTLCFG_NORMAL_INTR_STS_BUF_WR_READY_MASK)
++    if(!trans->enableDma && (normalIntrStatus & CSL_MMC_CTLCFG_NORMAL_INTR_STS_BUF_WR_READY_MASK))
+     {
+@@ -3817,4 +3870,6 @@
+     while(CSL_REG32_FEXT(&pReg->PRESENTSTATE, MMC_CTLCFG_PRESENTSTATE_INHIBIT_DAT) != 0U)
+     {
++        if (((MMCSD_Config *)handle)->object->enableDma)
++            netboot_sd_poll();
+         if((ClockP_getTimeUsec() - curTime) > (uint64_t)timeoutMilliSec * 1000U)
+         {
+@@ -3851,4 +3906,6 @@
+     while(CSL_REG32_FEXT(&pReg->PRESENTSTATE, MMC_CTLCFG_PRESENTSTATE_SDIF_DAT0IN) != 1U)
+     {
++        if (((MMCSD_Config *)handle)->object->enableDma)
++            netboot_sd_poll();
+         if((ClockP_getTimeUsec() - curTime) > (uint64_t)timeoutMilliSec * 1000U)
+         {

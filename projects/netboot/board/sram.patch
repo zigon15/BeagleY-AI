@@ -1,0 +1,16 @@
+--- linker.cmd
++++ linker.cmd
+@@ -57,1 +57,3 @@
+-    .bss.filebuf(NOLOAD) : {} > APPIMAGE
++    .netdma(NOLOAD) : {} > NET_DMA
++    .netrx(NOLOAD) : {} > NET_RX
++    .bulk(NOLOAD) : {} > MCU_BANK1
+@@ -65,4 +67,4 @@
+-    OCM_RAM  : ORIGIN = 0x43C40100 , LENGTH = 0x3E000 - 0x100
+-
+-    /* This section is used by the SBL to temporarily load the appimage for authentication */
+-    APPIMAGE  : ORIGIN = 0xC2000000 , LENGTH = 0x4000000
++    OCM_RAM  : ORIGIN = 0x43C40100 , LENGTH = 0x30000 - 0x100
++    NET_DMA  : ORIGIN = 0x43C70000 , LENGTH = 0x1000
++    NET_RX   : ORIGIN = 0x43C71000 , LENGTH = 0x7000
++    MCU_BANK1 : ORIGIN = 0x79140000 , LENGTH = 0x40000

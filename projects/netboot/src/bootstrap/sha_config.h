@@ -1,0 +1,4 @@
+#define MBEDTLS_SHA256_C
+#ifdef NETBOOT_SMALL_SHA
+#define MBEDTLS_SHA256_SMALLER
+#endif
