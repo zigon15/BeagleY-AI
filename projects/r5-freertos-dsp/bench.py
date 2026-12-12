@@ -31,6 +31,7 @@ def capture(fd, log, marker, initial=b"", seconds=8):
 
 def benchmark(fd, log, runs):
     results = []
+    all_tasks = []
     for i in range(runs + 1):
         # Verify the running application and wake the DSP before each reset.
         os.write(fd, b"v")
@@ -48,13 +49,21 @@ def benchmark(fd, log, runs):
             if marker not in boot:
                 raise RuntimeError(f"missing {marker!r}")
         match = re.search(rb"Project boot to C75 result: (\d+\.\d+) ms", boot)
+        tasks = re.search(rb"Project boot to all tasks created: (\d+\.\d+) ms", boot)
         mode = re.search(rb"SD: (\d+) MHz", boot)
         if not match or not mode:
             raise RuntimeError("missing boot timing or SD clock")
         results.append(float(match[1]))
-        print(f"-{{I}} Boot {i+1}: {results[-1]:.3f} ms, SD {int(mode[1])} MHz", flush=True)
+        if tasks:
+            all_tasks.append(float(tasks[1]))
+            if all_tasks[-1] < results[-1]:
+                raise RuntimeError("task creation preceded the startup join")
+        path = "ROM handoff" if b"ROM SD handoff and FAT check:" in boot else "full init"
+        print(f"-{{I}} Boot {i+1}: {results[-1]:.3f} ms, SD {int(mode[1])} MHz ({path})", flush=True)
     print(f"-{{I}} Min / median / max: {min(results):.3f} / {statistics.median(results):.3f} / "
           f"{max(results):.3f} ms")
+    if len(all_tasks) == runs:
+        print(f"-{{I}} All tasks created, median: {statistics.median(all_tasks):.3f} ms")
 
 
 def main():

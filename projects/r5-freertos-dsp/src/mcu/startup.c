@@ -1,4 +1,5 @@
 #include "ti_drivers_config.h"
+#include "ti_dpl_config.h"
 #include "ti_drivers_open_close.h"
 #include "ti_board_config.h"
 #include "ti_board_open_close.h"
@@ -19,10 +20,23 @@ static StackType_t mainStack[16384 / sizeof(StackType_t)] __attribute__((aligned
 static uint8_t highStack[4096] __attribute__((aligned(32)));
 static uint8_t lowStack[4096] __attribute__((aligned(32)));
 
+/* SysConfig's System_init() serializes IPC behind the entire local PM/RM
+ * setup. The mailbox only needs the DPL. Keep the generated pinmux, UART
+ * and clock setup in their original order after SCI becomes available. */
+void PowerClock_init(void);
+void Pinmux_init(void);
+void Drivers_uartInit(void);
+
 static void startApplication(void *args)
 {
     (void)args;
-    wkup.taskStart = gtcCount();
+    int32_t status = Sciclient_direct_init();
+    DebugP_assertNoLog(status == SystemP_SUCCESS);
+    CycleCounterP_init(SOC_getSelfCpuClk());
+    PowerClock_init();
+    Pinmux_init();
+    Drivers_uartInit();
+    Board_init();
     configureHeaderUart();
     Drivers_open();
     consoleInit();
@@ -30,6 +44,7 @@ static void startApplication(void *args)
 
     /* Initialize above SCI Server's workers (30/29 on J722S). Once their
      * interrupts are installed, they must preempt any application work. */
+    vTaskPrioritySet(NULL, configMAX_PRIORITIES - 1);
     Sciserver_TirtosCfgPrms_t server = {
         .hiTaskStack = highStack,
         .loTaskStack = lowStack,
@@ -49,6 +64,7 @@ static void startApplication(void *args)
         consoleFlush();
         DebugP_assertNoLog(0);
     }
+    wkup.servicesReady = gtcCount();
     applicationMain();
     /* Keep SCI Server, IPC and UART alive after deleting only this task. */
     vTaskDelete(NULL);
@@ -57,13 +73,22 @@ static void startApplication(void *args)
 int main(void)
 {
     wkup.main = gtcCount();
-    System_init();
-    Board_init();
+    Dpl_init();
+    IpcNotify_Params ipc;
+    IpcNotify_Params_init(&ipc);
+    ipc.selfCoreId = CSL_CORE_ID_WKUP_R5FSS0_0;
+    ipc.numCores = 1;
+    ipc.coreIdList[0] = CSL_CORE_ID_C75SS0_0;
+    int32_t status = IpcNotify_init(&ipc);
+    DebugP_assertNoLog(status == SystemP_SUCCESS);
     wkup.systemReady = gtcCount();
     TaskHandle_t task = xTaskCreateStatic(startApplication, "freertos_main",
-        sizeof(mainStack) / sizeof(mainStack[0]), NULL, configMAX_PRIORITIES - 1,
+        sizeof(mainStack) / sizeof(mainStack[0]), NULL, configMAX_PRIORITIES - 2,
         mainStack, &mainTask);
     configASSERT(task != NULL);
+    BaseType_t created = xTaskCreate(firstVectorSum, "first_sum", configMINIMAL_STACK_SIZE,
+                                    task, configMAX_PRIORITIES - 1, NULL);
+    configASSERT(created == pdPASS);
     vTaskStartScheduler();
     DebugP_assertNoLog(0);
     return 0;

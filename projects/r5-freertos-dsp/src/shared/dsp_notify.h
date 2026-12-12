@@ -16,6 +16,10 @@ static void vectorNotify(uint16_t core, uint16_t client, uint32_t value, void *a
 {
     (void)client;
     (void)args;
+    if (core == CSL_CORE_ID_C75SS0_0 && value == DSP_READY) {
+        SemaphoreP_post(&doorbell);
+        return;
+    }
     if ((core == CSL_CORE_ID_WKUP_R5FSS0_0 && value == REQUEST) ||
         (core == CSL_CORE_ID_C75SS0_0 && value == COMPLETE)) {
 #if defined(BUILD_C75X)

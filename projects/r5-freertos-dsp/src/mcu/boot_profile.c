@@ -111,16 +111,20 @@ void reportBootTiming(uint32_t hz, uint64_t appUs, uint64_t roundTripUs)
     step(&r, "SBL UART flush", AT(b.flushed));
     step(&r, "SBL close and SD release", AT(b.handoff));
     step(&r, "WKUP self-reset to main", AT(wkup.main));
-    step(&r, "WKUP system and board init", AT(wkup.systemReady));
-    step(&r, "FreeRTOS start to first task", AT(wkup.taskStart));
-    step(&r, "WKUP driver and UART open", AT(wkup.uartReady));
-    step(&r, "Board and SCI Server startup", AT(wkup.serverReady));
-    step(&r, "System firmware ABI check", AT(wkup.entry));
+    step(&r, "WKUP DPL and IPC init", AT(wkup.systemReady));
+    step(&r, "FreeRTOS start to first task", AT(wkup.entry));
     uint64_t entryUs = r.lastUs;
-    step(&r, "UART task creation", AT(wkup.uartTask));
-    step(&r, "Monitor task creation", AT(wkup.monitorTask));
-    step(&r, "IPC and vector setup", AT(wkup.request));
+    step(&r, "C75 ready wait and vector setup", AT(wkup.request));
     step(&r, "DSP round trip", AT(wkup.result));
+    uint64_t resultUs = r.lastUs;
+    /* The device manager and the vector worker run concurrently. */
+    r.lastUs = entryUs;
+    step(&r, "  SCI init and UART open (parallel)", AT(wkup.uartReady));
+    step(&r, "  Board and SCI Server startup", AT(wkup.serverReady));
+    step(&r, "  System firmware ABI check", AT(wkup.servicesReady));
+    r.lastUs = r.lastUs > resultUs ? r.lastUs : resultUs;
+    step(&r, "  Result report and UART task", AT(wkup.uartTask));
+    step(&r, "  Monitor task creation", AT(wkup.monitorTask));
 #undef AT
 
     if (r.invalid) {
@@ -147,8 +151,9 @@ void reportBootTiming(uint32_t hz, uint64_t appUs, uint64_t roundTripUs)
     }
     duration(&r, "SBL clock start to core launch", launchUs);
     duration(&r, "Core launch to WKUP app", entryUs - launchUs);
-    duration(&r, "WKUP app to C75 result", r.lastUs - entryUs);
-    duration(&r, "Project boot to C75 result", r.lastUs);
+    duration(&r, "WKUP app to C75 result", resultUs - entryUs);
+    duration(&r, "Project boot to C75 result", resultUs);
+    duration(&r, "Project boot to all tasks created", r.lastUs);
     duration(&r, "Tickless init and calibration (after result)", wkup.calibrationUs);
     rtosPrintf("@INFO Boot timing:\r\n"
                "-{I} SD: %u MHz, %u bytes, ITAP %u | IPC request: %s, reply: %s\r\n"

@@ -6,7 +6,7 @@
 /* Reserved by this project's memory map; non-cacheable on both application cores. */
 #define MAILBOX_ADDRESS 0xb0000000u
 #define VECTOR_LENGTH 16u
-enum { IDLE, REQUEST, COMPLETE };
+enum { IDLE, REQUEST, COMPLETE, DSP_READY };
 
 /* The SBL starts WKUP_TIMER0 before DDR, then pairs it with the GTC.
  * After initUs all milestones are raw GTC counts, shared by WKUP and C75. */
@@ -34,6 +34,7 @@ struct mailbox {
     uint32_t dspNotify, dspMmu, dspL1d;
     uint32_t dspClockChecked, dspTicklessHz;
     uint32_t dspIdleEntries, dspTimerWakes, dspOtherWakes, dspSuppressed;
+    uint32_t dspReady;
 };
 
 #define MAILBOX ((volatile struct mailbox *)(uintptr_t)MAILBOX_ADDRESS)

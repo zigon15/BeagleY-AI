@@ -148,8 +148,9 @@ static void testProfile(void)
     shared.dspEntry = base + 200;
     base += 1100 * 200;
     boot.flushed = boot.handoff = base;
-    wkup.main = wkup.systemReady = wkup.taskStart = wkup.uartReady = base;
-    wkup.serverReady = wkup.entry = wkup.uartTask = wkup.monitorTask = wkup.request = base;
+    wkup.main = wkup.systemReady = wkup.entry = wkup.request = base;
+    wkup.uartReady = wkup.serverReady = wkup.servicesReady = base + 1000 * 200;
+    wkup.uartTask = wkup.monitorTask = base + 1200 * 200;
     shared.dspRequest = shared.sumStart = base + 200;
     shared.sumEnd = shared.publish = base + 400;
     wkup.result = base + 1000;
@@ -161,7 +162,19 @@ static void testProfile(void)
     assert(strstr(wire, "DSP round trip: 0.005 ms\r\n"));
     assert(strstr(wire, "C75 vector sum (200 GTC ticks at 200000000 Hz): 0.001 ms\r\n"));
     assert(strstr(wire, "Project boot to C75 result: 33.105 ms\r\n"));
+    assert(strstr(wire, "Project boot to all tasks created: 34.300 ms\r\n"));
     assert(!strcmp(wire + sent - 13, "-COMPLETE\r\n\r\n"));
+    /* The same 12 ms now includes the SD load, C75 power-up and TIFS
+     * verification; the result must not include those intervals twice. */
+    boot.romRead = 1;
+    boot.ddrDone = boot.ddrCheck = boot.parsed;
+    boot.prepareStart = boot.readStart = boot.initCount + 1000 * 200;
+    boot.readEnd = boot.parseStart = boot.parsed - 2000 * 200;
+    sent = 0;
+    reportBootTiming(boot.gtcHz, 5, 5);
+    flush();
+    assert(strstr(wire, "SRAM authentication and parse: 2.000 ms\r\n"));
+    assert(strstr(wire, "Project boot to C75 result: 33.105 ms\r\n"));
     sent = 0;
     reportBootTiming(0, 5, 5);
     flush();

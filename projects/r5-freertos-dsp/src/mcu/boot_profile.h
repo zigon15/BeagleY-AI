@@ -5,7 +5,7 @@
 
 /* GTC counts unless explicitly marked otherwise. */
 struct wkup_timing {
-    uint64_t main, systemReady, taskStart, uartReady, serverReady, entry;
+    uint64_t main, systemReady, uartReady, serverReady, servicesReady, entry;
     uint64_t uartTask, monitorTask, request, result;
     uint32_t blockedUs, calibrationUs;
     bool notify;
