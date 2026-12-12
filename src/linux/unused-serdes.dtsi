@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/* This board tree has no lane assignments. The SDK disables both SERDES
+ * children, but leaves their WIZ wrappers trying to instantiate them. */
+&serdes_wiz0 {
+	status = "disabled";
+};
+
+&serdes_wiz1 {
+	status = "disabled";
+};

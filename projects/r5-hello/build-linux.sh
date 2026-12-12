@@ -13,6 +13,7 @@ skip=$2
 work="$OUT/work"
 obj="$OBJ/linux"
 cache="$work/linux"
+board=../../src/linux
 tmp=$(mktemp -d "$work/.linux.XXXXXX")
 cleanup() {
     if [[ -d "$tmp/previous" && ! -d "$cache" ]]; then mv "$tmp/previous" "$cache"; fi
@@ -27,7 +28,8 @@ mkdir "$new"
 export GIT_OPTIONAL_LOCKS=0
 (
     echo "SDK: $(basename "$SDK")"
-    sha256sum src/linux/defconfig src/linux/header-uart.dtsi
+    sha256sum build-linux.sh src/linux/defconfig src/linux/header-uart.dtsi \
+        "$board/tps65219-irq.patch" "$board/unused-serdes.dtsi"
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
     cd "$KERNEL"
     git rev-parse HEAD
@@ -51,9 +53,23 @@ kbuild=("$make" -C "$KERNEL" "O=$obj" ARCH=arm64 "CROSS_COMPILE=$CROSS_COMPILE" 
 # mtime if the result is unchanged, allowing Kbuild to reuse existing objects.
 config=$(realpath --relative-to="$KERNEL/arch/arm64/configs" src/linux/defconfig)
 "${kbuild[@]}" "KBUILD_DEFCONFIG=$config" defconfig
+# Out-of-tree Kbuild searches the object tree before the SDK via VPATH.
+# Stage only the patched driver and preserve its mtime on incremental builds.
+driver=drivers/regulator/tps65219-regulator
+patch -s --batch --forward --fuzz=0 -r - -o "$tmp/regulator.c" "$KERNEL/$driver.c" \
+    < "$board/tps65219-irq.patch"
+if ! cmp -s "$tmp/regulator.c" "$obj/$driver.c"; then
+    mkdir -p "$obj/drivers/regulator"
+    mv "$tmp/regulator.c" "$obj/$driver.c"
+fi
 targets=(Image)
 if grep -qx 'CONFIG_MODULES=y' "$obj/.config"; then targets+=(modules); fi
 "${kbuild[@]}" "${targets[@]}"
+if grep -q '^CONFIG_REGULATOR_TPS65219=[ym]$' "$obj/.config" &&
+    ! grep -Fxq "source_$driver.o := $driver.c" "$obj/drivers/regulator/.tps65219-regulator.o.cmd"; then
+    echo "Kbuild did not use the patched TPS65219 driver" >&2
+    exit 1
+fi
 release=$(cat "$obj/include/config/kernel.release")
 modules="$tmp/install/lib/modules"
 mkdir -p "$modules"
@@ -65,8 +81,8 @@ tar --numeric-owner --owner=0 --group=0 -cf "$new/modules.tar" -C "$modules" .
 install -m 0644 "$obj/arch/arm64/boot/Image" "$new/"
 # Compile the SDK board tree with the same console description used by SPL
 # and U-Boot. Keep the SDK source untouched.
-printf '#include "%s.dts"\n#include "header-uart.dtsi"\n' "${DTB%.dtb}" |
-    cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I src/linux \
+printf '#include "%s.dts"\n#include "header-uart.dtsi"\n#include "unused-serdes.dtsi"\n' "${DTB%.dtb}" |
+    cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I src/linux -I "$board" \
         -I "$KERNEL/arch/arm64/boot/dts/ti" -I "$KERNEL/include" - |
     dtc -q -I dts -O dtb -o "$new/$DTB"
 cp "$obj/.config" "$new/config"
