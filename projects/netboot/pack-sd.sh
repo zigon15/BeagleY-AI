@@ -96,5 +96,5 @@ for dir in "$work/stage/raw" "$work/stage/local"; do
 done
 publish
 echo "Packaged netboot V2: $out/sd.img (fixed P3 at LBA $FAT_LBA; select netboot in sudo ./flash.py to expand P2)"
-echo "Boot Manager UART 115200 8N1: Enter boots the installed project; 'l' installs Recovery Firmware."
+echo "Boot Manager UART 1000000 8N1: Enter boots the installed project; 'l' installs Recovery Firmware."
 echo "./netboot.py netboot serves Test Firmware on $SERVER:$PORT/udp."

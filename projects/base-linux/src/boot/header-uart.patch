@@ -1,3 +1,9 @@
+--- a/include/configs/beagley_ai.h
++++ b/include/configs/beagley_ai.h
+@@ -9 +9,2 @@
+-#define __CONFIG_BEAGLEY_AI_H
++#define __CONFIG_BEAGLEY_AI_H
++#define CFG_SYS_BAUDRATE_TABLE { 9600, 19200, 38400, 57600, 115200, 1000000 }
 --- a/arch/arm/dts/k3-am67a-beagley-ai-u-boot.dtsi
 +++ b/arch/arm/dts/k3-am67a-beagley-ai-u-boot.dtsi
 @@ -7,10 +7,10 @@
@@ -20,7 +26,7 @@
  name_kern=Image
 -console=ttyS2,115200n8
 -args_all=setenv optargs ${optargs} earlycon=ns16550a,mmio32,0x02800000
-+console=ttyS1,115200n8
++console=ttyS1,1000000n8
 +args_all=setenv optargs ${optargs} earlycon=ns16550a,mmio32,0x02810000
  	${mtdparts}
  run_kern=booti ${loadaddr} ${rd_spec} ${fdtaddr}

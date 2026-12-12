@@ -17,7 +17,7 @@ parser = argparse.ArgumentParser(
 Phase 2.2: ./projects/netboot/build.py sd builds a compact 360 MiB V2 template.
 Physical order: active P3 Boot Manager at 8 MiB, P1 project at 40 MiB, P2 rootfs at 104 MiB.
 Use sudo ./flash.py to expand P2 to the end of the card.
-Open ./uart.sh at 115200 8N1 (3.3 V, board TX pin 8, RX 10, GND 6).
+Open ./uart.sh at 1000000 8N1 (3.3 V, board TX pin 8, RX 10, GND 6).
 Boot Manager: press a key within 3s or let the automatic network update start.
   Enter (or b)  Verify and boot the installed project without using Ethernet.
   n             Check for a network update now.

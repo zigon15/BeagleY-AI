@@ -3,6 +3,7 @@
 #include <string.h>
 #include "ti_drivers_config.h"
 #include "ti_drivers_open_close.h"
+#include "header-uart.h"
 #include <drivers/bootloader.h>
 #include <kernel/dpl/CacheP.h>
 #include <kernel/dpl/ClockP.h>
@@ -373,6 +374,7 @@ int main(void)
         for (;;) {}
     }
     System_init();
+    configureHeaderUart();
     Drivers_uartOpen();
     UART_Handle uart = gUartHandle[CONFIG_HEADER_UART];
     if (uart == NULL) {

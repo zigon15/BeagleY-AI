@@ -6,7 +6,7 @@
 	};
 
 	chosen {
-		stdout-path = "serial1:115200n8";
+		stdout-path = "serial1:1000000n8";
 	};
 };
 

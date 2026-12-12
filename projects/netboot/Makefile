@@ -56,12 +56,13 @@ $(LOADERS): EXTRA_DEFINES := -DMBEDTLS_CONFIG_FILE=\"sha_config.h\"
 $(PROBES): EXTRA_DEFINES := -DROM_PROBE
 
 # Separate build and signing directories: TI's signing tool uses fixed temporary names.
-$(LOADERS) $(PROBES): $(OBJ)/%/tiboot3.bin: src/bootstrap/main.c src/bootstrap/bootstrap.syscfg Makefile board/sram.patch \
+$(LOADERS) $(PROBES): $(OBJ)/%/tiboot3.bin: src/bootstrap/main.c src/bootstrap/bootstrap.syscfg ../../src/header-uart.h Makefile board/sram.patch \
 		$(SBL)/ti-arm-clang/linker.cmd $(SBL)/ti-arm-clang/makefile \
 		$(SIGN)/rom_image_gen.py $(SIGN)/app_degenerateKey.pem \
 		$(FW)/sysfw-hs-fs-enc.bin $(FW)/sysfw-hs-fs-enc-cert.bin \
 		$(CFG)/boardcfg_blob.bin $(CFG)/boardcfg_sbldata_blob.bin
 	mkdir -p $(@D)
+	cp ../../src/header-uart.h $(@D)/
 	tr -d '\r' < $(SBL)/ti-arm-clang/linker.cmd > $(@D)/linker.cmd
 	patch -s --fuzz=0 $(@D)/linker.cmd < board/sram.patch
 	# The ROM probes need neither SD access nor the updater's pairing key.
