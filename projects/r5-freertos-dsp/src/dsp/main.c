@@ -8,8 +8,21 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+static volatile bool announceOnIdle;
+
 void dspWaitForInterrupt(void)
 {
+    /* Signal readiness only once the worker has blocked on its doorbell.
+     * Otherwise the first request can race the switch to the idle task
+     * and wait for a full periodic tick before the worker runs again. */
+    if (announceOnIdle) {
+        announceOnIdle = false;
+        MAILBOX->dspReady = 1;
+        __memory_fence(__MFENCE_ALL_COLORS);
+        (void)IpcNotify_sendMsg(CSL_CORE_ID_WKUP_R5FSS0_0, VECTOR_CLIENT, DSP_READY, 0);
+        if (notified)
+            return;
+    }
     /* TI's branch-prediction workaround for the PMC handshake. */
     __BPCR = 1;
     asm(" IDLE ");
@@ -46,11 +59,7 @@ void hello_world_main(void *args)
     MAILBOX->dspMmu = MmuP_isEnabled();
     MAILBOX->dspL1d = (uint32_t)CacheP_getL1DCFG();
     bool listening = vectorListen();
-    /* The WKUP task can now issue its first request by IRQ. The shared
-     * ready flag also covers registration in the opposite order. */
-    MAILBOX->dspReady = 1;
-    __memory_fence(__MFENCE_ALL_COLORS);
-    (void)IpcNotify_sendMsg(CSL_CORE_ID_WKUP_R5FSS0_0, VECTOR_CLIENT, DSP_READY, 0);
+    announceOnIdle = listening;
     bool first = true;
     for (;;) {
         /* The initial request may precede registration. After that there is
@@ -64,6 +73,7 @@ void hello_world_main(void *args)
         sumVector();
         if (first) {
             first = false;
+            announceOnIdle = false;
             MAILBOX->dspTicklessHz = ticklessInit();
             __memory_fence(__MFENCE_ALL_COLORS);
             MAILBOX->dspClockChecked = 1;

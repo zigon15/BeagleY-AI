@@ -66,8 +66,23 @@ void _DebugP_logZone(uint32_t zone, char *format, ...)
     va_end(args);
 }
 
+#ifdef TEST_C75
+static bool ipcOnUnmask;
+#endif
 void vPortEnterCritical(void) { ++depth; }
-void vPortExitCritical(void) { assert(depth); --depth; }
+void vPortExitCritical(void)
+{
+    assert(depth);
+    --depth;
+#ifdef TEST_C75
+    if (!depth && ipcOnUnmask) {
+        ipcOnUnmask = false;
+        ++depth;
+        ticklessIpcInterrupt();
+        --depth;
+    }
+#endif
+}
 void vApplicationLoadHook(void) {}
 void vPortTimerTickHandler(void) { xTaskIncrementTick(); }
 void TimerP_stop(uint32_t base) { assert(depth); control &= ~1U; }
@@ -209,6 +224,17 @@ int main(void)
     /* A stopped GTC must not take over the scheduler clock. */
     assert(ticklessInit() == 0);
     assert(!reload && ClockP_getTimeUsec() == 10000);
+#ifdef TEST_C75
+    /* The very first request can be pending when the idle hook unmasks
+     * interrupts. GTC calibration hasn't started, so the timer is periodic. */
+    control = 3;
+    uint32_t periodic = counter;
+    taskENTER_CRITICAL();
+    ipcOnUnmask = true;
+    ticklessWaitForInterrupt();
+    taskEXIT_CRITICAL();
+    assert(!ipcOnUnmask && !waits && counter == periodic && control == 3);
+#endif
     us = gClockCtrl.ticks = 0;
     gtcRunning = true;
     assert(ticklessInit() == 200000000);

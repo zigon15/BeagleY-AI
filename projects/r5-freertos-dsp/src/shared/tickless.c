@@ -69,8 +69,11 @@ bool ticklessTimerInterrupt(void)
 
 void ticklessIpcInterrupt(void)
 {
+    /* The very first request can be delivered when the idle hook unmasks
+     * events, before the GTC is calibrated. Skip IDLE even then; only a
+     * suppressed tick needs the timer backstop. */
+    ipcFired = true;
     if (sleeping) {
-        ipcFired = true;
         /* An IRQ between the final check and IDLE must not strand the task
          * until the original long deadline. Bound that race to one tick. */
         TimerP_stop(gClockCtrl.timerBaseAddr);
