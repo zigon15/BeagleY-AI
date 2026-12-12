@@ -56,12 +56,6 @@
  static int32_t MMCSD_initEMMC(MMCSD_Handle handle)
  {
      int32_t status = SystemP_SUCCESS;
-@@ -1716,3 +1760,4 @@
--                if((SystemP_SUCCESS == status) && (isRetuneNeeded == TRUE))
-+                /* MMCSD_retune dereferences emmcData, which is NULL for SD. */
-+                if(status == SystemP_SUCCESS && isRetuneNeeded && obj->cardType == MMCSD_CARD_TYPE_EMMC)
-                 {
-                     status = MMCSD_retune(handle);
 @@ -1835,5 +1880,7 @@
 -            CacheP_wbInv(obj->dataBufIdx, (trans->blockSize * trans->blockCount), CacheP_TYPE_ALL);
 -
@@ -72,28 +66,6 @@
 +                else
 +                    CacheP_wb(obj->dataBufIdx, trans->blockSize * trans->blockCount, CacheP_TYPE_ALLD);
                  /* Setup ADMA2 descriptor */
-@@ -1893,5 +1940,4 @@
- 
--                SemaphoreP_post(&obj->cmdMutex);
--
-             }
-+            SemaphoreP_post(&obj->cmdMutex);
- 
-@@ -1918,5 +1964,6 @@
- 
--                SemaphoreP_post(&obj->xferMutex);
-             }
-+            /* A timed-out DMA must release its mutex before the SDK retries. */
-+            SemaphoreP_post(&obj->xferMutex);
-         }
-         else
-@@ -1963,5 +2010,5 @@
- 
--                SemaphoreP_post(&obj->cmdMutex);
-             }
-+            SemaphoreP_post(&obj->cmdMutex);
-         }
-     }
 @@ -2951,5 +2998,9 @@
          {
              MMCSD_xferStatusPollingFxn(handle, trans);
