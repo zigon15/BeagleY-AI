@@ -76,7 +76,7 @@ class BootTests(unittest.TestCase):
             test = Path(tmp) / "boot"
             subprocess.run([
                 "cc", "-std=c11", "-O2", "-Wall", "-Werror", "-DSOC_J722S", "-DBUILD_WKUP_R5",
-                "-DENABLE_SCICLIENT_DIRECT", "-I", SRC / "mcu", "-I", SRC / "shared", "-I", WKUP / "generated", "-I", sdk,
+                "-DENABLE_SCICLIENT_DIRECT", "-I", SRC / "app", "-I", SRC / "shared", "-I", WKUP / "generated", "-I", sdk,
                 "-I", sdk / "kernel/freertos/FreeRTOS-Kernel/include",
                 "-I", sdk / "kernel/freertos/portable/TI_ARM_CLANG/ARM_CR5F",
                 Path(__file__).with_name("r5_boot.c"), sdk / "kernel/nortos/dpl/common/printf.c",

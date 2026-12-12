@@ -30,8 +30,8 @@ loads the signed application into on-chip SRAM, the R5F powers up the DSP
 and TI's system firmware authenticates the image.
 
 The DSP then starts while the bootloader loads the R5F application.
-Once FreeRTOS starts, the [first DSP request](src/mcu/main.c) runs alongside
-[Device Manager initialization](src/mcu/startup.c).
+Once FreeRTOS starts, the [first DSP request](src/app/main.c) runs alongside
+[Device Manager initialization](src/app/startup.c).
 
 ## Idle behavior
 

@@ -17,7 +17,7 @@ Give each setup stage its own named function in `setup.py`.
 ## Project layout: `projects/<name>/`
 
 - Each project owns its `Makefile`, executable `build.py` and packaging scripts. Always repackage SD. Linux projects own `src/linux/defconfig` and build against read-only SDK sources. `--skip-linux` may reuse only a verified kernel build from that project. `r5-freertos-dsp` supports only SD. `clean.sh` invokes `make clean`. Keep SD packaging in `pack-sd.sh`. Share downloaded dependencies through `sdk/`; do not use a root Makefile or a shared base disk image.
-- Keep source, linker scripts, and SysConfig inputs in `src/`. For `r5-freertos-dsp`, use `src/{sbl,mcu,dsp,shared}/` and put board-specific generators and patches in `board/`.
+- Keep source, linker scripts, and SysConfig inputs in `src/`. For `r5-freertos-dsp`, use `src/{sbl,app,dsp,shared}/` and put board-specific generators and patches in `board/`.
 - `overlay/` mirrors Linux `/`: `overlay/etc/example.conf` installs as `/etc/example.conf`. `boot/` mirrors the FAT partition root: `boot/extlinux/extlinux.conf` installs as `/extlinux/extlinux.conf` there. Omit `overlay/` for RTOS-only projects and `boot/` when all boot files are generated.
 
 ## Build layout: `build/<name>/`
@@ -37,7 +37,7 @@ Give each setup stage its own named function in `setup.py`.
 
 ## RTOS Task Monitor
 
-FreeRTOS projects should run a low-priority `monitor` task. Use `uxTaskGetSystemState()` and the FreeRTOS run-time counter every `RTOS_MONITOR_PERIOD_MS` (default 4000). In `r5-freertos-dsp`, `src/mcu/task_Monitor.c` reports the WKUP R5F scheduler, including the SCI Server tasks, on the shared UART. Keep the MCU R5F out of the boot image.
+FreeRTOS projects should run a low-priority `monitor` task. Use `uxTaskGetSystemState()` and the FreeRTOS run-time counter every `RTOS_MONITOR_PERIOD_MS` (default 4000). In `r5-freertos-dsp`, `src/app/task_Monitor.c` reports the WKUP R5F scheduler, including the SCI Server tasks, on the shared UART. Keep the MCU R5F out of the boot image.
 
 ```text
 @TASK RTOS monitor:

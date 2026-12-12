@@ -28,7 +28,7 @@ class TicklessTests(unittest.TestCase):
                 "cc", "-std=c11", "-O2", "-Wall", "-Werror", *flags,
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-DSOC_J722S", "-DBUILD_WKUP_R5", "-DportPOINTER_SIZE_TYPE=uintptr_t",
-                "-I", ROOT / "projects/r5-freertos-dsp/src/mcu",
+                "-I", ROOT / "projects/r5-freertos-dsp/src/app",
                 "-I", ROOT / "projects/r5-freertos-dsp/src/shared", "-I", sdk,
                 "-I", kernel, "-I", kernel / "include", "-I", port / "portable/TI_ARM_CLANG/ARM_CR5F",
                 Path(__file__).with_name("r5_tickless.c"), kernel / "list.c",

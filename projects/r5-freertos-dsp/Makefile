@@ -30,12 +30,12 @@ R5_LIB := $(OBJ)/wkup/freertos/freertos.j722s.r5f.ti-arm-clang.release.lib
 DSP_LIB := $(OBJ)/dsp/freertos/freertos.j722s.c75x.ti-c7000.release.lib
 SERVER_LIB := $(OBJ)/wkup/sciserver/sciserver.j722s.wkup-r5f.ti-arm-clang.release.lib
 SMALL_PRINTF := -DPRINTF_DISABLE_SUPPORT_FLOAT -DPRINTF_DISABLE_SUPPORT_EXPONENTIAL
-R5_CFLAGS := -Oz -I$(abspath src/mcu) -I$(abspath src/shared)
+R5_CFLAGS := -Oz -I$(abspath src/app) -I$(abspath src/shared)
 DSP_CFLAGS := --c99 -Dxdc_target_name__=C71 --opt_level=3 --opt_for_speed=0 -DBUILD_C75X \
 	-I$(abspath src/dsp) -I$(abspath src/shared)
-R5_RTOS := src/mcu/application.h src/mcu/rtosprint.h src/mcu/task_Monitor.h src/mcu/task_Monitor.c \
-	src/mcu/boot_profile.h src/mcu/boot_profile.c \
-	src/mcu/task_Uart.h src/mcu/task_Uart.c src/mcu/hardware.c src/mcu/hardware.h
+R5_RTOS := src/app/application.h src/app/rtosprint.h src/app/task_Monitor.h src/app/task_Monitor.c \
+	src/app/boot_profile.h src/app/boot_profile.c \
+	src/app/task_Uart.h src/app/task_Uart.c src/app/hardware.c src/app/hardware.h
 DSP_ELF := $(OBJ)/dsp/dsp.out
 SBL_BIN := $(OBJ)/sbl/sbl.bin
 SD_MHZ ?= auto
@@ -59,7 +59,7 @@ _image: $(OBJ)/sbl/tiboot3.bin $(OBJ)/app pack-sd.sh
 # for the kernel, DPL and application, with all outputs outside the SDK.
 $(R5_LIB): KERNEL_MK := makefile.j722s.r5f.ti-arm-clang
 $(R5_LIB): KERNEL_FLAGS := CFLAGS_release='$(R5_CFLAGS) $(SMALL_PRINTF)'
-$(R5_LIB): $(KERNEL)/makefile.j722s.r5f.ti-arm-clang $(KERNEL)/config/j722s/r5f/FreeRTOSConfig.h src/mcu/FreeRTOSConfig.h
+$(R5_LIB): $(KERNEL)/makefile.j722s.r5f.ti-arm-clang $(KERNEL)/config/j722s/r5f/FreeRTOSConfig.h src/app/FreeRTOSConfig.h
 $(DSP_LIB): KERNEL_MK := makefile.j722s.c75x.ti-c7000
 # C75's idle hook is strong. Keep it out of the scheduler's path; the
 # project hook handles short sleeps and the port handles longer sleeps.
@@ -95,19 +95,20 @@ $(OBJ)/wkup/uart_v0.c $(OBJ)/sbl/uart_v0.c: $(UART) board/uart-tx-ring.patch
 	tr -d '\r' < $< > $@
 	patch -s --fuzz=0 $@ < board/uart-tx-ring.patch
 
-$(R5_ELF): src/mcu/main.c src/mcu/startup.c $(R5_LIB) $(SERVER_LIB) $(R5_RTOS) $(R5_SHARED) $(APP_SHARED) \
-		$(OBJ)/wkup/uart_v0.c src/mcu/mcu.syscfg $(R5)/example.syscfg $(R5)/ti-arm-clang/linker.cmd $(R5)/ti-arm-clang/makefile Makefile
+$(R5_ELF): src/app/main.c src/app/startup.c $(R5_LIB) $(SERVER_LIB) $(R5_RTOS) $(R5_SHARED) $(APP_SHARED) \
+		$(OBJ)/wkup/uart_v0.c src/app/app.syscfg $(R5)/example.syscfg $(R5)/ti-arm-clang/linker.cmd $(R5)/ti-arm-clang/makefile Makefile
 	mkdir -p $(@D)
-	cat $(R5)/example.syscfg src/mcu/mcu.syscfg > $(@D)/example.syscfg
+	cat $(R5)/example.syscfg src/app/app.syscfg > $(@D)/example.syscfg
 	cp $(R5)/ti-arm-clang/linker.cmd $(sort $(R5_SHARED) $(APP_SHARED)) $(R5_RTOS) $(@D)/
-	cp src/mcu/startup.c $(@D)/main.c
+	cp src/app/startup.c $(@D)/main.c
 	cp $< $(@D)/application.c
 	sed -e 's|\.\./example\.syscfg|example.syscfg|g' \
 		-e 's|sciclient_get_version\.c|application.c|g' \
 		-e 's|$${MCU_PLUS_SDK_PATH}/source/kernel/freertos/lib|freertos|g' \
 		-e 's|$${MCU_PLUS_SDK_PATH}/source/drivers/device_manager/sciserver/lib|sciserver|g' \
 		$(R5)/ti-arm-clang/makefile > $(@D)/firmware.mk
-	$(MAKE) -B -C $(@D) -f firmware.mk $(TI_FLAGS) $(CONSOLE_FLAGS) CFLAGS_release='$(R5_CFLAGS)' \
+	# This forced rebuild must not import stale absolute header paths from TI's .d files.
+	$(MAKE) -B -C $(@D) -f firmware.mk DEPS= $(TI_FLAGS) $(CONSOLE_FLAGS) CFLAGS_release='$(R5_CFLAGS)' \
 		FILES_release='uart_v0.c console.c tickless.c $(notdir $(filter %.c,$(R5_RTOS)))' OUTNAME=$(@F) $(@F)
 
 $(DSP_ELF): src/dsp/main.c $(DSP_LIB) $(APP_SHARED) src/dsp/dsp.syscfg $(C75)/main.c $(C75)/ti-c7000/linker.cmd $(C75)/ti-c7000/makefile Makefile
