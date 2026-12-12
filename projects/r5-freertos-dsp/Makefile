@@ -38,7 +38,7 @@ R5_RTOS := src/mcu/application.h src/mcu/rtosprint.h src/mcu/task_Monitor.h src/
 	src/mcu/task_Uart.h src/mcu/task_Uart.c src/mcu/hardware.c src/mcu/hardware.h
 DSP_ELF := $(OBJ)/dsp/dsp.out
 SBL_BIN := $(OBJ)/sbl/sbl.bin
-SD_MHZ ?= 200
+SD_MHZ ?= auto
 APP_SHARED := src/shared/mailbox.h src/shared/gtc_time.h src/shared/dsp_notify.h src/shared/tickless.c
 R5_SHARED := src/shared/mailbox.h src/shared/gtc_time.h src/shared/console.c src/shared/console.h ../../src/header-uart.h
 # Only redirect SysConfig's putchar_ hook. DebugP still serializes complete reports.
@@ -128,18 +128,25 @@ $(DSP_ELF): src/dsp/main.c $(DSP_LIB) $(APP_SHARED) src/dsp/dsp.syscfg $(C75)/ma
 .PHONY: check-speed
 $(OBJ)/sbl/sd_speed.h: check-speed
 	@mkdir -p $(@D)
-	@case "$(SD_MHZ)" in 25|50|100|200) ;; *) echo "Unsupported SD_MHZ"; exit 1;; esac
-	@echo '#define SD_MAX_MHZ $(SD_MHZ)U' | cmp -s - $@ || echo '#define SD_MAX_MHZ $(SD_MHZ)U' > $@
+	@case "$(SD_MHZ)" in auto|25|50|100|200) ;; *) echo "Unsupported SD_MHZ"; exit 1;; esac
+	@printf '#define SD_MAX_MHZ %sU\n#define SD_ROM_HANDOFF %s\n' \
+		$(if $(filter auto,$(SD_MHZ)),200 1,$(SD_MHZ) 0) > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
 
-$(SBL_BIN): src/sbl/main.c $(R5_SHARED) $(OBJ)/sbl/uart_v0.c src/sbl/sd_high_speed.inc src/sbl/sd_boot.h $(OBJ)/sbl/sd_speed.h \
-		$(RPRC) board/profile-auth.patch \
+$(OBJ)/sbl/app_cert.h: $(OBJ)/app board/app-cert.py
+	mkdir -p $(@D)
+	python3 board/app-cert.py $< > $@
+
+$(SBL_BIN): src/sbl/main.c $(R5_SHARED) $(OBJ)/sbl/uart_v0.c src/sbl/sd_high_speed.inc src/sbl/sd_boot.h src/sbl/fat_extent.h $(OBJ)/sbl/sd_speed.h \
+		$(RPRC) board/profile-auth.patch $(OBJ)/sbl/app_cert.h \
 		src/sbl/sbl.syscfg board/board-ddr.py board/mmc1-card-detect.patch board/sd-startup.patch \
 		board/ddr-clock-error.patch $(DDR_DRIVER) $(DDR) $(DDR_REGS) $(MMC) \
 		$(SBL)/example.syscfg $(SBL)/ti-arm-clang/makefile $(SBL)/ti-arm-clang/linker.cmd Makefile
 	mkdir -p $(@D)
 	cat $(SBL)/example.syscfg src/sbl/sbl.syscfg > $(@D)/example.syscfg
 	python3 board/board-ddr.py $(DDR) $(DDR_REGS) > $(@D)/board-ddr.h
-	cp $(SBL)/ti-arm-clang/linker.cmd $(R5_SHARED) src/sbl/sd_boot.h $(@D)/
+	cp $(SBL)/ti-arm-clang/linker.cmd $(R5_SHARED) src/sbl/sd_boot.h src/sbl/fat_extent.h $(@D)/
 	cp $< $(@D)/main.c
 	tr -d '\r' < $(RPRC) > $(@D)/bootloader_rprc.c
 	patch -s --fuzz=0 $(@D)/bootloader_rprc.c < board/profile-auth.patch
@@ -179,7 +186,8 @@ $(OBJ)/app: $(OBJ)/wkup/wkup.rprc $(OBJ)/dsp/dsp.rprc board/check-rprc.py Makefi
 	python3 board/check-rprc.py "$(SW_VERSION)" $(filter %.rprc,$^)
 	cd $(OBJ) && $(NODE) $(BOOT_TOOLS)/multicoreImageGen/multicoreImageGen.js --devID 55 \
 		--out app.multicore wkup/wkup.rprc@1 dsp/dsp.rprc@3
-	cd $(OBJ) && python3 $(SIGN)/appimage_x509_cert_gen.py --bin app.multicore --authtype 0 \
+	# TIFS moves the authenticated payload to the certificate start in SRAM or DDR.
+	cd $(OBJ) && python3 $(SIGN)/appimage_x509_cert_gen.py --bin app.multicore --authtype 2 \
 		--loadaddr C2000000 --key $(KEY) --keyversion 1.5 --output $@
 	openssl x509 -inform DER -in $@ -noout
 

@@ -12,3 +12,12 @@
 +        DebugP_assert(FALSE);
      }
  }
+@@ -209,1 +214,3 @@
+-    ClockP_usleep(500U);
++    /* Service independent peripherals while the PHY trains. */
++    extern void Sbl_trainingWindow(unsigned completed);
++    Sbl_trainingWindow(0);
+@@ -262,2 +269,3 @@
+         HW_WR_REG32((CSL_WKUP_CTRL_MMR0_CFG0_BASE + DDR_FSP_CLKCHNG_ACK), 0x0U);
++        Sbl_trainingWindow(counter + 1U);
+     }

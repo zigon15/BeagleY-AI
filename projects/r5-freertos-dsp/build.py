@@ -12,7 +12,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description="Build FreeRTOS + DSP firmware and repackage the standalone SD image.")
 parser.add_argument("target", choices=["sd"], nargs="?", default="sd")
 parser.add_argument("--sd-mhz", type=int, choices=(25, 50, 100, 200),
-                    help="SD clock ceiling; the loader verifies the mode and falls back on failure")
+                    help="force full SD initialization with this clock ceiling (default: reuse ROM, then up to 200 MHz on fallback)")
 parser.add_argument("-j", "--jobs", nargs="?", const="", metavar="N", help="parallel Make jobs")
 argv = sys.argv[1:]
 for index, arg in enumerate(argv[:-1]):

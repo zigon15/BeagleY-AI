@@ -19,6 +19,7 @@ struct boot_timing {
     uint64_t prepareStart, requested, clocked, powered, ramReady, copyStart, dspLoaded, dmLoaded;
     uint64_t launchCount, cacheDone, dspReleased, sdRestored, flushStart, flushed, handoff;
     uint32_t ddrHz, sdWidth, sdDma, sdTap;
+    uint32_t romRead;
 };
 
 /* Separate cache lines: WKUP writes the final handoff after C75 has started.

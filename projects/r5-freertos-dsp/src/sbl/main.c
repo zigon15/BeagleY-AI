@@ -10,11 +10,17 @@
 #include "gtc_time.h"
 #include "mailbox.h"
 #include "sd_boot.h"
+#include "app_cert.h"
 
-/* Must match the signing address and the SBL linker script's APPIMAGE region. */
+/* Use the same MCU SRAM bank as the Boot Manager (no MCU core required).
+ * Larger images and cards without a usable ROM handoff load into DDR. */
+#define PREFETCH ((uint8_t *)CSL_MCU_MSRAM_256K1_RAM_BASE)
 static uint8_t image[4 * 1024 * 1024] __attribute__((aligned(128), section(".bss.filebuf")));
 static struct boot_timing timing;  /* SRAM until DDR is ready */
 static DDR_Params *pendingDDR;
+static Bootloader_Handle loader;
+static Bootloader_BootImageInfo info;
+static bool switching, reading;
 /* The J722S SDK exports these two stages of Bootloader_socCpuPowerOnReset. */
 int32_t Bootloader_socCpuPowerOnResetC7x(uint32_t cpuId, uintptr_t entry, uint32_t initRam);
 void Bootloader_socInitC7xL2Sram(uint32_t cpuId);
@@ -39,8 +45,8 @@ static void require(int success, const char *stage)
     }
 }
 
-/* Keep UART, UDMA and the card's initialization buffers in WKUP SRAM.
- * Defer DDR until ACMD41 has started the card's power-up sequence. */
+/* Keep UART, UDMA and card state in WKUP SRAM. Start training after
+ * either the ROM card's CMD6 query or the full driver's first ACMD41. */
 int32_t Sbl_initDDR(DDR_Params *params)
 {
     timing.uartStartUs = ClockP_getTimeUsec();
@@ -55,6 +61,61 @@ int32_t Sbl_initDDR(DDR_Params *params)
                "-{I} LPDDR4: %u Hz, %u handshakes\r\n", (uint32_t)params->clk1Freq, params->fshcount);
     pendingDDR = params;
     return SystemP_SUCCESS;
+}
+
+static bool parseImage(uint8_t *buffer)
+{
+    Bootloader_Params params;
+    Bootloader_Params_init(&params);
+    params.memArgsAppImageBaseAddr = (uintptr_t)buffer;
+    loader = Bootloader_open(CONFIG_BOOTLOADER_SD_SBL, &params);
+    require(loader != NULL, "bootloader open");
+    ((Bootloader_Config *)loader)->scratchMemPtr = buffer;
+    Bootloader_BootImageInfo_init(&info);
+    timing.parseStart = gtcCount();
+    int32_t status = Bootloader_parseMultiCoreAppImage(loader, &info);
+    timing.parsed = gtcCount();
+    if (status != SystemP_SUCCESS) {
+        Bootloader_close(loader);
+        loader = NULL;
+        return false;
+    }
+    return true;
+}
+
+/* The PHY runs autonomously between PLL handshakes. Never touch DDR or
+ * release a core here. The SDK still performs every frequency change. */
+void Sbl_trainingWindow(unsigned completed)
+{
+    if (completed == 0) {
+        uint64_t start = ClockP_getTimeUsec();
+        if (switching)
+            switching = Sbl_sdSwitchRom();
+        while (ClockP_getTimeUsec() - start < 500U) {}
+    } else if (completed == 1 && switching) {
+        switching = false;
+        reading = Sbl_sdPrefetch(PREFETCH, CSL_MCU_MSRAM_256K1_RAM_SIZE, &timing.imageBytes);
+        if (reading) {
+            timing.readStart = gtcCount();
+            Sbl_prepareDsp();
+        }
+    } else if (completed == 3 && reading) {
+        reading = false;
+        if (!Sbl_sdFinish())
+            return;
+        timing.readEnd = gtcCount();
+        CacheP_inv(PREFETCH, (timing.imageBytes + 511U) & ~511U, CacheP_TYPE_ALLD);
+        /* Earlier cards used an absolute DDR destination. Only give TIFS
+         * this build's move-to-certificate-start image before DDR is up.
+         * Matching the certificate never replaces payload authentication. */
+        if (timing.imageBytes == SIGNED_APP_BYTES && !memcmp(PREFETCH, appCert, sizeof(appCert)) &&
+            parseImage(PREFETCH)) {
+            timing.romRead = 1;
+            timing.sdMHz = 50;
+            timing.sdWidth = 4;
+            timing.sdDma = 1;
+        }
+    }
 }
 
 void Sbl_trainDDR(void)
@@ -93,8 +154,8 @@ int32_t Sbl_initUdma(Udma_DrvHandle handle, const Udma_InitPrms *params)
     return status;
 }
 
-/* While CMD11 holds the SD clock gated, prepare the DSP in reset. This is
- * independent of the image; no code is copied or run until authentication. */
+/* Prepare the DSP in reset during DDR training or CMD11 settling.
+ * No code is copied or run until authentication. */
 void Sbl_prepareDsp(void)
 {
     if (timing.ramReady)
@@ -139,10 +200,7 @@ static bool openCard(unsigned ceiling)
     CacheP_inv(image, 512, CacheP_TYPE_ALLD);
     if (image[510] != 0x55 || image[511] != 0xaa)
         return false;
-    uint32_t dma = card->object->enableDma;
-    card->object->enableDma = false;
     timing.sdMHz = Sbl_sdSelect(card, &timing.sdTap);
-    card->object->enableDma = dma;
     if (!timing.sdMHz)
         return false;
     if (timing.sdMHz == 25)
@@ -183,17 +241,8 @@ static bool readApp(void)
     return bytes == size;
 }
 
-int main(void)
+static void loadFromFat(void)
 {
-    if (Bootloader_socWaitForFWBoot() != SystemP_SUCCESS ||
-        Bootloader_socOpenFirewalls() != SystemP_SUCCESS)
-        for (;;) {}
-    System_init();
-    /* Pair WKUP_TIMER0 with the newly enabled GTC. Their epochs differ. */
-    timing.gtcHz = gtcFrequency();
-    timing.initUs = ClockP_getTimeUsec();
-    timing.initCount = gtcCount();
-
     unsigned ceiling = SD_MAX_MHZ;
     while (!openCard(ceiling)) {
         closeCard();
@@ -219,18 +268,31 @@ int main(void)
         timing.mountStart = gtcCount();
     }
     Sbl_sdPowerDown();
+    require(parseImage(image), "parse app");
+}
 
-    Bootloader_Params params;
-    Bootloader_Params_init(&params);
-    params.memArgsAppImageBaseAddr = (uintptr_t)image;
-    Bootloader_Handle loader = Bootloader_open(CONFIG_BOOTLOADER_SD_SBL, &params);
-    require(loader != NULL, "bootloader open");
-    ((Bootloader_Config *)loader)->scratchMemPtr = image;
-    Bootloader_BootImageInfo info;
-    Bootloader_BootImageInfo_init(&info);
-    timing.parseStart = gtcCount();
-    require(Bootloader_parseMultiCoreAppImage(loader, &info) == SystemP_SUCCESS, "parse app");
-    timing.parsed = gtcCount();
+int main(void)
+{
+    if (Bootloader_socWaitForFWBoot() != SystemP_SUCCESS ||
+        Bootloader_socOpenFirewalls() != SystemP_SUCCESS)
+        for (;;) {}
+    System_init();
+    /* Pair WKUP_TIMER0 with the newly enabled GTC. Their epochs differ. */
+    timing.gtcHz = gtcFrequency();
+    timing.initUs = ClockP_getTimeUsec();
+    timing.initCount = gtcCount();
+    if (SD_ROM_HANDOFF && SIGNED_APP_BYTES <= CSL_MCU_MSRAM_256K1_RAM_SIZE &&
+        pendingDDR && pendingDDR->fshcount == 3 && Sbl_sdProbeRom()) {
+        switching = true;
+        timing.sdOpen = gtcCount();
+        Sbl_trainDDR();
+        if (!timing.romRead) {
+            DebugP_log("-{I} ROM SD handoff unavailable; using full card initialization\r\n");
+            Sbl_sdAbortRom();
+        }
+    }
+    if (!timing.romRead)
+        loadFromFat();
 
     /* Never request, clock or release the MCU R5F. Drop any inherited device
      * vote without shutting down the MCU domain used for warm resets. */
@@ -268,9 +330,11 @@ int main(void)
     timing.blockedUs = consoleBlockedUs();
     Drivers_uartClose();
     Bootloader_close(loader);
-    Board_driversClose();
-    Drivers_close();
-    /* The signed image is in DDR; only release the SD controller, not DDR. */
+    if (!timing.romRead) {
+        Board_driversClose();
+        Drivers_close();
+    }
+    /* The running firmware needs DDR but no longer needs MMC1. */
     (void)SOC_moduleClockEnable(TISCI_DEV_MMCSD1, 0);
     timing.handoff = gtcCount();
     *BOOT_TIMING = timing;

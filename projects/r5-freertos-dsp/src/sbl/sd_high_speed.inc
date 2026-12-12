@@ -3,6 +3,7 @@
  * MMC1 on BeagleY-AI: separate SD power (GPIO1_50) and I/O voltage (1_49).
  * The regulator GPIO, not SDHCI V1P8_SIGNAL_ENA, selects the I/O voltage. */
 #include "ti_drivers_config.h"
+#include "fat_extent.h"
 
 static uint32_t sdCeiling;
 static bool voltageSwitch;
@@ -99,32 +100,34 @@ static void sdInputTap(const CSL_mmc_sscfgRegs *phy, unsigned tap)
     CSL_REG32_FINS(&phy->PHY_CTRL_4_REG, MMC_SSCFG_PHY_CTRL_4_REG_ITAPCHGWIN, 0U);
 }
 
-/* Manual tuning: errors are expected at the edges of the sampling window.
- * Use bounded single-block PIO, without the driver's normal retries/CMD12. */
-static bool sdTuneBlock(uint32_t base)
+/* A ROM handoff has no SDK card object or known RCA. Use bounded reads
+ * which need neither CMD13 nor the driver's normal retries/reset sequence.
+ * The same PIO path handles errors at the edges of the CMD19 tuning window. */
+static void beginPio(uint32_t base, uint32_t command, uint32_t arg, unsigned size)
 {
-    static const uint8_t pattern[64] = {
-        0xff,0x0f,0xff,0x00,0xff,0xcc,0xc3,0xcc,0xc3,0x3c,0xcc,0xff,0xfe,0xff,0xfe,0xef,
-        0xff,0xdf,0xff,0xdd,0xff,0xfb,0xff,0xfb,0xbf,0xff,0x7f,0xff,0x77,0xf7,0xbd,0xef,
-        0xff,0xf0,0xff,0xf0,0x0f,0xfc,0xcc,0x3c,0xcc,0x33,0xcc,0xcf,0xff,0xef,0xff,0xee,
-        0xff,0xfd,0xff,0xfd,0xdf,0xff,0xbf,0xff,0xbb,0xff,0xf7,0xff,0xf7,0x7f,0x7b,0xde,
-    };
     const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)base;
-    uint32_t data[16];
     MMCSD_Transaction cmd;
     MMCSD_initTransaction(&cmd);
-    cmd.cmd = MMCSD_SD_CMD(19);
+    cmd.cmd = command;
+    cmd.arg = arg;
     cmd.dir = MMCSD_CMD_XFER_TYPE_READ;
-    cmd.blockSize = sizeof(data);
+    cmd.blockSize = size;
     const uint16_t ready = CSL_MMC_CTLCFG_NORMAL_INTR_STS_BUF_RD_READY_MASK;
     const uint16_t done = CSL_MMC_CTLCFG_NORMAL_INTR_STS_XFER_COMPLETE_MASK;
     MMCSD_halNormalIntrStatusClear(base, MMCSD_INTERRUPT_ALL_NORMAL);
     MMCSD_halErrorIntrStatusClear(base, MMCSD_INTERRUPT_ALL_ERROR);
     MMCSD_halNormalIntrStatusEnable(base, ready | done | CSL_MMC_CTLCFG_NORMAL_INTR_STS_CMD_COMPLETE_MASK);
     MMCSD_halErrorIntrStatusEnable(base, MMCSD_INTERRUPT_ALL_ERROR);
-    CSL_REG16_WR(&regs->BLOCK_SIZE, sizeof(data));
+    CSL_REG16_WR(&regs->BLOCK_SIZE, size);
     CSL_REG16_WR(&regs->BLOCK_COUNT, 1);
     MMCSD_halSendCommand(base, &cmd);
+}
+
+static bool finishPio(uint32_t base, uint32_t *data, unsigned size, unsigned timeoutUs)
+{
+    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)base;
+    const uint16_t ready = CSL_MMC_CTLCFG_NORMAL_INTR_STS_BUF_RD_READY_MASK;
+    const uint16_t done = CSL_MMC_CTLCFG_NORMAL_INTR_STS_XFER_COMPLETE_MASK;
     bool read = false;
     uint64_t start = ClockP_getTimeUsec();
     do {
@@ -133,16 +136,29 @@ static bool sdTuneBlock(uint32_t base)
             break;
         if (!read && (status & ready)) {
             MMCSD_halNormalIntrStatusClear(base, ready);
-            for (unsigned i = 0; i < 16; ++i)
+            for (unsigned i = 0; i < size / 4; ++i)
                 data[i] = CSL_REG32_RD(&regs->DATA_PORT);
             read = true;
         }
         if (read && (status & done))
-            return !memcmp(data, pattern, sizeof(data));
-    } while (ClockP_getTimeUsec() - start < 250);
+            return true;
+    } while (ClockP_getTimeUsec() - start < timeoutUs);
     MMCSD_halLinesResetCmd(base);
     MMCSD_halLinesResetDat(base);
     return false;
+}
+
+static bool sdTuneBlock(uint32_t base)
+{
+    static const uint8_t pattern[64] = {
+        0xff,0x0f,0xff,0x00,0xff,0xcc,0xc3,0xcc,0xc3,0x3c,0xcc,0xff,0xfe,0xff,0xfe,0xef,
+        0xff,0xdf,0xff,0xdd,0xff,0xfb,0xff,0xfb,0xbf,0xff,0x7f,0xff,0x77,0xf7,0xbd,0xef,
+        0xff,0xf0,0xff,0xf0,0x0f,0xfc,0xcc,0x3c,0xcc,0x33,0xcc,0xcf,0xff,0xef,0xff,0xee,
+        0xff,0xfd,0xff,0xfd,0xdf,0xff,0xbf,0xff,0xbb,0xff,0xf7,0xff,0xf7,0x7f,0x7b,0xde,
+    };
+    uint32_t data[16];
+    beginPio(base, MMCSD_SD_CMD(19), 0, sizeof(data));
+    return finishPio(base, data, sizeof(data), 250) && !memcmp(data, pattern, sizeof(data));
 }
 
 static bool sdTune(const MMCSD_Attrs *attrs, uint32_t *selected)
@@ -164,42 +180,54 @@ static bool sdTune(const MMCSD_Attrs *attrs, uint32_t *selected)
     return sdTuneBlock(attrs->ctrlBaseAddr);
 }
 
-uint32_t Sbl_sdSelect(MMCSD_Handle handle, uint32_t *tap)
+static bool highSpeedCapable(const MMCSD_Attrs *attrs)
 {
-    MMCSD_Config *card = handle;
-    const MMCSD_Attrs *attrs = card->attrs;
+    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)attrs->ctrlBaseAddr;
+    return (attrs->supportedModes & MMCSD_SUPPORT_SD_HS) &&
+           (regs->CAPABILITIES & CSL_MMC_CTLCFG_CAPABILITIES_HIGH_SPEED_SUPPORT_MASK);
+}
+
+/* CMD6 group 1: query the common modes, then check the switch response.
+ * On the ROM path both commands run across DDR initialization steps. */
+static void querySpeed(uint32_t base)
+{
+    beginPio(base, MMCSD_SD_CMD(6), 0x00fffff1U, 64);
+}
+
+static bool supported(const uint8_t *data, unsigned mode)
+{
+    return (data[13] & (1U << mode)) && !(data[17] && (data[29] & (1U << mode)));
+}
+
+static unsigned switchSpeed(const MMCSD_Attrs *attrs, unsigned timeoutUs)
+{
+    uint32_t words[16];
+    const uint8_t *data = (const uint8_t *)words;
+    if (!finishPio(attrs->ctrlBaseAddr, words, sizeof(words), timeoutUs))
+        return 0;
+    unsigned mode = 1;
+    if (voltageSwitch) {
+        const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)attrs->ctrlBaseAddr;
+        mode = 2;
+        if (sdCeiling == 200 && (data[13] & 8U) &&
+            (regs->CAPABILITIES & CSL_MMC_CTLCFG_CAPABILITIES_SDR104_SUPPORT_MASK))
+            mode = 3;
+    }
+    if (!supported(data, mode))
+        return 0;
+    beginPio(attrs->ctrlBaseAddr, MMCSD_SD_CMD(6), 0x80fffff0U | mode, 64);
+    return mode;
+}
+
+static uint32_t finishSpeed(const MMCSD_Attrs *attrs, unsigned mode, uint32_t *tap, unsigned timeoutUs)
+{
     const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)attrs->ctrlBaseAddr;
     const CSL_mmc_sscfgRegs *phy = (const CSL_mmc_sscfgRegs *)attrs->ssBaseAddr;
-    uint8_t *data = card->object->tempDataBuf;
-    if (sdCeiling == 25 || !card->object->sdData->specVersion ||
-        !(attrs->supportedModes & MMCSD_SUPPORT_SD_HS) ||
-        !(regs->CAPABILITIES & CSL_MMC_CTLCFG_CAPABILITIES_HIGH_SPEED_SUPPORT_MASK))
-        return voltageSwitch ? 0 : 25;
-
-    /* SD CMD6 group 1: query at the identification rate, then select the
-     * fastest mode shared by the card, the controller and the board. */
-    unsigned mode = 1;
-    for (unsigned change = 0; change <= 1; ++change) {
-        MMCSD_Transaction cmd;
-        MMCSD_initTransaction(&cmd);
-        cmd.cmd = MMCSD_SD_CMD(6);
-        cmd.arg = (change << 31) | 0x00fffff0U | mode;
-        cmd.dir = MMCSD_CMD_XFER_TYPE_READ;
-        cmd.blockSize = 64;
-        cmd.dataBuf = data;
-        memset(data, 0, 64);
-        if (MMCSD_transfer(handle, &cmd) != SystemP_SUCCESS)
-            return 0;
-        if (!change && voltageSwitch) {
-            mode = 2;
-            if (sdCeiling == 200 && (data[13] & 8U) &&
-                (regs->CAPABILITIES & CSL_MMC_CTLCFG_CAPABILITIES_SDR104_SUPPORT_MASK))
-                mode = 3;
-        }
-        if (!(data[13] & (1U << mode)) || (data[17] && (data[29] & (1U << mode))) ||
-            (change && (data[16] & 15U) != mode))
-            return 0;
-    }
+    uint32_t words[16];
+    const uint8_t *data = (const uint8_t *)words;
+    if (!mode || !finishPio(attrs->ctrlBaseAddr, words, sizeof(words), timeoutUs) ||
+        !supported(data, mode) || (data[16] & 15U) != mode)
+        return 0;
 
     const unsigned mhz = 25U << mode;
     CSL_REG16_FINS(&regs->CLOCK_CONTROL, MMC_CTLCFG_CLOCK_CONTROL_SD_CLK_ENA, 0U);
@@ -221,4 +249,96 @@ uint32_t Sbl_sdSelect(MMCSD_Handle handle, uint32_t *tap)
     if (voltageSwitch && !sdTune(attrs, tap))
         return 0;
     return mhz;
+}
+
+uint32_t Sbl_sdSelect(MMCSD_Handle handle, uint32_t *tap)
+{
+    MMCSD_Config *card = handle;
+    if (sdCeiling == 25 || !card->object->sdData->specVersion || !highSpeedCapable(card->attrs))
+        return voltageSwitch ? 0 : 25;
+    querySpeed(card->attrs->ctrlBaseAddr);
+    unsigned mode = switchSpeed(card->attrs, 100000);
+    return finishSpeed(card->attrs, mode, tap, 100000);
+}
+
+static bool romSector(uint32_t lba, uint32_t *data)
+{
+    const uint32_t base = CSL_MMCSD1_CTL_CFG_BASE;
+    beginPio(base, MMCSD_MMC_CMD(17), lba, 512);
+    return finishPio(base, data, 512, 3000);
+}
+
+bool Sbl_sdProbeRom(void)
+{
+    MMCSD_Config *card = &gMmcsdConfig[CONFIG_MMCSD0];
+    const uint32_t base = card->attrs->ctrlBaseAddr;
+    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)base;
+    /* J722S ROM leaves MMC1 selected: 4-bit, 3.3 V, 200 MHz / 8,
+     * last single-block read returned READY_FOR_DATA in transfer state. */
+    if (!highSpeedCapable(card->attrs) || card->attrs->inputClkFreq != 200000000U ||
+        regs->HOST_CONTROL1 != 2 || regs->POWER_CONTROL != 15 || regs->CLOCK_CONTROL != 0x407 ||
+        (regs->PRESENTSTATE & 0x00f00007U) != 0x00f00000U ||
+        (regs->COMMAND >> 8) != 17 || regs->RESPONSE[0] != 0x900 || regs->ERROR_INTR_STS)
+        return false;
+    querySpeed(base);
+    return true;
+}
+
+bool Sbl_sdSwitchRom(void)
+{
+    return switchSpeed(gMmcsdConfig[CONFIG_MMCSD0].attrs, 4000) == 1;
+}
+
+bool Sbl_sdPrefetch(uint8_t *buffer, uint32_t capacity, uint32_t *bytes)
+{
+    MMCSD_Config *card = &gMmcsdConfig[CONFIG_MMCSD0];
+    const uint32_t base = card->attrs->ctrlBaseAddr;
+    uint32_t lba, tap;
+    if (finishSpeed(card->attrs, 1, &tap, 3000) != 50 || !appExtent(romSector, capacity, &lba, bytes))
+        return false;
+
+    MMCSD_Transaction read;
+    MMCSD_initTransaction(&read);
+    read.cmd = MMCSD_MMC_CMD(18);
+    read.arg = lba;
+    read.dir = MMCSD_CMD_XFER_TYPE_READ;
+    read.blockCount = (*bytes + 511) / 512;
+    read.dataBuf = buffer;
+    read.autoCmdEn = 1; /* Auto CMD12, no RCA needed */
+    read.enableDma = 1;
+    MMCSD_halNormalIntrStatusClear(base, MMCSD_INTERRUPT_ALL_NORMAL);
+    MMCSD_halErrorIntrStatusClear(base, MMCSD_INTERRUPT_ALL_ERROR);
+    CacheP_wbInv(buffer, read.blockCount * 512, CacheP_TYPE_ALLD);
+    if (MMCSD_setupADMA2(card, gADMA2Desc, &read, read.blockCount * 512) != SystemP_SUCCESS)
+        return false;
+    MMCSD_halSendCommand(base, &read);
+    return true;
+}
+
+bool Sbl_sdFinish(void)
+{
+    const uint32_t base = CSL_MMCSD1_CTL_CFG_BASE;
+    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)base;
+    uint64_t start = ClockP_getTimeUsec();
+    const uint16_t done = CSL_MMC_CTLCFG_NORMAL_INTR_STS_XFER_COMPLETE_MASK |
+                          CSL_MMC_CTLCFG_NORMAL_INTR_STS_CMD_COMPLETE_MASK;
+    do {
+        uint16_t status = regs->NORMAL_INTR_STS;
+        if (regs->ERROR_INTR_STS)
+            break;
+        if ((status & done) == done && !(regs->PRESENTSTATE & 7U))
+            return true;
+    } while (ClockP_getTimeUsec() - start < 10000U);
+    return false;
+}
+
+void Sbl_sdAbortRom(void)
+{
+    /* A failed CMD18 may leave the card sending data even if the host has
+     * reset its data line. Stop ADMA, then give CMD0 a fresh 3.3 V card. */
+    MMCSD_halSoftReset(CSL_MMCSD1_CTL_CFG_BASE);
+    GPIO_pinWriteLow(SD_POWER_BASE_ADDR, SD_POWER_PIN);
+    ClockP_usleep(2000);
+    GPIO_pinWriteHigh(SD_POWER_BASE_ADDR, SD_POWER_PIN);
+    ClockP_usleep(5000);
 }

@@ -67,29 +67,37 @@ void reportBootTiming(uint32_t hz, uint64_t appUs, uint64_t roundTripUs)
     step(&r, "Remaining system init (GTC/SD/GPIO)", b.initUs);
 
 #define AT(count) stamp(&b, (count))
-    step(&r, "MMC1 through first ACMD41", AT(b.ddrStart));
+    step(&r, "SD initialization before DDR", AT(b.ddrStart));
     step(&r, "DDR initialization", AT(b.ddrDone));
     step(&r, "DDR clock and memory checks", AT(b.ddrCheck));
-    if (b.prepareStart <= b.sdOpen) {
+    if (b.prepareStart < b.ddrDone) {
+        duration(&r, "  C75 setup during training", gtcToUsec(b.ramReady - b.prepareStart, hz));
+    } else if (b.prepareStart <= b.sdOpen) {
         step(&r, "MMC1 through CMD11", AT(b.prepareStart));
         dspPreparation(&r, &b);
     }
-    step(&r, "MMC1 remaining open", AT(b.sdOpen));
-    step(&r, "SD speed negotiation and check", AT(b.sdReady));
-    step(&r, "UDMA and board open", AT(b.dmaOpen));
-    if (b.mountStart != b.dmaOpen)
-        step(&r, "Failed high-speed load and recovery", AT(b.mountStart));
-    step(&r, "FAT mount", AT(b.mounted));
-    step(&r, "App open and size", AT(b.fileOpen));
-    step(&r, "Load log enqueue", AT(b.readStart));
-    step(&r, "SD app read", AT(b.readEnd));
-    step(&r, "File close and loader open", AT(b.parseStart));
-    if (b.authenticated)
-        step(&r, "Image authentication", AT(b.authenticated));
-    step(&r, "Multicore header parse", AT(b.parsed));
-    if (b.prepareStart > b.sdOpen) {
-        step(&r, "MCU power release", AT(b.prepareStart));
-        dspPreparation(&r, &b);
+    if (b.romRead) {
+        duration(&r, "  ROM SD handoff and FAT check", gtcToUsec(b.readStart - b.sdOpen, hz));
+        duration(&r, "  SD read to completion check", gtcToUsec(b.readEnd - b.readStart, hz));
+        duration(&r, "  SRAM authentication and parse", gtcToUsec(b.parsed - b.parseStart, hz));
+    } else {
+        step(&r, "MMC1 remaining open", AT(b.sdOpen));
+        step(&r, "SD speed negotiation and check", AT(b.sdReady));
+        step(&r, "UDMA and board open", AT(b.dmaOpen));
+        if (b.mountStart != b.dmaOpen)
+            step(&r, "Failed high-speed load and recovery", AT(b.mountStart));
+        step(&r, "FAT mount", AT(b.mounted));
+        step(&r, "App open and size", AT(b.fileOpen));
+        step(&r, "Load log enqueue", AT(b.readStart));
+        step(&r, "SD app read", AT(b.readEnd));
+        step(&r, "File close and loader open", AT(b.parseStart));
+        if (b.authenticated)
+            step(&r, "Image authentication", AT(b.authenticated));
+        step(&r, "Multicore header parse", AT(b.parsed));
+        if (b.prepareStart > b.sdOpen) {
+            step(&r, "MCU power release", AT(b.prepareStart));
+            dspPreparation(&r, &b);
+        }
     }
     step(&r, "Core checks and copy setup", AT(b.copyStart));
     step(&r, "C75 firmware copy", AT(b.dspLoaded));
