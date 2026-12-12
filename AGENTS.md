@@ -22,6 +22,37 @@ Give each setup stage its own named function in `setup.py`.
 - Publish `sd/sd.img` with `sd/build-info.txt` (Git revision and dirty status, SDK and toolchain versions, artifact SHA-256). `flash.py` prefers `sd/sd.img` to legacy `sd.img`. `clean.sh` removes only `build/<name>/`.
 - `projects/netboot/` owns the SRAM-only WKUP R5F updater and recovery card. `netboot.py` serves verified artifacts to the paired card. Compatible projects publish their artifacts and checksums in `deploy/`. Preserve `build/netboot/work/netboot.key` across normal builds. Building never configures the host network, runs servers, or writes a device.
 
+## Logging
+
+- Begin firmware UART logs with two newlines and `----- STARTUP {project} -----`, using the project directory name. Use `\r\n` line endings.
+- Prefix standalone messages with `@INFO`, `@WARN`, `@ERROR` or `@TASK`. For a block, end the header with `:` and prefix each detail with `-{I}`, `-{W}` or `-{E}` according to its severity.
+- End every block with `-COMPLETE\r\n\r\n`, leaving one blank line after the terminator, even on failure. The terminator marks the end of a block, not success.
+- Use the same format for host benchmark results. Keep UART printing out of timed loops. Use `rtosPrintf()` for task-safe output and send a complete report in one call.
+- Use **1,000,000 baud, 8N1, no flow control** throughout the shared MAIN_UART1 console handoff: Boot Manager, recovery, RTOS, SPL, TF-A, OP-TEE, U-Boot, Linux and `./uart.sh`. On MCU+ SDK targets use 16× sampling with the 48 MHz clock (divisor 3).
+
+## RTOS Task Monitor
+
+FreeRTOS projects should run a low-priority `monitor` task. Use `uxTaskGetSystemState()` and the FreeRTOS run-time counter every `RTOS_MONITOR_PERIOD_MS` (default 4000). In `r5-freertos-dsp`, `src/mcu/task_Monitor.c` reports the WKUP R5F scheduler, including the SCI Server tasks, on the shared UART. Keep the MCU R5F out of the boot image.
+
+```text
+@TASK RTOS monitor:
+----------------------------------------------------------
+ HEAP: MinEverFree: 28240 Bytes | CurrentFree: 28240 Bytes
+----------------------------------------------------------
+Task         State  Prio   MinFree(B)   OK?   CPU%
+----------------------------------------------------------
+monitor      R      1      2400         OK     0.2%
+IDLE         R      0      3104         OK    99.8%
+Tmr Svc      B      31     832          OK     0.0%
+----------------------------------------------------------
+-COMPLETE
+
+```
+
+- Keep the fixed columns and separators. The table is the exception to the detail prefixes.
+- CPU% is the task run-time delta divided by the total counter delta, with one decimal place. Print `--` until a previous sample exists.
+- `MinFree(B)` is `usStackHighWaterMark * sizeof(StackType_t)`. Report `OVERFLOW?` below 16 free stack words, `LOW` below 32, otherwise `OK`.
+
 ## Git commits
 
 - Use Conventional Commits: `type(project): summary` for project-specific
