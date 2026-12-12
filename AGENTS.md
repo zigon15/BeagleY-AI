@@ -2,7 +2,12 @@
 
 This workspace is for experimenting with the BeagleY-AI development board and learning how to use it.
 
-Do not create README files anywhere in this repository.
+## README files
+
+- Allow `README.md` only at the repository root and directly in each `projects/<name>/` directory.
+- Keep each README concise. Explain what the repository or project does and what makes it interesting, such as a hardware feature, design decision or optimization.
+- Prefer measured hardware results to estimates. State what was measured and where the timing starts and ends.
+- Omit setup, build, flashing and usage instructions, including command references.
 
 ## Setup
 
