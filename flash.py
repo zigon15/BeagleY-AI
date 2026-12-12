@@ -92,6 +92,9 @@ def available_images() -> dict[str, Path]:
                 if image.is_file():
                     images[project.name] = image
                     break
+    bootstrap = ROOT / "build/base-linux/netboot-sd/sd.img"
+    if bootstrap.is_file():
+        images["Ethernet boot (U-Boot only; Linux from host)"] = bootstrap
     return images
 
 
@@ -119,8 +122,8 @@ def confirm_erase(prompt: str) -> bool:
 def main() -> None:
     images = available_images()
     if not images:
-        sys.exit("No built project images. Run the project's build.py sd first.")
-    project = select_label("Which project should be flashed?", list(images))
+        sys.exit("No built images. Run the project's build.py sd or ./projects/base-linux/build.py netboot-sd.")
+    project = select_label("Which SD image should be flashed?", list(images))
     image = images[project]
     cards = available_cards(image.stat().st_size)
     if not cards:
