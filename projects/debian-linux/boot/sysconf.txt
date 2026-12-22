@@ -1,0 +1,1 @@
+# BeagleBoard first-boot settings. Leave empty to use the Debian image defaults.

@@ -99,4 +99,3 @@ read -r config_digest _ < <(sha256sum "$kernel/config")
 
 publish_outputs work/stage sd
 echo "Packaged $OUT/sd/sd.img (Linux $release)"
-echo "Login: debian; password file: $PASSWORD"

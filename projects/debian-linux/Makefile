@@ -9,9 +9,8 @@ OBJ := $(OUT)/work/obj
 DTB := k3-am67a-beagley-ai.dtb
 PARTITION_ID := 0xbee10003
 DEBIAN := $(abspath ../../sdk/beagley-ai-debian-13.7-iot-v7.3-k3-arm64-2026-10-24-10gb.ext4)
-PASSWORD := $(OUT)/work/debian-password
 SKIP_LINUX ?= 0
-export SDK KERNEL CROSS_COMPILE OUT OBJ DTB PARTITION_ID DEBIAN PASSWORD
+export SDK KERNEL CROSS_COMPILE OUT OBJ DTB PARTITION_ID DEBIAN
 include bootloader.mk
 
 .PHONY: all sd _image _linux clean
@@ -19,11 +18,8 @@ all: sd
 sd:
 	+flock "$(CURDIR)" $(MAKE) --no-print-directory _image
 
-_image: _linux $(DEBIAN) $(PASSWORD)
+_image: _linux $(DEBIAN)
 	uv run --offline --no-project --with dissect.extfs==3.15 fakeroot -- bash pack-sd.sh
-
-$(PASSWORD): | $(OBJ)
-	@umask 077; openssl rand -hex 16 > "$@.tmp" && mv "$@.tmp" "$@"
 
 _linux: | $(OBJ)
 	+bash build-linux.sh "$(MAKE)" "$(SKIP_LINUX)"
