@@ -5,8 +5,10 @@
 # ///
 
 import hashlib
+import lzma
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -110,6 +112,31 @@ def cache_host_packages(directory: str, packages: list[str]) -> None:
          "install", *packages],
         check=True,
     )
+
+
+def prepare_debian_rootfs() -> None:
+    """Fetch the official headless BeagleY-AI ARM64 image."""
+    image = SDK_DIR / "beagley-ai-debian-13.7-iot-v7.3-k3-arm64-2026-10-24-10gb.img.xz"
+    download_verified(image, f"https://files.beagle.cc/file/beagleboard-public-2021/images/{image.name}",
+                      "3fbe4a8f9e3cfdedbce9bceb28e39f59ed5b9c54bb3ad1dd226c4886c279441c")
+    root = image.with_suffix("").with_suffix(".ext4")
+    root_digest = "131cfaa28978950cb3c388a5ba75a2815caaad2aa3a37d9d6300e9042772da3e"
+    if not verified(root, root_digest):
+        with lzma.open(image) as stream:
+            mbr = stream.read(512)
+        kind, start, count = struct.unpack_from("<B3xII", mbr, 466)
+        if mbr[510:] != b"\x55\xaa" or kind != 0x83 or not start or not count:
+            raise ValueError("Missing Debian root partition")
+        with TemporaryDirectory(dir=SDK_DIR) as temp:
+            target = Path(temp) / root.name
+            with subprocess.Popen(["xz", "-T4", "-dc", image], stdout=subprocess.PIPE) as xz:
+                subprocess.run(["dd", "iflag=fullblock,skip_bytes", f"skip={start * 512}", "bs=1M",
+                                "conv=sparse", "status=none", f"of={target}"], stdin=xz.stdout, check=True)
+                if xz.wait() or target.stat().st_size != count * 512 or not verified(target, root_digest):
+                    raise ValueError("Incomplete Debian root partition")
+            target.replace(root)
+    subprocess.run(["uv", "run", "--no-project", "--with", "dissect.extfs==3.15",
+                    "python", "-c", "import dissect.extfs"], check=True)
 
 
 def prepare_kernel_build_tools() -> None:
@@ -223,6 +250,7 @@ def main() -> None:
                 value=extract_and_install_sdk,
             ),
             questionary.Choice("Prepare BeagleY-AI boot files and SD tools", value=prepare_sd_build_inputs),
+            questionary.Choice("Download BeagleY-AI Debian IoT for debian-linux", value=prepare_debian_rootfs),
             questionary.Choice("Cache Linux kernel build host tools (Debian/Ubuntu)",
                                value=prepare_kernel_build_tools),
             questionary.Choice("Cache WKUP network updater host tools (Debian/Ubuntu)",

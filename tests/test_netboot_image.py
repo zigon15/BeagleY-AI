@@ -161,7 +161,7 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(deploy.snapshot("sample", self.cache), (desc, parts))
 
     def test_linux_projects_keep_jst_console_on_netboot(self):
-        for project in ("base-linux", "r5-hello"):
+        for project in ("base-linux", "r5-hello", "debian-linux"):
             with self.subTest(project=project):
                 config = (deploy.HERE.parent / project / "boot/extlinux/extlinux.conf").read_bytes()
                 env = deploy.linux_env(b"", deploy.linux_config(config))

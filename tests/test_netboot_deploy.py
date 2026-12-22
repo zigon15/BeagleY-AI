@@ -68,7 +68,7 @@ class DeploymentTests(unittest.TestCase):
             "-DPRINTF_DISABLE_SUPPORT_FLOAT", "-DPRINTF_DISABLE_SUPPORT_EXPONENTIAL",
             sdk_source / "kernel/nortos/dpl/common/printf.c", SRC / "progress.c",
             '-DMBEDTLS_CONFIG_FILE="sha_config.h"', crypto / "library/sha256.c",
-            crypto / "library/platform_util.c", SRC / "update.c", SRC / "network.c",
+            crypto / "library/platform_util.c", SRC / "update.c",
             "-o", lib, "-x", "c", "-",
         ], check=True, text=True, input=r"""
 #include "update.h"
@@ -108,11 +108,20 @@ unsigned ethernet_receive(const uint8_t **p) {
     return wire(frame + RX_PAD,0);
 }
 bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
+#include "network.c"
+/* Exercise the production receiver on a specific chunk after DHCP and
+ * manifest validation, without simulating millions of earlier packets. */
+bool fetch_tail(uint64_t offset, uint32_t bytes) {
+    return fetch_artifact(SLOTS - 1, offset, transfer_buffer(0), bytes);
+}
 """)
         cls.lib = ct.CDLL(str(lib))
         cls.lib.layout_ok.argtypes = (ct.c_uint32,)
         cls.lib.manifest_valid.argtypes = (ct.c_char_p,)
         cls.lib.manifest_valid.restype = ct.c_bool
+        cls.lib.fetch_tail.argtypes = (ct.c_uint64, ct.c_uint32)
+        cls.lib.fetch_tail.restype = ct.c_bool
+        cls.lib.transfer_buffer.restype = ct.c_void_p
         cls.lib.card_write_allowed.argtypes = (ct.c_uint32, ct.c_uint32)
         for name in ("network_update", "network_benchmark", "test_transfer_buffers", "boot_verified",
                      "restore_local", "layout_ok", "cached", "card_write_allowed"):
@@ -389,6 +398,36 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
                 with self.assertRaises(RuntimeError):
                     flash.write_netboot(source, target, 32 << 30)
         self.assertEqual(target.getvalue(), b"")
+
+    @unittest.skipUnless((ROOT / "build/debian-linux/deploy/rootfs.ext4").is_file(),
+                         "prepare the Debian netboot bundle first")
+    def test_debian_manifest_and_final_chunk_against_firmware(self):
+        self.desc, self.parts = deploy.read_bundle("debian-linux", ROOT / "build/debian-linux/deploy")
+        root = self.parts[-1]
+        self.assertIsInstance(root, memoryview)
+        self.assertGreater(len(root), 1 << 32)
+        # The same artifact must be rejected before any writes on a small card.
+        self.assertFalse(self.network())
+        self.assertEqual(self.writes, [])
+        blocks = len(root) // 512
+        struct.pack_into("<I", self.card, 474, blocks)
+        self.assertTrue(self.lib.layout_ok(LAYOUT["ROOT_LBA"] + blocks))
+        self.assertTrue(self.lib.manifest_valid(self.desc))
+        # Stop the mock installation after the first window, before SD writes.
+        self.limit = 2  # PENDING journal copies
+        self.assertFalse(self.network())
+        self.assertIn("SD write failed", self.console)
+        self.assertEqual(self.writes, [(128, 1), (256, 1)])
+        chunk = self.window * self.payload
+        offset = (len(root) - 1) // chunk * chunk
+        count = len(root) - offset
+        self.frames.clear()
+        self.drop_positions = {offset}
+        self.assertTrue(self.lib.fetch_tail(offset, count))
+        self.assertIsNone(self.error)
+        self.assertFalse(self.drop_positions)
+        self.assertIn((5, offset, 1), self.requests)
+        self.assertEqual(ct.string_at(self.lib.transfer_buffer(0), count), root[offset:])
 
     def test_linux_snapshot_enables_growth_without_modifying_the_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:
