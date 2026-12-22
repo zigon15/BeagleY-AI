@@ -15,3 +15,7 @@ card, so replacing a project preserves both recovery paths.
 Protocol v4 uses 64-bit byte offsets and lengths for every artifact. The
 updater checks the root filesystem against the card's actual partition
 before writing, while the recovery image stays compact.
+
+The Boot Manager tunes MMC1 up to SDR104 at 200 MHz. It checks recovery
+sectors against a 25 MHz reference and tests both DMA buffers before
+writing. It restores 3.3 V signaling before handing the card back to ROM.

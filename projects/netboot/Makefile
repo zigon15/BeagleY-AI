@@ -22,7 +22,7 @@ ID_b := 1
 ID_c := 2
 LOADERS := $(addprefix $(OBJ)/,$(IMAGES))
 PROBES := $(addprefix $(OBJ)/phase1/,$(IMAGES))
-UPDATER := update.c progress.c network.c ethernet.c sha256.c platform_util.c
+UPDATER := update.c progress.c network.c ethernet.c sd.c sha256.c platform_util.c
 
 .PHONY: all sd phase1 _image _phase1 clean
 all: sd
@@ -48,7 +48,8 @@ $(OBJ)/a/sha-mode: check-sha
 	@mkdir -p $(@D)
 	@echo $(SHA_MODE) | cmp -s - $@ || echo $(SHA_MODE) > $@
 
-$(OBJ)/a/tiboot3.bin: board/pktdma.py board/mmcsd-overlap.patch $(OBJ)/a/sha-mode \
+$(OBJ)/a/tiboot3.bin: board/pktdma.py board/mmcsd-overlap.patch ../../src/sd_high_speed.h \
+		../../src/sd_high_speed.inc $(OBJ)/a/sha-mode \
 		$(CRYPTO)/library/sha256.c $(CRYPTO)/library/platform_util.c
 $(LOADERS): $(wildcard src/bootstrap/*) layout.env deploy.py $(KEY) $(CARD_DETECT) $(MMC)
 $(LOADERS): EXTRA_FILES = mmcsd_v0.c $(if $(filter a,$*),$(UPDATER))
@@ -75,7 +76,12 @@ $(LOADERS) $(PROBES): $(OBJ)/%/tiboot3.bin: src/bootstrap/main.c src/bootstrap/b
 		tr -d '\r' < $(MMC) > $(@D)/mmcsd_v0.c; \
 		patch -s --fuzz=0 --no-backup-if-mismatch $(@D)/mmcsd_v0.c < $(CARD_DETECT); \
 	fi
-	$(if $(filter a,$*),patch -s --fuzz=0 --no-backup-if-mismatch $(@D)/mmcsd_v0.c < board/mmcsd-overlap.patch)
+	if [ "$*" = a ]; then \
+		set -e; \
+		cp ../../src/sd_high_speed.h $(@D)/; \
+		patch -s --fuzz=0 --no-backup-if-mismatch $(@D)/mmcsd_v0.c < board/mmcsd-overlap.patch; \
+		cat ../../src/sd_high_speed.inc >> $(@D)/mmcsd_v0.c; \
+	fi
 	cp src/bootstrap/bootstrap.syscfg $(@D)/example.syscfg
 	sed 's|\.\./example\.syscfg|example.syscfg|g' $(SBL)/ti-arm-clang/makefile > $(@D)/firmware.mk
 	$(MAKE) -C $(@D) -f firmware.mk MCU_PLUS_SDK_PATH=$(MCU) TOOLS_PATH=$(TOOLS) \

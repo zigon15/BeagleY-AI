@@ -13,7 +13,7 @@
 /* In Phase 1, C is a second filesystem loader, not the raw recovery image. */
 #define RAW_LOADER (LOADER_ID == 1)
 #else
-#include "ethernet.h"
+#include "sd.h"
 #include "update.h"
 #define RAW_LOADER (LOADER_ID != 0)
 static const char *const titles[] = {"Boot Manager", "Test Firmware", "Recovery Firmware"};
@@ -120,9 +120,7 @@ void report_lease(uint32_t ip)
     DebugP_log("DHCP: %u.%u.%u.%u\r\n", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
 }
 
-static bool adma, high_speed;
 extern MpuP_Config gMpuConfig;
-extern int32_t netboot_sd_high_speed(MMCSD_Handle handle);
 
 _Static_assert(CSL_MCU_MSRAM_256K1_RAM_BASE == 0x79140000U &&
                CSL_MCU_MSRAM_256K1_RAM_SIZE == 2 * TRANSFER_CAPACITY, "MCU bank 1 bounds");
@@ -160,151 +158,6 @@ static void init_buffers(void)
                    MpuP_RegionSize_256K, &attrs);
 }
 
-static void reopen_sd(void)
-{
-    adma = high_speed = false;
-    Drivers_mmcsdClose();
-    Drivers_mmcsdOpen();
-    MMCSD_Handle card = gMmcsdHandle[CONFIG_SD];
-    require(card && MMCSD_getBlockSize(card) == SECTOR && layout_ok(MMCSD_getBlockCount(card)),
-            "SD reinitialization");
-}
-
-static bool card_io(bool write, uint32_t lba, uint8_t *data, uint32_t blocks)
-{
-    MMCSD_Config *card = gMmcsdHandle[CONFIG_SD];
-    /* Enable ADMA only for owned, cache-line aligned buffers. Journal
-     * records, stack objects and the initial layout check stay in PIO. */
-    bool dma = adma && blocks > 1 && blocks <= TRANSFER_CAPACITY / SECTOR &&
-               (data == transfer_buffer(0) || data == transfer_buffer(1));
-    card->object->enableDma = dma;
-    int32_t result = write ? MMCSD_write(card, data, lba, blocks) : MMCSD_read(card, data, lba, blocks);
-    card->object->enableDma = false;
-    if (dma && !write)
-        CacheP_inv(data, blocks * SECTOR, CacheP_TYPE_ALLD);
-    if (result != SystemP_SUCCESS && (dma || high_speed)) {
-        update_log("SD transfer failed; reinitializing in 25 MHz PIO");
-        reopen_sd();
-    }
-    return result == SystemP_SUCCESS;
-}
-
-bool card_read(uint32_t lba, void *data, uint32_t blocks)
-{
-    return card_io(false, lba, data, blocks);
-}
-
-bool card_write(uint32_t lba, const void *data, uint32_t blocks)
-{
-    /* Protect the MBR, local recovery and active P3 even on a bad request. */
-    if (!card_write_allowed(lba, blocks))
-        return false;
-    return card_io(true, lba, (uint8_t *)data, blocks);
-}
-
-static uint32_t sd_clock_khz(void)
-{
-    MMCSD_Config *card = gMmcsdHandle[CONFIG_SD];
-    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)card->attrs->ctrlBaseAddr;
-    uint32_t div = CSL_REG16_FEXT(&regs->CLOCK_CONTROL, MMC_CTLCFG_CLOCK_CONTROL_SDCLK_FRQSEL) |
-                   (CSL_REG16_FEXT(&regs->CLOCK_CONTROL, MMC_CTLCFG_CLOCK_CONTROL_SDCLK_FRQSEL_UPBITS) << 8);
-    if (!CSL_REG16_FEXT(&regs->CLOCK_CONTROL, MMC_CTLCFG_CLOCK_CONTROL_SD_CLK_ENA))
-        return 0;
-    return card->attrs->inputClkFreq / (div ? 2U * div : 1U) / 1000U;
-}
-
-static void card_info(void)
-{
-    MMCSD_Config *card = gMmcsdHandle[CONFIG_SD];
-    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)card->attrs->ctrlBaseAddr;
-    uint32_t width = CSL_REG8_FEXT(&regs->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_DATA_WIDTH) ? 4 : 1;
-    DebugP_log("MMC1: %u-bit %u kHz, %s; buffers: 2 x %u KiB\r\n", width, sd_clock_khz(),
-               adma ? "ADMA2" : "PIO", TRANSFER_CAPACITY / 1024U);
-}
-
-/* Poison every sector so stale data from a previous probe cannot pass. */
-static bool compare_read(uint8_t *test, const uint8_t *base)
-{
-    for (unsigned i = 0; i < TRANSFER_CAPACITY; i += SECTOR)
-        test[i] = ~base[i];
-    return card_read(LOCAL_LBA, test, TRANSFER_CAPACITY / SECTOR) && !memcmp(base, test, TRANSFER_CAPACITY);
-}
-
-static bool probe_dma(void)
-{
-    MMCSD_Config *card = gMmcsdHandle[CONFIG_SD];
-    const CSL_mmc_ctlcfgRegs *regs = (const CSL_mmc_ctlcfgRegs *)card->attrs->ctrlBaseAddr;
-    adma = false;
-    if (!(regs->CAPABILITIES & CSL_MMC_CTLCFG_CAPABILITIES_ADMA2_SUPPORT_MASK))
-        return false;
-    /* Verify both SRAM destinations against a PIO read before the first write. */
-    for (unsigned i = 0; i < 2; ++i) {
-        uint8_t *a = transfer_buffer(i), *b = transfer_buffer(i ^ 1);
-        adma = false;
-        if (((uintptr_t)a & 127U) || Soc_getPhyAddr((uintptr_t)a) != (uintptr_t)a ||
-            !card_read(LOCAL_LBA, b, TRANSFER_CAPACITY / SECTOR))
-            return false;
-        adma = true;
-        if (!compare_read(a, b)) {
-            if (adma)  /* I/O errors already reset the controller in card_io. */
-                reopen_sd();
-            return false;
-        }
-    }
-    return true;
-}
-
-static void toggle_speed(void)
-{
-    bool restore_dma = adma;
-    adma = false;
-    if (high_speed) {
-        reopen_sd();
-    } else {
-        /* Compare the same immutable data at both speeds before enabling
-         * either writes or ADMA2. Keep the validated PIO baseline in RAM. */
-        uint8_t *base = transfer_buffer(0), *test = transfer_buffer(1);
-        if (!card_read(LOCAL_LBA, base, TRANSFER_CAPACITY / SECTOR) ||
-            netboot_sd_high_speed(gMmcsdHandle[CONFIG_SD]) != SystemP_SUCCESS ||
-            sd_clock_khz() != 50000 || !compare_read(test, base)) {
-            update_log("SD High Speed unavailable or read mismatch; restoring 25 MHz");
-            reopen_sd();
-        } else {
-            high_speed = true;
-        }
-    }
-    if (restore_dma && !probe_dma()) {
-        update_log("ADMA2 speed test failed; restoring 25 MHz");
-        reopen_sd();
-        if (!probe_dma())
-            update_log("ADMA2 unavailable; using PIO");
-    }
-}
-
-static void benchmark_sd(void)
-{
-    bool restore = adma;
-    for (unsigned mode = 0; mode < 2; ++mode) {
-        adma = false;
-        if (mode && !probe_dma()) {
-            update_log("ADMA2 read probe failed");
-            return;
-        }
-        card_info();
-        for (unsigned bytes = 8U * 1024U; bytes <= TRANSFER_CAPACITY; bytes *= 2) {
-            uint64_t start = microseconds();
-            for (uint32_t pos = 0; pos < (4U << 20); pos += bytes)
-                if (!card_read(PROJECT_LBA + pos / SECTOR, transfer_buffer(0), bytes / SECTOR)) {
-                    update_log("SD benchmark failed");
-                    return;
-                }
-            uint64_t elapsed = microseconds() - start;
-            DebugP_log("%u KiB blocks\r\n", bytes / 1024U);
-            report_rate("Sequential read", 4U << 20, elapsed);
-        }
-    }
-    adma = restore;
-}
 #endif
 
 static uint8_t get_key(UART_Handle uart, bool automatic)
@@ -336,10 +189,10 @@ static void select_mode(uint32_t value)
 static void diagnostics(UART_Handle uart)
 {
     for (;;) {
-        card_info();
+        sd_info();
         DebugP_log("[1] Network RX (no install)  [2] SHA-256  [3] HMAC-SHA256\r\n");
         DebugP_log("[4] SD read sweep  [5] Last timings  [s] Retest MCU SRAM\r\n");
-        DebugP_log("[p] Toggle PIO/ADMA2  [h] Toggle/test 50 MHz  [m] Boot Manager\r\n");
+        DebugP_log("[p] Toggle PIO/ADMA2  [h] Toggle 25 MHz/auto  [m] Boot Manager\r\n");
         switch (get_key(uart, false)) {
         case '1':
             if (!network_benchmark())
@@ -347,19 +200,14 @@ static void diagnostics(UART_Handle uart)
             break;
         case '2': hash_benchmark(false); break;
         case '3': hash_benchmark(true); break;
-        case '4': benchmark_sd(); break;
+        case '4': sd_benchmark(); break;
         case '5': report_metrics(); break;
-        case 'h': toggle_speed(); break;
+        case 'h': sd_toggle_speed(); break;
         case 's':
             require(test_transfer_buffers(), "MCU SRAM bank 1 pattern test");
             update_log("MCU SRAM test passed");
             break;
-        case 'p':
-            if (adma)
-                adma = false;
-            else if (!probe_dma())
-                update_log("ADMA2 unavailable; using PIO");
-            break;
+        case 'p': sd_toggle_dma(); break;
         case 'm': return;
         }
     }
@@ -414,16 +262,10 @@ int main(void)
         }
     }
 #else
-    Drivers_mmcsdOpen();
-    MMCSD_Handle card = gMmcsdHandle[CONFIG_SD];
-    require(card && MMCSD_getBlockSize(card) == SECTOR, "MMC1 open/sector size");
-    uint32_t blocks = MMCSD_getBlockCount(card);
-    require(layout_ok(blocks), "SD layout; flash netboot using flash.py");
     init_buffers();
-    if (!probe_dma())
-        update_log("ADMA2 unavailable; using PIO");
-    toggle_speed();
-    card_info();
+    uint32_t blocks = sd_open();
+    require(blocks, "MMC1 initialization, read test or netboot SD layout");
+    sd_info();
     uint32_t root_blocks = blocks - ROOT_LBA;
     DebugP_log("SD: OK (SRAM only). Netboot protocol v4: P3 updater LBA %u, P1 project LBA %u, P2 rootfs %u.%u MiB.\r\n",
                FAT_LBA, PROJECT_LBA, root_blocks / 2048U, (root_blocks % 2048U) * 10U / 2048U);
@@ -467,7 +309,7 @@ int main(void)
         select_mode(pins | RAW_MODE);
         break;
     }
-    Drivers_mmcsdClose();
+    sd_close();
 #endif
     DebugP_log("Warm reset -> %s\r\n", (devstat() & RAW_MODE) ? "raw" : "FAT");
     UART_flushTxFifo(uart);

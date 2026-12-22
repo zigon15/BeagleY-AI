@@ -6,7 +6,7 @@ const boot = scripting.addModule("/drivers/bootloader/bootloader", {}, false).ad
 boot.bootMedia = "MEM";
 boot.bootloaderDma = false;
 scripting.addModule("/drivers/gtc/gtc");
-scripting.addModule("/kernel/dpl/clock");
+scripting.addModule("/kernel/dpl/clock").usecPerTick = 1000;
 
 const mpu = scripting.addModule("/kernel/dpl/mpu_armv7", {}, false);
 const registers = mpu.addInstance();

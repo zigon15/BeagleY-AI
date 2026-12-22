@@ -849,6 +849,22 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertTrue(self.lib.restore_local())
         self.assertEqual(self.cache(), self.desc)
 
+    def test_mmc1_tuning_fallback_and_rom_handoff(self):
+        sdk = next((ROOT / "sdk").glob("ti-processor-sdk-rtos-*/mcu_plus_sdk*/source"))
+        obj = BUILD / "work/obj/a"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "sd"
+            # TI's MCU registers use 32-bit addresses. Keep the simulated
+            # register blocks in the low, non-PIE portion of the host binary.
+            subprocess.run([
+                "cc", "-std=c11", "-O2", "-Wall", "-Werror", "-no-pie",
+                "-Wno-int-to-pointer-cast", "-DSOC_J722S", "-DBUILD_WKUP_R5",
+                "-DENABLE_SCICLIENT_DIRECT", "-I", SRC, "-I", ROOT / "src",
+                "-I", obj, "-I", obj / "generated", "-isystem", sdk,
+                Path(__file__).with_name("netboot_sd.c"), "-o", exe,
+            ], check=True)
+            subprocess.run([exe], check=True, timeout=5)
+
     def test_uart_progress_for_changed_files(self):
         self.window = 16  # enough chunks to draw each 10% step on small files
         _, original = deploy.snapshot("netboot", self.options["netboot"][1])
