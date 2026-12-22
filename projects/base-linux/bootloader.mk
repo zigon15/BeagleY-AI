@@ -18,10 +18,12 @@ BOOT_PATH := $(BOOT_DEPS)/venv/bin:$(PATH)
 _image: $(SPL_R5) $(SPL_A53) $(UBOOT)
 export SPL_R5 SPL_A53 UBOOT
 
-$(UBOOT_SRC)/.prepared: $(UBOOT_ARCHIVE) ../../src/linux/beagley-boot.patch ../../src/linux/console.dtsi bootloader.mk
+$(UBOOT_SRC)/.prepared: $(UBOOT_ARCHIVE) ../../src/linux/beagley-boot.patch ../../src/linux/console.dtsi \
+		src/boot/dm-handoff.patch bootloader.mk
 	mkdir -p "$(UBOOT_SRC)"
 	tar -xzmf "$(UBOOT_ARCHIVE)" --strip-components=1 -C "$(UBOOT_SRC)"
 	patch -s --fuzz=0 -d "$(UBOOT_SRC)" -p1 < ../../src/linux/beagley-boot.patch
+	patch -s --fuzz=0 -d "$(UBOOT_SRC)" -p1 < src/boot/dm-handoff.patch
 	cp ../../src/linux/console.dtsi "$(UBOOT_SRC)/arch/arm/dts/"
 	touch "$@"
 
@@ -49,8 +51,12 @@ $(SPL_R5): $(UBOOT_SRC)/.prepared $(SYSFW)
 
 $(SPL_A53) $(UBOOT) &: $(UBOOT_SRC)/.prepared $(BL31) $(TEE) $(DM_FW)
 	PATH="$(BOOT_PATH)" $(MAKE) -C "$(UBOOT_SRC)" O="$(@D)" CROSS_COMPILE="$(CROSS_COMPILE)" am67a_beagley_ai_a53_defconfig
-	$(UBOOT_SRC)/scripts/config --file "$(@D)/.config" --set-val BAUDRATE 1000000 --disable CMD_NET --disable BOOTDEV_ETH
+	# A53 SPL must be able to report the R5 trace before probing any TI-SCI devices.
+	$(UBOOT_SRC)/scripts/config --file "$(@D)/.config" --set-val BAUDRATE 1000000 --disable CMD_NET --disable BOOTDEV_ETH \
+		--enable DEBUG_UART --enable DEBUG_UART_OMAP --set-val DEBUG_UART_BASE 0x02800000 \
+		--set-val DEBUG_UART_CLOCK 48000000 --set-val DEBUG_UART_SHIFT 2
 	PATH="$(BOOT_PATH)" $(MAKE) -C "$(UBOOT_SRC)" O="$(@D)" CROSS_COMPILE="$(CROSS_COMPILE)" olddefconfig
+	grep -qx 'CONFIG_DEBUG_UART_OMAP=y' "$(@D)/.config"
 	PATH="$(BOOT_PATH)" $(MAKE) -C "$(UBOOT_SRC)" O="$(@D)" CROSS_COMPILE="$(CROSS_COMPILE)" BINMAN_INDIRS="$(FW)" \
 		CC="$(CROSS_COMPILE)gcc --sysroot=$(ROOTS)/aarch64-oe-linux" BL31="$(BL31)" TEE="$(TEE)"
 	test -s "$(SPL_A53)" && test -s "$(UBOOT)"

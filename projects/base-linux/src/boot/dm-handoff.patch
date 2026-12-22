@@ -1,0 +1,62 @@
+--- a/arch/arm/mach-k3/r5/common.c
++++ b/arch/arm/mach-k3/r5/common.c
+@@ -210 +210,3 @@
+-	debug("%s: jumping to address %x\n", __func__, loadaddr);
++	printf("@INFO WKUP R5F DM: FIT at 0x%x, %u bytes, entry 0x%x\n",
++	       (unsigned int)fit_image_info[IMAGE_ID_DM_FW].image_start,
++	       (unsigned int)fit_image_info[IMAGE_ID_DM_FW].image_len, loadaddr);
+@@ -213 +215,3 @@
+-	/* Add an extra newline to differentiate the ATF logs from SPL */
++	if (shut_cpu)
++		puts("@ERROR No DM image; WKUP R5F will shut down\n");
++
+--- a/arch/arm/mach-k3/j722s/j722s_init.c
++++ b/arch/arm/mach-k3/j722s/j722s_init.c
+@@ -8 +8,2 @@
+-#include <spl.h>
++#include <spl.h>
++#include <debug_uart.h>
+@@ -73 +74,37 @@
+-static void k3_spl_init(void)
++/* Use MAIN_UART0 as left by OP-TEE. Probing the normal console needs DM.
++ * The pinned J722S DM ELF advertises this trace in its resource table.
++ * Check its descriptor before reading the fixed, SPL-cleared DDR buffer.
++ */
++static void report_dm_trace(void)
++{
++	const u32 *trace = (const u32 *)0xa010005c;
++	const u8 *buf = (const u8 *)0xa0100400;
++	bool line_start = true;
++	unsigned int i;
++
++	printascii("@INFO A53 SPL: WKUP R5F DM trace:\n");
++	if (readl(trace) != 2 || readl(trace + 1) != 0xa0100400 ||
++	    readl(trace + 2) != 4096) {
++		printascii("-{W} Unexpected DM trace descriptor\n");
++	} else {
++		for (i = 0; i < 4096; i++) {
++			u8 c = readb(buf + i);
++
++			if (!c)
++				break;
++			if (c == '\r')
++				continue;
++			if (line_start)
++				printascii("-{I} ");
++			line_start = c == '\n';
++			printch(line_start || (c >= ' ' && c <= '~') ? c : '?');
++		}
++		if (!i)
++			printascii("-{W} No DM trace yet\n");
++		if (!line_start)
++			printch('\n');
++	}
++	printascii("-COMPLETE\n\n");
++}
++
++static void k3_spl_init(void)
+@@ -181 +218,3 @@
+-	k3_spl_init();
++	if (IS_ENABLED(CONFIG_TARGET_J722S_A53_BEAGLEY_AI))
++		report_dm_trace();
++	k3_spl_init();
