@@ -44,7 +44,8 @@ class DebianTests(unittest.TestCase):
         self.assertNotIn("arm64-k3", self.debugfs("ls /usr/lib/modules"))
         deps = self.debugfs(f"cat /usr/lib/modules/{release}/modules.dep")
         for module in ("overlay", "bridge", "br_netfilter", "veth", "nf_tables", "nft_compat",
-                       "nft_masq", "nft_chain_nat", "libcomposite", "usb_f_ncm", "usb_f_acm",
+                       "nft_masq", "nft_chain_nat", "xt_MASQUERADE", "xt_nat",
+                       "libcomposite", "usb_f_ncm", "usb_f_acm",
                        "cdns-csi2rx", "j721e-csi2rx", "imx219"):
             self.assertIn(f"/{module}.ko:", deps)
 
