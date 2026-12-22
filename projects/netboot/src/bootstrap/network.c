@@ -4,10 +4,15 @@
 #include <mbedtls/sha256.h>
 #include "ethernet.h"
 #include "update.h"
+#include "accelerator.h"
+#ifdef NETBOOT_RTOS
+#include "pipeline.h"
+#endif
 
 enum { IP = 14, UDP = 34, DATA = 42, CLIENT = 49170, BLOCK = 1024 };
 enum { MANIFEST = 0, DONE = SLOTS + 1, FAILED, BENCH_DONE };
-enum { LARGE_BLOCK = 2, BENCHMARK = 4, MAX_BLOCK = 8, PLAIN_RX = 16, CREDIT = 24 };
+enum { LARGE_BLOCK = 2, BENCHMARK = 4, MAX_BLOCK = 8, PLAIN_RX = 16, SD_SAMPLE = 32, CREDIT = 24 };
+enum { STREAM = 64, LOOP = 128, GRANT = 256 };
 _Static_assert(CREDIT + 1 < RX_COUNT, "allow for a borrowed frame and background traffic");
 _Static_assert(CREDIT < 32, "single request mask");
 static uint8_t tx[FRAME_SIZE] __attribute__((aligned(128)));
@@ -47,6 +52,25 @@ static uint16_t checksum(const uint8_t *p, unsigned len, uint32_t sum)
     /* The RX pseudo-header is word aligned. Sum two network-order halfwords
      * per load; even a full frame cannot overflow the accumulator. */
     if (!((uintptr_t)p & 3U)) {
+#ifdef NETBOOT_RTOS
+        /* Sum native words in two independent 64-bit accumulators. Fold
+         * carries and swap byte order once per datagram on little-endian R5. */
+        uint64_t even = 0, odd = 0;
+        while (len >= 32) {
+            uint32_t words[8];
+            memcpy(words, __builtin_assume_aligned(p, 4), 32);
+            for (unsigned i = 0; i < 8; i += 2) {
+                even += words[i];
+                odd += words[i+1];
+            }
+            p += 32;
+            len -= 32;
+        }
+        uint64_t wide = even + odd;
+        uint32_t folded = (wide & 0xffffU) + ((wide >> 16) & 0xffffU) + (wide >> 32);
+        while (folded >> 16) folded = (folded & 0xffffU) + (folded >> 16);
+        sum += __builtin_bswap16(folded);
+#endif
         while (len >= 4) {
             uint32_t word;
             __builtin_memcpy(&word, __builtin_assume_aligned(p, 4), 4);
@@ -234,7 +258,7 @@ static bool lease(void)
                 if (phase && (ip != offered || from != server))
                     continue;
                 if (phase && mask && ((ip ^ SERVER_IP) & mask)) {
-                    update_log("host is not on DHCP subnet");
+                    report_log('E', "Server outside DHCP subnet");
                     return false;
                 }
                 server = from;
@@ -276,7 +300,7 @@ static void prepare_keys(void)
     for (unsigned pass = 0; pass < 2; ++pass) {
         mbedtls_sha256_context *ctx = pass ? &outer_key : &inner_key;
         memset(pad, pass ? 0x5c : 0x36, sizeof(pad));
-        for (unsigned i = 0; i < sizeof(key); ++i)
+        for (unsigned i = 0; i < 32; ++i)
             pad[i] ^= key[i];
         mbedtls_sha256_starts_ret(ctx, 0);
         mbedtls_sha256_update_ret(ctx, pad, sizeof(pad));
@@ -310,9 +334,9 @@ void hash_benchmark(bool hmac)
         data[0] = tag[0];
     }
     uint64_t elapsed = microseconds() - start;
-    progress_write("@INFO Hash benchmark (1024 x 1 KiB):\r\n");
+    report_begin("Hash benchmark (1024 x 1 KiB)");
     report_rate(hmac ? "HMAC-SHA256" : "SHA-256", 1024 * BLOCK, elapsed);
-    progress_write("-COMPLETE\r\n\r\n");
+    report_end();
 }
 
 typedef struct __attribute__((packed)) {
@@ -352,11 +376,12 @@ static void copy_payload(uint8_t *restrict dest, const uint8_t *restrict src, un
 static bool request(unsigned op, uint64_t offset, unsigned mask)
 {
     Header h = {.magic = "BYQ4", .session = session, .op = op, .offset = offset, .mask = mask};
+    if (op & GRANT) h.magic[3] = '5';
     if (op != MANIFEST)
         memcpy(h.id, target.id, 32);
     memcpy(tx + DATA, &h, sizeof(h));
     sign_packet(tx + DATA, sizeof(h), tx + DATA + sizeof(h));
-    bool data = op >= 1 && op <= SLOTS;
+    bool data = (op & ~GRANT) >= 1 && (op & ~GRANT) <= SLOTS;
     uint32_t t = stamp();
     bool sent = send_udp(sizeof(h) + 32, false, data);
     if (data) {
@@ -405,18 +430,69 @@ static unsigned reply(unsigned op, Header *h)
     return len - 32 - sizeof(*h);
 }
 
+#ifdef NETBOOT_RTOS
+bool largeBursts = true;
+bool useStream = true;
+enum { SAFE_BURST = 16 };
+_Static_assert(PIPE_BYTES == 64 * BLOCK, "two selective masks per input");
+
+/* Each window can have four independently timed v4 selective requests. */
+static bool issueBurst(Window *w)
+{
+    unsigned first = w->issued, n = w->packets - first;
+    if (n > stats.burst) n = stats.burst;
+    uint32_t mask = UINT32_MAX >> (32 - n);
+    w->sent[w->bursts] = microseconds();
+    w->first[w->bursts] = first;
+    w->waiting |= 1U << w->bursts++;
+    if (!request(w->op, w->offset + first * payload, mask))
+        return false;
+    for (unsigned i = first; i < first + n; ++i)
+        w->need[i / 32] |= 1U << (i % 32);
+    w->issued += n;
+    w->outstanding += n;
+    w->last = milliseconds();
+    return true;
+}
+
+static void arrival(Window *w, unsigned index)
+{
+    uint64_t now = microseconds();
+    if (w->waiting) {
+        unsigned i = w->bursts - 1;
+        while (i && index < w->first[i]) --i;
+        if (w->waiting & (1U << i)) {
+            uint64_t latency = now - w->sent[i];
+            stats.firstUs += latency;
+            if (latency > stats.maxFirstUs) stats.maxFirstUs = latency;
+            ++stats.responses;
+            w->waiting &= ~(1U << i);
+        }
+    }
+    if (stats.lastPacket) {
+        uint64_t gap = now - stats.lastPacket;
+        if (gap >= 100) ++stats.gaps;
+        if (gap > stats.maxGapUs) stats.maxGapUs = gap;
+    }
+    stats.lastPacket = now;
+}
+
+/* The manager polls MMC1 only for local reads after the RX worker drains. */
+void network_poll(const uint8_t *dest) { (void)dest; }
+#else
 /* One window is being received, the other belongs to the hash/SD path.
  * Coordinate up to four selective masks, but never burst 128 packets into
  * a small DMA ring. Refill credits before the last request has drained. */
-static struct {
+typedef struct {
     uint8_t *dest;
     uint64_t offset;
     uint32_t op, bytes, packets, issued, outstanding, need[4], last;
     mbedtls_sha256_context hash;
     uint32_t hashed;
     uint8_t digest[32];
-    bool failed;
-} window;
+    bool failed, hardware;
+} Window;
+static Window window;
 
 static void issue(void)
 {
@@ -445,50 +521,141 @@ static void begin_window(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t
     window.offset = offset;
     window.bytes = bytes;
     window.packets = (bytes + payload - 1) / payload;
-    mbedtls_sha256_starts_ret(&window.hash, 0);
+    window.hardware = accelerate_window(bytes);
+    if (!window.hardware)
+        mbedtls_sha256_starts_ret(&window.hash, 0);
     issue();
     window.last = milliseconds();
 }
+#endif
 
-static void poll_packet(void)
+static void poll_packet(Window *w, Window **active, unsigned count)
 {
     Header h;
-    unsigned n = reply(window.op, &h);
+    unsigned n = reply(w->op, &h);
     if (!n)
         return;
-    if (h.offset < window.offset || h.offset - window.offset >= window.bytes)
+    if (active && h.offset >= w->offset) {
+        uint64_t distance = h.offset - w->offset;
+        if (distance >= count * chunk) return;
+        w = active[(uint32_t)distance / chunk];
+    }
+    if (h.offset < w->offset || h.offset - w->offset >= w->bytes)
         return;
-    uint32_t pos = (uint32_t)(h.offset - window.offset), index = pos / payload;
+    uint32_t pos = (uint32_t)(h.offset - w->offset), index = pos / payload;
     if (pos % payload)
         return;
     uint32_t bit = 1U << (index % 32);
-    if (index >= window.issued || !(window.need[index / 32] & bit)) {
+    if (index >= w->issued || !(w->need[index / 32] & bit)) {
         ++perf.duplicates;
         return;
     }
     const uint8_t *data = rx + DATA + sizeof(h);
-    unsigned size = window.bytes - pos > payload ? payload : window.bytes - pos;
+    unsigned size = w->bytes - pos > payload ? payload : w->bytes - pos;
     /* Packet zero must carry SHA256(chunk) and HMAC(header || digest).
      * Its bit stays missing until the proof is authenticated. The other
      * packets cannot replace any accepted bytes, even after hashing. */
     if (!index) {
-        if (h.mask != window.bytes || n != size + 64 || !authenticated(rx + DATA, sizeof(h) + 32))
+        if (h.mask != w->bytes || n != size + 64 || !authenticated(rx + DATA, sizeof(h) + 32))
             return;
-        memcpy(window.digest, data, 32);
+        memcpy(w->digest, data, 32);
         data += 64;
     } else if (h.mask || n != size) {
         return;
     }
     uint32_t t = stamp();
-    copy_payload(window.dest + pos, data, size);
+    copy_payload(w->dest + pos, data, size);
     charge(&perf.copy, t);
     ++perf.packets;
-    window.need[index / 32] &= ~bit;
-    --window.outstanding;
-    window.last = milliseconds();
+    w->need[index / 32] &= ~bit;
+    --w->outstanding;
+#ifdef NETBOOT_RTOS
+    arrival(w, index);
+#else
+    w->last = milliseconds();
     issue();
+#endif
 }
 
+#ifdef NETBOOT_RTOS
+/* A signed v5 grant covers only reserved, consecutive windows. The host
+ * still returns the v4 authenticated proof at each window boundary. Lost
+ * packets are repaired with the original selective request format. */
+static bool grant(Window **active, unsigned count)
+{
+    unsigned first = 0;
+    while (first < count && active[first]->issued) ++first;
+    if (first == count || (first && count - first < stats.depth / 2)) return true;
+    uint64_t start = microseconds();
+    if (!request(active[first]->op | GRANT, active[first]->offset, count - first)) return false;
+    for (unsigned i = first; i < count; ++i) {
+        Window *item = active[i];
+        unsigned n = (item->bytes + payload - 1) / payload;
+        item->packets = item->issued = item->outstanding = n;
+        item->need[0] = n >= 32 ? UINT32_MAX : (1U << n) - 1;
+        item->need[1] = n > 32 ? UINT32_MAX >> (64 - n) : 0;
+        item->bursts = 1;
+        item->waiting = i == first;
+        item->sent[0] = start;
+        if (i) ++stats.prefetched;
+    }
+    return true;
+}
+
+bool receive_windows(Window **active, unsigned count)
+{
+    Window *w = active[0];
+    unsigned retry = 0;
+    uint32_t retry_start = 0;
+    if (stats.streaming && stats.burst == 32) {
+        if (!grant(active, count)) return false;
+    } else for (unsigned i = 0; i < count; ++i) {
+        Window *item = active[i];
+        if (item->issued) continue;
+        item->packets = (item->bytes + payload - 1) / payload;
+        while (item->issued < item->packets)
+            if (!issueBurst(item)) return false;
+        if (i) ++stats.prefetched;
+    }
+    /* A queued window may have waited for a previous retransmission. */
+    w->last = milliseconds();
+    while (w->outstanding) {
+        uint32_t accepted = perf.packets;
+        poll_packet(w, active, count);
+        /* Reordering within the credit range is progress. Only previously
+         * missing, validated packets can extend the inactivity deadline. */
+        if (accepted != perf.packets) {
+            w->last = milliseconds();
+            continue;
+        }
+        if (!w->outstanding || milliseconds() - w->last < (40U << retry))
+            continue;
+        if (retry == 4) return false;
+        if (!retry) retry_start = w->last;
+        ++retry;
+        ++perf.retries;
+        stats.burst = SAFE_BURST;
+        if (stats.depth > 1) {
+            stats.depth = (stats.depth + 1) / 2;
+            ++stats.backoffs;
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t mask = w->need[i];
+            if (!mask) continue;
+            perf.missing += __builtin_popcount(mask);
+            if (!request(w->op, w->offset + i * 32 * payload, mask))
+                return false;
+        }
+        w->last = milliseconds();
+    }
+    if (retry) perf.retry += (milliseconds() - retry_start) * 1000U;
+    else if ((stats.received & 63) == 63 && stats.depth < stats.maxDepth) {
+        ++stats.depth;
+        if (largeBursts) stats.burst = 32;
+    }
+    return true;
+}
+#else
 /* Only the contiguous prefix is safe to hash, even with several ranges
  * outstanding, reversed delivery, or selective retransmissions. */
 static uint32_t contiguous(void)
@@ -522,10 +689,11 @@ void network_poll(const uint8_t *dest)
         return;
     if (window.outstanding) {
         uint32_t packets = perf.packets;
-        poll_packet();
+        poll_packet(&window, NULL, 0);
         perf.overlap_packets += perf.packets - packets;
     }
-    perf.overlap_hash += hash_prefix(BLOCK);
+    if (!window.hardware)
+        perf.overlap_hash += hash_prefix(BLOCK);
 }
 
 static bool fill_window(void)
@@ -533,10 +701,11 @@ static bool fill_window(void)
     unsigned retry = 0;
     uint32_t retry_start = 0;
     while (window.outstanding && !window.failed) {
-        poll_packet();
+        poll_packet(&window, NULL, 0);
         uint32_t t = stamp();
         uint64_t hashed = perf.hash;
-        hash_prefix(payload);
+        if (!window.hardware)
+            hash_prefix(payload);
         bool expired = window.outstanding && milliseconds() - window.last >= (40U << retry);
         if (perf.mhz)
             perf.loop += (uint32_t)(cycle_count() - t) - (perf.hash - hashed);
@@ -575,11 +744,25 @@ static bool fetch(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
         if (!fill_window())
             return false;
         uint8_t digest[32];
-        hash_prefix(bytes);
-        uint32_t t = stamp();
-        mbedtls_sha256_finish_ret(&window.hash, digest);
-        charge(&perf.hash, t);
-        if (window.hashed == bytes && !memcmp(digest, window.digest, sizeof(digest))) {
+        if (window.hardware) {
+            /* Never run this from netboot_sd_poll: the other buffer is
+             * still owned by MMC1 until the preceding write returns. */
+            if (contiguous() != bytes)
+                return false;
+            uint32_t t = stamp();
+            bool ok = window_digest(dest, bytes, digest);
+            charge(&perf.hash, t);
+            if (!ok)
+                return false;
+        } else {
+            hash_prefix(bytes);
+            uint32_t t = stamp();
+            int rc = mbedtls_sha256_finish_ret(&window.hash, digest);
+            charge(&perf.hash, t);
+            if (rc || window.hashed != bytes)
+                return false;
+        }
+        if (!memcmp(digest, window.digest, sizeof(digest))) {
             ++perf.chunks;
             break;
         }
@@ -601,7 +784,11 @@ static bool fetch(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
     }
     return true;
 }
+#endif
 
+#ifdef NETBOOT_RTOS
+static unsigned scratch;
+#endif
 static bool receive_sample(void)
 {
     unsigned slot = 0;
@@ -610,9 +797,20 @@ static bool receive_sample(void)
             slot = i;
     file_size = target.part[slot].size;
     uint32_t limit = (8U << 20) / payload * payload;
+#ifdef NETBOOT_RTOS
+    if (scratch != 1) limit = (sampleMiB << 20) / payload * payload;
+#endif
     if (file_size > limit)
         file_size = limit;
     uint64_t start = microseconds();
+#ifdef NETBOOT_RTOS
+    if (scratch) {
+        perf.scratch = scratch;
+        return scratch_benchmark(slot, file_size, chunk);
+    }
+    if (!pipeline_run(slot, file_size, chunk, 0, NULL))
+        return false;
+#else
     unsigned index = 0;
     for (uint32_t pos = 0; pos < file_size; pos += chunk) {
         uint32_t size = (uint32_t)file_size - pos;
@@ -620,93 +818,172 @@ static bool receive_sample(void)
             return false;
         index ^= 1;
     }
+#endif
     perf.rx_usec = microseconds() - start;
     perf.rx_bytes = file_size;
     return true;
 }
 
+#ifndef NETBOOT_RTOS
 static bool fetch_artifact(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
 {
     file_size = target.part[slot].size;
     return fetch(slot, offset, dest, bytes);
 }
+#endif
 
-static bool download(bool benchmark, bool profile)
+static bool negotiate(bool benchmark, bool profile, bool *force)
 {
+#ifdef NETBOOT_RTOS
+    const uint32_t capacity = PIPE_BYTES / BLOCK;
+#else
     const uint32_t capacity = TRANSFER_CAPACITY / BLOCK;
+#endif
     uint32_t mode = benchmark ? BENCHMARK | (profile ? 0 : PLAIN_RX) : 0;
+#ifdef NETBOOT_RTOS
+    if (scratch) mode |= SD_SAMPLE;
+    if (scratch == 2) mode |= LOOP;
+    if (benchmark && scratch != 1 && sampleMiB != 8) mode |= sampleMiB << 16;
+    if (useStream && largeBursts) mode |= STREAM;
+#endif
     uint32_t offer = (capacity << 8) | mode;
     memset(&target, 0, sizeof(target));
     for (unsigned retry = 0; retry < 4; ++retry) {
-        if (!request(MANIFEST, 0, offer))
+#ifdef NETBOOT_RTOS
+        /* Unextended v4 servers only recognize the original 8 MiB sample. */
+        if (retry == 2 && (mode & STREAM)) {
+            mode &= ~STREAM;
+            offer = (capacity << 8) | mode;
+        }
+#endif
+        if (!request(MANIFEST, 0, offer)) {
+            report_log('E', "Manifest request failed");
             return false;
+        }
         uint32_t start = milliseconds();
         while (milliseconds() - start < 500) {
             Header h;
             if (reply(MANIFEST, &h) != sizeof(target) || h.offset)
                 continue;
             memcpy(&target, rx + DATA + sizeof(h), sizeof(target));
-            if (memcmp(h.id, target.id, 32))
+            if (memcmp(h.id, target.id, 32)) {
+                report_log('E', "Manifest ID mismatch");
                 return false;
+            }
             unsigned packets = (h.mask >> 8) & 255U;
             payload = h.mask & MAX_BLOCK ? 1344U : h.mask & LARGE_BLOCK ? 1280U : BLOCK;
-            if ((h.mask & ~(0xff01U | LARGE_BLOCK | MAX_BLOCK)) != mode ||
+            unsigned cap = mode & STREAM ? h.mask >> 27 : 0;
+            if (((h.mask & ~(0xff01U | LARGE_BLOCK | MAX_BLOCK)) ^ (cap << 27)) != mode ||
                 (h.mask & (MAX_BLOCK | LARGE_BLOCK)) == (MAX_BLOCK | LARGE_BLOCK) ||
                 packets < 8 || packets > 128 || (packets & (packets - 1)) ||
-                packets * payload > TRANSFER_CAPACITY)
+                packets * payload > capacity * BLOCK) {
+                report_log('E', "Invalid transfer configuration");
                 return false;
-            chunk = packets * payload;
-            report_geometry(packets, payload, CREDIT);
-            TransferProgress progress = {.chunk = chunk};
-            memset(&perf, 0, sizeof(perf));
-            if (profile)
-                perf.mhz = profile_clock_mhz();
-            memset(&window, 0, sizeof(window));
-            uint64_t begin = microseconds();
-            online = true;
-            bool ok;
-            if (!manifest_valid(&target)) {
-                update_log("invalid manifest or image too large for this card");
-                ok = false;
-            } else {
-                ok = benchmark ? receive_sample() :
-                     install(&target, fetch_artifact, h.mask & 1, &progress);
             }
-            online = false;
-            perf.elapsed = microseconds() - begin;
-            save_metrics();
+            chunk = packets * payload;
+#ifdef NETBOOT_RTOS
+            stats.burst = largeBursts ? 32 : SAFE_BURST;
+            stats.streaming = mode & STREAM;
+            stats.depth = inflight;
+            if (cap && stats.depth > cap) stats.depth = cap;
+            if (stats.depth * packets > RX_COUNT * 3 / 4)
+                stats.depth = RX_COUNT * 3 / 4 / packets;
+            stats.maxDepth = stats.depth;
+            report_geometry(packets, payload, stats.depth);
+#else
+            report_geometry(packets, payload, CREDIT);
             memset(&window, 0, sizeof(window));
-            request(ok ? (benchmark ? BENCH_DONE : DONE) : FAILED, 0, 0);
-            if (ok && progress.bytes)
-                progress_summary(&progress);
-            if (benchmark || progress.bytes || !ok)
-                report_metrics();
-            return ok;
+#endif
+            *force = h.mask & 1;
+            return true;
         }
     }
-    update_log("manifest timeout");
+    report_log('E', "Manifest timeout");
     return false;
+}
+
+static bool download(bool benchmark, bool profile, bool force)
+{
+    TransferProgress progress = {.chunk = chunk};
+    memset(&perf, 0, sizeof(perf));
+    if (profile)
+        perf.mhz = profile_clock_mhz();
+    uint64_t begin = microseconds();
+    online = true;
+    bool ok;
+    if (!manifest_valid(&target)) {
+        report_log('E', "Invalid manifest or image too large for this card");
+        ok = false;
+    } else {
+        ok = benchmark ? receive_sample() :
+#ifdef NETBOOT_RTOS
+             install(&target, NULL, force, &progress);
+#else
+             install(&target, fetch_artifact, force, &progress);
+#endif
+    }
+    online = false;
+    perf.elapsed = microseconds() - begin;
+    save_metrics();
+#ifndef NETBOOT_RTOS
+    memset(&window, 0, sizeof(window));
+#endif
+    request(ok ? (benchmark ? BENCH_DONE : DONE) : FAILED, 0, 0);
+    if (ok && progress.bytes)
+        progress_summary(&progress);
+    if (benchmark || progress.bytes || !ok)
+        report_metrics();
+    return ok;
+}
+
+static bool start_ethernet(void)
+{
+    if (!ethernet_open(mac)) return false;
+    session = milliseconds() ^ get32(mac + 2);
+    if (!lease()) {
+        report_log('E', "DHCP failed");
+        return false;
+    }
+    report_log('I', "DHCP: %u.%u.%u.%u", address >> 24, address >> 16 & 255,
+               address >> 8 & 255, address & 255);
+    report_log('I', "Server: %u.%u.%u.%u:%u", SERVER_IP >> 24, SERVER_IP >> 16 & 255,
+               SERVER_IP >> 8 & 255, SERVER_IP & 255, SERVER_PORT);
+    if (!resolve()) {
+        report_log('E', "ARP timeout");
+        return false;
+    }
+    return true;
 }
 
 static bool run_network(bool benchmark, bool profile)
 {
     bool result = false;
+#ifdef NETBOOT_RTOS
+    /* An unsuccessful link or negotiation must not report a prior run. */
+    stats = (PipelineStats){0};
+    memset(&perf, 0, sizeof(perf));
+    save_metrics();
+#endif
     prepare_keys();
     address = 0;
-    update_log("starting Ethernet");
-    if (!ethernet_open(mac)) {
-        update_log("no Ethernet link or DMA");
-    } else {
-        session = milliseconds() ^ get32(mac + 2);
-        if (!lease()) {
-            update_log("DHCP failed");
-        } else {
-            report_lease(address);
-            if (resolve())
-                result = download(benchmark, profile);
-            else
-                update_log("ARP timeout");
-        }
+    report_begin("Starting Ethernet");
+    bool connected = start_ethernet();
+    report_end();
+    if (connected) {
+        report_begin("Transfer configuration");
+        bool ready = accelerator_open();
+#ifdef NETBOOT_RTOS
+        if (ready) pipeline_open();
+#endif
+        bool force = false;
+        bool configured = ready && negotiate(benchmark, profile, &force);
+        report_end();
+        if (configured) result = download(benchmark, profile, force);
+#ifdef NETBOOT_RTOS
+        if (ready) pipeline_close();
+#endif
+        /* Ethernet owns the shared PKTDMA clock; release SA first. */
+        accelerator_close();
     }
     ethernet_close();
     return result;
@@ -715,3 +992,20 @@ static bool run_network(bool benchmark, bool profile)
 bool network_update(void) { return run_network(false, true); }
 bool network_benchmark(void) { return run_network(true, true); }
 bool network_benchmark_plain(void) { return run_network(true, false); }
+#ifdef NETBOOT_RTOS
+bool network_sd_benchmark(void)
+{
+    scratch = 1;
+    bool ok = run_network(true, true);
+    scratch = 0;
+    return ok;
+}
+
+bool network_sd_loop(void)
+{
+    scratch = 2;
+    bool ok = run_network(true, true);
+    scratch = 0;
+    return ok;
+}
+#endif

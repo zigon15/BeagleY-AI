@@ -32,6 +32,7 @@ Give each setup stage its own named function in `setup.py`.
 
 - Begin firmware UART logs with two newlines and `----- STARTUP {project} -----`, using the project directory name. Use `\r\n` line endings.
 - Prefix standalone messages with `@INFO`, `@WARN`, `@ERROR` or `@TASK`. For a block, end the header with `:` and prefix each detail with `-{I}`, `-{W}` or `-{E}` according to its severity.
+- Group related initialization steps under one `@TASK` header. Keep interactive menus, prompts, countdowns and progress bars plain, with one hotkey per menu row.
 - End every block with `-COMPLETE\r\n\r\n`, leaving one blank line after the terminator, even on failure. The terminator marks the end of a block, not success.
 - Use the same format for host benchmark results. Keep UART printing out of timed loops. Use `rtosPrintf()` for task-safe output and send a complete report in one call.
 - Use **1,000,000 baud, 8N1, no flow control** throughout the shared MAIN_UART0 console handoff on the 3-pin JST debug connector: Boot Manager, recovery, RTOS, SPL, TF-A, OP-TEE, U-Boot, Linux and `./uart.sh`. On MCU+ SDK targets use 16× sampling with the 48 MHz clock (divisor 3).

@@ -1,12 +1,73 @@
 #include <kernel/nortos/dpl/common/printf.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <string.h>
 #include "ethernet.h"
 #include "progress.h"
+#ifdef NETBOOT_RTOS
+#include "pipeline.h"
+#endif
 
 enum { KIB = 1024, MIB = KIB * 1024, BAR_WIDTH = 20, REDRAW_MS = 500 };
 Metrics perf;
 static Metrics last;
+
+/* Collect one setup stage in SRAM and send it under the UART lock once.
+ * Worker tasks run only after the manager has closed the setup report. */
+static char report[896];
+static size_t used;
+static const char terminator[] = "-COMPLETE\r\n\r\n";
+static const char truncated[] = "-{E} Report truncated\r\n";
+static bool full;
+
+static void append_line(const char *line)
+{
+    if (full) return;
+    size_t n = strlen(line);
+    if (used + n + sizeof(truncated) + sizeof(terminator) > sizeof(report)) {
+        full = true;
+        line = truncated;
+        n = sizeof(truncated) - 1;
+    }
+    memcpy(report + used, line, n);
+    used += n;
+}
+
+void report_begin(const char *title)
+{
+    snprintf(report, sizeof(report), "@TASK %.80s:\r\n", title);
+    used = strlen(report);
+    full = false;
+}
+
+void report_log(char level, const char *format, ...)
+{
+    char text[160];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= sizeof(text)) {
+        level = 'E';
+        strcpy(text, "Message too long");
+    }
+    char line[176];
+    if (used) {
+        snprintf(line, sizeof(line), "-{%c} %s\r\n", level, text);
+        append_line(line);
+    } else {
+        const char *tag = level == 'E' ? "ERROR" : level == 'W' ? "WARN" : "INFO";
+        snprintf(line, sizeof(line), "@%s %s\r\n", tag, text);
+        progress_write(line);
+    }
+}
+
+void report_end(void)
+{
+    memcpy(report + used, terminator, sizeof(terminator));
+    progress_write(report);
+    used = 0;
+}
 
 static unsigned tenths(uint64_t bytes, unsigned unit)
 {
@@ -42,7 +103,8 @@ static void redraw(TransferProgress *p, uint64_t done, uint32_t ms)
         snprintf(eta, sizeof(eta), " ETA %um%02us", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
     }
     snprintf(line, sizeof(line), "\r%-12s [%s] %3u%% %u.%u/%u.%u %s%s%s%s",
-             p->file ? p->file : "SHA-256", bar, p->percent, current / 10, current % 10,
+             p->file ? p->file : p->hardware ? "SHA-256 HW" : "SHA-256 CPU",
+             bar, p->percent, current / 10, current % 10,
              total / 10, total % 10, unit == MIB ? "MiB" : "KiB", done ? " " : "", rate, eta);
     /* Erase a previous ETA or longer rate on plain serial terminals. */
     unsigned width = strlen(line);
@@ -63,18 +125,16 @@ static void start_phase(TransferProgress *p, const char *file)
 
 void progress_begin(TransferProgress *p, const char *project, const char *file, uint64_t size)
 {
-    if (!p->bytes) {
-        char line[64];
-        snprintf(line, sizeof(line), "Update: downloading %s\r\n", project);
-        progress_write(line);
-    }
+    if (!p->bytes)
+        report_log('I', "Downloading %s", project);
     p->size = size;
     start_phase(p, file);
 }
 
-void progress_verifying(TransferProgress *p)
+void progress_verifying(TransferProgress *p, bool hardware)
 {
     progress_write("\r\n");
+    p->hardware = hardware;
     start_phase(p, NULL);
 }
 
@@ -117,10 +177,17 @@ void progress_summary(const TransferProgress *p)
 
 void report_geometry(unsigned packets, unsigned block, unsigned credit)
 {
-    char line[128];
-    snprintf(line, sizeof(line), "@INFO Transfer: %u x %u bytes per window, up to %u in flight (v4, SHA-256 + HMAC)\r\n",
-             packets, block, packets < credit ? packets : credit);
-    progress_write(line);
+#ifdef NETBOOT_RTOS
+    report_log('I', "Protocol: v%u, SHA-256 + HMAC", stats.streaming ? 5 : 4);
+    report_log('I', "Window: %u x %u bytes, bursts up to %u", packets, block,
+               packets < stats.burst ? packets : stats.burst);
+    report_log('I', "In flight: %u windows", credit);
+    report_log('I', "SD write target: %u KiB", writeKiB);
+#else
+    report_log('I', "Protocol: v4, SHA-256 + HMAC");
+    report_log('I', "Window: %u x %u bytes per window, up to %u in flight",
+               packets, block, packets < credit ? packets : credit);
+#endif
 }
 
 void report_rate(const char *label, uint64_t bytes, uint64_t usec)
@@ -131,7 +198,8 @@ void report_rate(const char *label, uint64_t bytes, uint64_t usec)
     speed(rate, sizeof(rate), bytes, usec);
     snprintf(line, sizeof(line), "-{I} %-17s %" PRIu64 ".%03u ms   %s\r\n",
              label, usec / 1000, (unsigned)(usec % 1000), rate);
-    progress_write(line);
+    if (used) append_line(line);
+    else progress_write(line);
 }
 
 /* Later offline checks and individual hash benchmarks also use the counters. */
@@ -149,6 +217,28 @@ static uint64_t us(uint64_t cycles)
 static void report_profile(void)
 {
     char line[192];
+#ifdef NETBOOT_RTOS
+    snprintf(line, sizeof(line), "-{I} R5F %u MHz  empty receives %" PRIu64 " (%" PRIu64 " us)"
+             "  UDP incl. wait %" PRIu64 "  HMAC %" PRIu64 "  copy %" PRIu64 "\r\n",
+             last.mhz, last.empty_polls, us(last.idle), us(last.udp), us(last.hmac), us(last.copy));
+    progress_write(line);
+    snprintf(line, sizeof(line), "-{I} Request to first accepted packet: %u bursts, mean %llu us, max %llu us\r\n",
+             stats.responses, (unsigned long long)(stats.responses ? stats.firstUs / stats.responses : 0),
+             (unsigned long long)stats.maxFirstUs);
+    progress_write(line);
+    snprintf(line, sizeof(line), "-{I} Packet gaps >=100 us: %u, max %llu us; free buffer waits %u (%llu us)\r\n",
+             stats.gaps, (unsigned long long)stats.maxGapUs, stats.blocked, (unsigned long long)stats.bufferUs);
+    progress_write(line);
+    snprintf(line, sizeof(line), "-{I} Worker overlap us RX+SHA %llu, RX+SD %llu, SHA+SD %llu, all three %llu\r\n",
+             (unsigned long long)stats.overlapUs[0], (unsigned long long)stats.overlapUs[1],
+             (unsigned long long)stats.overlapUs[2], (unsigned long long)stats.overlapUs[3]);
+    progress_write(line);
+    report_rate("Pipeline", stats.bytes, stats.elapsed);
+    snprintf(line, sizeof(line), "-{I} Data requests %" PRIu64 "  TX %" PRIu64
+             "  TX DMA wait %" PRIu64 " (included)  readback SHA-256 %" PRIu64 "\r\n",
+             last.requests, us(last.tx), us(last.tx_wait), us(last.hash));
+    progress_write(line);
+#else
     snprintf(line, sizeof(line), "-{I} R5F %u MHz  empty polls %" PRIu64 " (%" PRIu64 " us)"
              "  UDP %" PRIu64 "  HMAC %" PRIu64 "  copy %" PRIu64 "  SHA-256 %" PRIu64 "\r\n",
              last.mhz, last.empty_polls, us(last.idle), us(last.udp), us(last.hmac), us(last.copy), us(last.hash));
@@ -166,12 +256,13 @@ static void report_profile(void)
                  last.rx_usec, measured, (int64_t)last.rx_usec - (int64_t)measured);
         progress_write(line);
     }
+#endif
 }
 
 void report_metrics(void)
 {
     char line[192];
-    progress_write("@INFO Performance (microseconds, SD and CPU times overlap):\r\n");
+    progress_write("@TASK Performance (microseconds, SD and CPU times overlap):\r\n");
     report_rate("Authenticated RX", last.rx_bytes, last.rx_usec);
     if (last.mhz)
         report_profile();
@@ -185,6 +276,9 @@ void report_metrics(void)
                  last.chunks, last.bad_chunks);
         progress_write(line);
     }
+    snprintf(line, sizeof(line), "-{I} SA3UL: %u windows, %u SD files (%" PRIu64 " bytes), %u software fallbacks\r\n",
+             last.hw_windows, last.hw_files, last.hw_verified, last.fallbacks);
+    progress_write(line);
     if (last.overlap_packets || last.overlap_hash) {
         snprintf(line, sizeof(line), "-{I} During SD I/O: %u packets received, %u KiB hashed, DMA overlap %" PRIu64 "\r\n",
                  last.overlap_packets, (unsigned)(last.overlap_hash / KIB), last.mhz ? us(last.overlap) : 0);
@@ -199,14 +293,22 @@ void report_metrics(void)
         physical += s->bytes;
         char rate[24];
         speed(rate, sizeof(rate), s->bytes, s->usec);
+        const char *name = names[i];
+#ifdef NETBOOT_RTOS
+        if (last.scratch) name = "scratch";
+#endif
         snprintf(line, sizeof(line), "-{I} SD write %s: %" PRIu64 " bytes in %" PRIu64 " us (%s),"
                  " %u calls, max %" PRIu64 " us, %u >=10 ms\r\n",
-                 names[i], s->bytes, s->usec, rate, s->calls, s->longest, s->stalls);
+                 name, s->bytes, s->usec, rate, s->calls, s->longest, s->stalls);
         progress_write(line);
     }
     report_rate("SD writes", physical, last.write);
     report_rate("SD reads", last.read_bytes, last.read);
     report_rate("Verification", last.verified, last.verify);
+#ifdef NETBOOT_RTOS
+    report_rate(last.scratch ? "Scratch incl. restore" : "Installation", last.written, last.elapsed);
+#else
     report_rate("Installation", last.written, last.elapsed);
+#endif
     progress_write("-COMPLETE\r\n\r\n");
 }

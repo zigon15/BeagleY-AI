@@ -52,7 +52,9 @@ def datagram(src, dst, body):
 
 
 @unittest.skipUnless(IMAGE.is_file(), "build the netboot SD image first")
-class DeploymentTests(unittest.TestCase):
+class DeploymentHarness(unittest.TestCase):
+    freertos = False
+
     @classmethod
     def setUpClass(cls):
         crypto = next((ROOT / "sdk").glob("ti-processor-sdk-rtos-*/mcu_plus_sdk*/source/networking/mbedtls_library/mbedtls"))
@@ -60,16 +62,23 @@ class DeploymentTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         lib = Path(tmp.name) / "update.so"
+        rtos = deploy.HERE / "src/rtos"
+        tests = deploy.HERE / "tests"
+        extra = (["-pthread", "-DNETBOOT_RTOS", "-DHOST_PIPELINE", "-I", rtos,
+                  "-I", tests, rtos / "pipeline.c", rtos / "menu.c", tests / "sim.c"]
+                 if cls.freertos else [])
         # Only the hardware interfaces are replaced. Packet parsing,
         # authentication, installation and UART formatting use the target C code.
         subprocess.run([
             "cc", "-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-I", SRC,
-            "-I", BUILD / "work/obj/a", "-I", crypto / "include", "-I", sdk_source,
+            "-idirafter", BUILD / "work/obj/a", "-I", crypto / "include", "-I", sdk_source,
+            "-I", ROOT / "src/sa3ul", "-DSA3UL_BOOT",
             "-DPRINTF_DISABLE_SUPPORT_FLOAT", "-DPRINTF_DISABLE_SUPPORT_EXPONENTIAL",
             sdk_source / "kernel/nortos/dpl/common/printf.c", SRC / "progress.c",
             '-DMBEDTLS_CONFIG_FILE="sha_config.h"', crypto / "library/sha256.c",
-            crypto / "library/platform_util.c", SRC / "update.c",
-            "-o", lib, "-x", "c", "-",
+            crypto / "library/platform_util.c", SRC / "update.c", SRC / "accelerator.c",
+            ROOT / "src/sa3ul/sa3ul.c", tests / "netboot_sa3ul.c",
+            *extra, "-o", lib, "-x", "c", "-",
         ], check=True, text=True, input=r"""
 #include "update.h"
 #include "ethernet.h"
@@ -78,17 +87,23 @@ void (*capture)(const char *);
 void putchar_(char c) {}
 void progress_write(const char *s) { capture(s); }
 TransferProgress display;
-void update_log(const char *s) { capture("Update: "); capture(s); capture("\r\n"); }
-void report_lease(uint32_t ip) {}
-uint32_t now;
+void check_sd_buffer(const void *ptr, bool writing);
+_Atomic uint32_t now;
 uint32_t milliseconds(void) { return now++; }
 uint64_t microseconds(void) { return (uint64_t)now * 1000U; }
-uint32_t ticks, write_ms;
+_Atomic uint32_t ticks;
+uint32_t write_ms;
 uint32_t profile_clock_mhz(void) { return 800; }
 uint32_t cycle_count(void) { return ticks += 800; }
 unsigned bad_ram;
 void sram_sync(void *p, uint32_t n) { if (bad_ram) ((uint8_t *)p)[n-1] ^= 1; }
-bool ethernet_open(uint8_t mac[6]) { memcpy(mac,"\2\3\4\5\6\10",6); return true; }
+bool no_link;
+bool ethernet_open(uint8_t mac[6]) {
+    memcpy(mac,"\2\3\4\5\6\10",6);
+    report_log('I', "MAC: 02:03:04:05:06:08");
+    if (no_link) report_log('E', "Link timeout");
+    return !no_link;
+}
 void ethernet_close(void) {}
 bool (*io)(bool, unsigned, void*, unsigned);
 unsigned dma_polls;
@@ -97,10 +112,12 @@ static void poll(unsigned n) {
         for (unsigned i = 0; i < dma_polls; ++i) netboot_sd_poll();
 }
 bool card_read(uint32_t l, void *p, uint32_t n) {
+    check_sd_buffer(p, false);
     poll(n);
     return io(false,l,p,n);
 }
 bool card_write(uint32_t l, const void *p, uint32_t n) {
+    check_sd_buffer(p, true);
     poll(n);
     if (n > 1) now += write_ms;
     return card_write_allowed(l, n) && io(true,l,(void *)p,n);
@@ -115,30 +132,49 @@ unsigned ethernet_receive(const uint8_t **p) {
 bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
 bool ethernet_request(const uint8_t *p, unsigned n) { return wire((void *)p,n); }
 #include "network.c"
+#ifndef NETBOOT_RTOS
 /* Exercise the production receiver on a specific chunk after DHCP and
  * manifest validation, without simulating millions of earlier packets. */
 bool fetch_tail(uint64_t offset, uint32_t bytes) {
     return fetch_artifact(SLOTS - 1, offset, transfer_buffer(0), bytes);
 }
+#endif
 """)
+        cls.libpath = lib
         cls.lib = ct.CDLL(str(lib))
         cls.lib.layout_ok.argtypes = (ct.c_uint32,)
         cls.lib.manifest_valid.argtypes = (ct.c_char_p,)
         cls.lib.manifest_valid.restype = ct.c_bool
-        cls.lib.fetch_tail.argtypes = (ct.c_uint64, ct.c_uint32)
-        cls.lib.fetch_tail.restype = ct.c_bool
+        if not cls.freertos:
+            cls.lib.fetch_tail.argtypes = (ct.c_uint64, ct.c_uint32)
+            cls.lib.fetch_tail.restype = ct.c_bool
         cls.lib.transfer_buffer.restype = ct.c_void_p
         cls.lib.progress_begin.argtypes = (ct.c_void_p, ct.c_char_p, ct.c_char_p, ct.c_uint64)
         cls.lib.progress_advance.argtypes = (ct.c_void_p, ct.c_uint64)
-        cls.lib.progress_verifying.argtypes = (ct.c_void_p,)
+        cls.lib.progress_verifying.argtypes = (ct.c_void_p, ct.c_bool)
         cls.lib.card_write_allowed.argtypes = (ct.c_uint32, ct.c_uint32)
         for name in ("network_update", "network_benchmark", "network_benchmark_plain", "test_transfer_buffers", "boot_verified",
                      "restore_local", "layout_ok", "cached", "card_write_allowed", "sd_write_benchmark"):
             getattr(cls.lib, name).restype = ct.c_bool
+        if cls.freertos:
+            cls.lib.network_sd_benchmark.restype = ct.c_bool
+            cls.lib.network_sd_loop.restype = ct.c_bool
+            cls.lib.showBootMenu.argtypes = (ct.c_char_p, ct.c_bool)
         cls.key = deploy.read_key(BUILD / "work/netboot.key")
         cls.options = deploy.bundles(ROOT)
 
     def setUp(self):
+        if self._testMethodName.startswith("test_accelerator_"):
+            # A new firmware boot resets quarantined DMA and validation state.
+            path = self.libpath.with_name(self._testMethodName + ".so")
+            shutil.copyfile(self.libpath, path)
+            self.lib = ct.CDLL(str(path))
+            for name in ("network_update", "network_benchmark", "layout_ok",
+                         "test_transfer_buffers", "cached", "accelerate_readback"):
+                getattr(self.lib, name).restype = ct.c_bool
+            self.lib.accelerate_readback.argtypes = (ct.c_uint64,)
+            self.sa = ct.c_uint.in_dll(self.lib, "simulation")
+            self.sa.value = 1
         with IMAGE.open("rb") as file:
             self.card = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY)
         self.addCleanup(self.card.close)
@@ -232,9 +268,10 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
                 magic, session, op, identifier, pos, mask = deploy.HEADER.unpack_from(body)
                 self.versions.append(magic)
                 self.requests.append((op, pos, mask))
-                self.assertEqual(magic, b"BYQ4")
+                self.assertEqual(magic, b"BYQ5" if op & deploy.GRANT else b"BYQ4")
                 replies = list(deploy.replies(body, self.key, self.desc, self.parts, self.force,
                                               self.window, self.payload, transfer=self.transfer))
+                op &= ~deploy.GRANT
                 if not op and replies:
                     self.transfer = deploy.TransferProgress(session, deploy.HEADER.unpack_from(replies[0])[-1])
                 if op == 1 and self.drop:
@@ -291,6 +328,273 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
     def console(self):
         return b"".join(self.uart).decode("ascii")
 
+
+class ManagerDeploymentTests(DeploymentHarness):
+    freertos = True
+
+    def setUp(self):
+        super().setUp()
+        self.large = ct.c_bool.in_dll(self.lib, "largeBursts")
+        self.stream = ct.c_bool.in_dll(self.lib, "useStream")
+        self.stream.value = True
+        self.depth = ct.c_uint.in_dll(self.lib, "inflight")
+        self.write_kib = ct.c_uint.in_dll(self.lib, "writeKiB")
+        self.sample = ct.c_uint.in_dll(self.lib, "sampleMiB")
+        self.depth.value, self.write_kib.value, self.sample.value = 8, 504, 64
+        self.assertTrue(self.large.value)
+        self.addCleanup(setattr, self.large, "value", True)
+        ct.c_uint.in_dll(self.lib, "simulation").value = 1
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+
+    def test_boot_and_diagnostic_menus_are_plain_and_vertical(self):
+        self.lib.showBootMenu(b"demo", True)
+        self.assertIn("BeagleY-AI Boot Manager\r\n\r\nInstalled: demo\r\n", self.console)
+        self.assertIn("Automatic network update in 3s...", self.console)
+        self.assertEqual(re.findall(r"^  \[(\w+)\]", self.console, re.M),
+                         ["Enter", "n", "l", "d", "c", "r"])
+        self.uart.clear()
+        self.lib.showBootMenu(b"demo", False)
+        self.assertNotIn("Automatic", self.console)
+        self.uart.clear()
+        self.lib.showDiagnostics()
+        self.assertEqual(re.findall(r"^  \[(\w+)\]", self.console, re.M),
+                         list("123456aphswvVm"))
+        self.lib.showCommands()
+        self.assertIn("benchloop", self.console)
+        self.assertNotIn("@", self.console)
+        self.assertNotIn("-{I}", self.console)
+
+    def test_setup_reports_and_errors_close_before_next_stage(self):
+        no_link = ct.c_bool.in_dll(self.lib, "no_link")
+        no_link.value = True
+        self.addCleanup(setattr, no_link, "value", False)
+        self.assertFalse(self.network())
+        self.assertEqual(self.uart, [b"@TASK Starting Ethernet:\r\n-{I} MAC: 02:03:04:05:06:08\r\n"
+                                     b"-{E} Link timeout\r\n-COMPLETE\r\n\r\n"])
+        no_link.value = False
+        self.uart.clear()
+        self.bad_tag = True
+        self.assertFalse(self.network())
+        self.assertEqual(len(self.uart), 2)
+        self.assertIn(b"-{I} DHCP: 192.168.68.34\r\n-{I} Server: 192.168.68.100:1070\r\n", self.uart[0])
+        self.assertTrue(self.uart[1].startswith(b"@TASK Transfer configuration:\r\n"))
+        self.assertTrue(self.uart[1].endswith(b"-{E} Manifest timeout\r\n-COMPLETE\r\n\r\n"))
+        self.uart.clear()
+        self.bad_tag = False
+        self.assertTrue(self.network())
+        for report in self.uart[:2]:
+            self.assertTrue(report.endswith(b"-COMPLETE\r\n\r\n"))
+            self.assertNotIn(b"@INFO", report)
+        self.assertIn(b"-{I} Protocol: v5, SHA-256 + HMAC", self.uart[1])
+        self.assertIn(b"-{I} SD write target: 504 KiB", self.uart[1])
+        self.assertIn("@INFO Downloading netboot-alt\r\n", self.console)
+
+    def test_manager_uses_permanent_pairing_and_keeps_recovery(self):
+        self.payload = 1344
+        # The test and recovery loaders are served over the network. Only
+        # P3's generated layout may contain the permanent card key.
+        for name in ("netboot", "netboot-alt"):
+            self.desc, self.parts = deploy.snapshot(name, self.options[name][1])
+            self.assertEqual(self.parts[1:], (b"",) * 4)
+            self.assertNotIn(self.key, self.parts[0])
+        self.assertTrue(self.network())
+        self.assertEqual(self.cache(), self.desc)
+        self.assertIn(b"BYQ5", self.versions)
+        for lba, n in self.writes:
+            self.assertTrue(lba in (LAYOUT["META0"], LAYOUT["META1"]) or
+                            LAYOUT["RAW_LBA"] <= lba < lba + n <= LAYOUT["LOCAL_LBA"])
+        self.assertTrue(self.lib.restore_local())
+
+    def test_pipeline_bursts_cross_window_boundary(self):
+        self.stream.value = False
+        for enabled, burst in [(True, 32), (False, 16)]:
+            self.large.value = enabled
+            self.requests.clear()
+            self.uart.clear()
+            self.peak = 0
+            self.assertTrue(self.lib.network_benchmark())
+            self.assertIsNone(self.error)
+            requests = [(pos, mask) for op, pos, mask in self.requests if op == 1]
+            self.assertEqual(requests, [
+                (pos, (1 << min(burst, (len(self.parts[0]) - pos + 1023) // 1024)) - 1)
+                for pos in range(0, len(self.parts[0]), burst * 1024)])
+            self.assertGreater(self.peak, 2 * 64)
+            self.assertLessEqual(self.peak, 384)
+            self.assertIn(f"first accepted packet: {len(requests)} bursts", self.console)
+            self.assertIn("free buffer waits", self.console)
+            self.assertIn("Worker overlap us", self.console)
+            self.assertEqual(self.writes, [])
+
+    def test_pipeline_prefetch_reordered_with_loss(self):
+        self.stream.value = False
+        # Hold the last packet of the first window until window two arrives.
+        # Drop a packet in that second window and require smaller later bursts.
+        self.drop_positions = {63 * 1024, 65 * 1024}
+        self.assertTrue(self.network())
+        self.assertIsNone(self.error)
+        self.assertEqual(self.cache(), self.desc)
+        data = [(pos, mask) for op, pos, mask in self.requests if op == 1]
+        self.assertEqual(data[:3], [(i * 32768, 0xffffffff) for i in range(3)])
+        self.assertIn((32768, 1 << 31), data)
+        self.assertIn((65536, 2), data)
+        self.assertTrue(all(mask.bit_count() <= 16 for _, mask in data[data.index((32768, 1 << 31)):]))
+
+    def test_pipeline_scratch_verifies_restores_and_stays_in_range(self):
+        first, end = LAYOUT["SCRATCH_LBA"], LAYOUT["FAT_LBA"]
+        project = self.cache()
+        self.parts = (*self.parts[:-1], bytes(range(256)) * 5000)
+        self.desc = deploy.manifest("scratch", {"tiboot3.bin": self.parts[0], "rootfs.ext4": self.parts[-1]})
+        for self.payload, self.window in [(1024, 64), (1344, 32), (1024, 8)]:
+            self.writes.clear()
+            self.uart.clear()
+            before = self.card[first*512:end*512]
+            self.assertTrue(self.lib.network_sd_benchmark())
+            self.assertIsNone(self.error)
+            self.assertTrue(self.writes)
+            self.assertTrue(all(first <= lba < lba+n <= end for lba, n in self.writes))
+            self.assertFalse(self.lib.card_write_allowed(first, 128))
+            self.assertEqual(self.card[first*512:end*512], before)
+            self.assertEqual(self.cache(), project)
+            self.assertIn("Verification", self.console)
+            self.assertIn("Scratch incl. restore", self.console)
+            self.assertNotIn("Installation", self.console)
+            self.assertEqual(self.requests[-1][0], deploy.BENCH_DONE)
+            if self.payload == 1024 and self.window == 64:
+                self.assertEqual(self.writes[:3], [(first, 896), (first+896, 896), (first+1792, 256)])
+                self.assertTrue(self.lib.sd_write_benchmark())
+
+    def test_pipeline_scratch_rejects_unknown_data_and_corrupt_readback(self):
+        first = LAYOUT["SCRATCH_LBA"]
+        self.card[first * 512 + 1] = 1
+        self.assertFalse(self.lib.network_sd_benchmark())
+        self.assertFalse(self.writes)
+        self.card[first * 512 + 1] = 0
+        self.corrupt_lba = first
+        original_io = self.disk
+        def corrupt_once(write, lba, ptr, blocks):
+            ok = original_io(write, lba, ptr, blocks)
+            if write:
+                self.corrupt_lba = None
+            return ok
+        self.io = ct.CFUNCTYPE(ct.c_bool, ct.c_bool, ct.c_uint, ct.c_void_p, ct.c_uint)(corrupt_once)
+        ct.c_void_p.in_dll(self.lib, "io").value = ct.cast(self.io, ct.c_void_p).value
+        self.assertFalse(self.lib.network_sd_benchmark())
+        self.assertIsNone(self.error)
+        self.assertEqual(self.requests[-1][0], deploy.FAILED)
+        self.assertFalse(self.lib.card_write_allowed(first, 128))
+        self.assertEqual(self.card[first*512:LAYOUT["FAT_LBA"]*512], bytes(1 << 20))
+
+    def test_pipeline_benchmark_no_writes(self):
+        for self.payload, packets in [(1024, 64), (1280, 32), (1344, 32)]:
+            self.uart.clear()
+            self.assertTrue(self.lib.network_benchmark())
+            self.assertIsNone(self.error)
+            self.assertIn(f"{packets} x {self.payload}", self.console)
+            self.assertEqual(self.writes, [])
+            self.assertIn("0 software fallbacks", self.console)
+            self.assertIn(b"BYQ5", self.versions)
+
+    def test_ddr_rollover_and_bounded_credit(self):
+        self.payload = 1344
+        self.depth.value = 64
+        # Two wraps of the 16 MiB payload ring, plus a partial final sector.
+        data = bytes(range(251)) * 136000 + b"tail"
+        self.parts = (*self.parts[:-1], data)
+        self.desc = deploy.manifest("wrap", {"tiboot3.bin": self.parts[0], "rootfs.ext4": data})
+        self.assertTrue(self.network())
+        self.assertIsNone(self.error)
+        self.assertEqual(self.cache(), self.desc)
+        start = LAYOUT["ROOT_LBA"] * 512
+        self.assertEqual(self.card[start:start+len(data)], data)
+        grants = [n for op, pos, n in self.requests if op == deploy.GRANT + 5]
+        self.assertEqual(max(grants), 12)
+        self.assertLessEqual(self.peak, 384)
+        self.assertIn((LAYOUT["ROOT_LBA"], 1008), self.writes)
+
+    def test_ddr_aggregate_sizes(self):
+        self.payload = 1344
+        self.parts = (*self.parts[:-1], bytes(2 << 20))
+        self.desc = deploy.manifest("sizes", {"tiboot3.bin": self.parts[0], "rootfs.ext4": self.parts[-1]})
+        for kib in (42, 84, 126, 252, 504, 1008):
+            self.write_kib.value = kib
+            self.writes.clear()
+            self.assertTrue(self.lib.network_sd_benchmark())
+            self.assertIsNone(self.error)
+            self.assertEqual(self.writes[0], (LAYOUT["SCRATCH_LBA"], kib * 2))
+            self.assertTrue(all(LAYOUT["SCRATCH_LBA"] <= p < p+n <= LAYOUT["FAT_LBA"]
+                                for p, n in self.writes))
+
+    def test_ddr_scratch_loop_final_partial_pass_and_restoration(self):
+        self.payload = 1344
+        self.parts = (*self.parts[:-1], bytes(range(251)) * 17321)
+        self.desc = deploy.manifest("loop", {"tiboot3.bin": self.parts[0], "rootfs.ext4": self.parts[-1]})
+        start, end = LAYOUT["SCRATCH_LBA"], LAYOUT["FAT_LBA"]
+        self.assertTrue(self.lib.network_sd_loop())
+        self.assertIsNone(self.error)
+        self.assertEqual(self.writes[:8], [(start, 1008), (start + 1008, 1008)] * 4)
+        self.assertTrue(all(start <= p < p+n <= end for p, n in self.writes))
+        self.assertEqual(self.card[start*512:end*512], bytes(1 << 20))
+        self.assertFalse(self.lib.card_write_allowed(start, 128))
+
+    def test_pipeline_install_and_selective_retry(self):
+        self.drop_positions = {1024, 65*1024}
+        self.duplicate = True
+        self.assertTrue(self.network())
+        self.assertFalse(self.drop_positions)
+        self.assertEqual(self.cache(), self.desc)
+        self.assertTrue(all(n <= 1008 for _, n in self.writes))
+        self.assertIn("SA3UL: 5 windows", self.console)
+        self.writes.clear()
+        self.assertTrue(self.network())
+        self.assertEqual(self.writes, [])
+
+    def test_pipeline_drains_and_retries_failed_proof(self):
+        damaged = {65536}
+        def corrupt(op, address, packet):
+            if address in damaged:
+                damaged.remove(address)
+                return packet[:-1] + bytes([packet[-1] ^ 1])
+            return packet
+        self.mutate = corrupt
+        self.assertTrue(self.network())
+        self.assertIn("digest mismatches 1", self.console)
+        self.assertEqual(self.cache(), self.desc)
+        self.assertEqual(sum(lba == LAYOUT["RAW_LBA"] for lba, _ in self.writes), 1)
+
+    def test_pipeline_corruption_never_reaches_card(self):
+        self.mutate = lambda op, pos, p: p[:-1] + bytes([p[-1] ^ 1]) if pos == 65536 else p
+        self.assertFalse(self.network())
+        self.assertEqual(self.writes, [(128, 1), (256, 1), (LAYOUT["RAW_LBA"], 128)])
+        self.assertIsNone(self.cache())
+        self.assertTrue(self.lib.restore_local())
+
+    def test_pipeline_stops_on_write_error(self):
+        self.write_kib.value = 64
+        self.limit = 3
+        self.assertFalse(self.network())
+        self.assertIsNone(self.cache())
+        self.assertEqual(len(self.writes), 3)
+        self.limit = None
+        self.assertTrue(self.network())
+        self.assertEqual(self.cache(), self.desc)
+
+    def test_pipeline_software_and_readback_failure(self):
+        ct.c_uint.in_dll(self.lib, "simulation").value = 0
+        self.corrupt_lba = LAYOUT["RAW_LBA"]
+        self.assertFalse(self.network())
+        self.assertIn("SD readback SHA-256 failed", self.console)
+        self.assertIsNone(self.cache())
+
+    def test_pipeline_rejects_oversize_and_unpaired(self):
+        self.invalid_flags = 128 << 8
+        self.assertFalse(self.network())
+        self.invalid_flags = None
+        self.bad_tag = True
+        self.assertFalse(self.network())
+        self.assertEqual(self.writes, [])
+
+
+class DeploymentTests(DeploymentHarness):
     def test_v2_card_and_recovery_with_damaged_project_partitions(self):
         self.assertEqual(len(self.card), 360 << 20)
         self.assertEqual(struct.unpack_from("<I", self.card, 440)[0], 0xbee16704)
@@ -790,7 +1094,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.drop_positions = {64 * self.payload, 101 * self.payload}
         self.assertTrue(self.network())
         self.assertFalse(self.drop_positions)
-        self.assertEqual(len(re.findall(r"\rSHA-256 +\[#{20}\] 100%[^\r]* OK\r\n", self.console)), 5)
+        self.assertEqual(len(re.findall(r"\rSHA-256 CPU +\[#{20}\] 100%[^\r]* OK\r\n", self.console)), 5)
         self.assertEqual(self.arp_replies, 1)
         self.assertRegex(self.console, r"During SD I/O: [1-9]\d* packets received, [1-9]\d* KiB hashed")
         for filename, start, _ in deploy.SLOTS:
@@ -804,6 +1108,125 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertTrue(self.network())
         self.assertFalse(self.writes)
         self.assertTrue(all(lba < LAYOUT["PROJECT_LBA"] for lba, _ in self.reads))
+
+    def test_accelerator_windows_and_pipelined_readback(self):
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.polls.value = 256
+        self.payload = 1344
+        self.drop_positions = {0, 1344}
+        self.assertTrue(self.network())
+        self.assertIn("SA3UL windows, software SD verification", self.console)
+        self.assertIn("SA3UL: 4 windows, 0 SD files", self.console)
+        self.assertEqual(self.cache(), self.desc)
+        self.lib.accelerator_validate(False)
+        self.assertIn("SD streaming enabled below 4 GiB", self.console)
+        self.force = True
+        self.uart.clear()
+        self.assertTrue(self.network())
+        self.assertIn("SA3UL: 4 windows, 1 SD files", self.console)
+        self.assertIn("\rSHA-256 HW ", self.console)
+        self.assertGreater(ct.c_uint.in_dll(self.lib, "overlappedReads").value, 0)
+        self.assertEqual(self.cache(), self.desc)
+        self.lib.accelerator_toggle()
+        self.uart.clear()
+        self.assertTrue(self.network())
+        self.assertIn("SA3UL: 0 windows, 0 SD files", self.console)
+
+    def test_accelerator_rejected_fragments_keep_software_verification(self):
+        self.sa.value = 2
+        self.lib.accelerator_validate(False)
+        self.assertIn("Hardware SD verification disabled", self.console)
+        self.assertEqual(self.writes, [])
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.assertTrue(self.network())
+        self.assertIn("SA3UL windows, software SD verification", self.console)
+        self.assertEqual(self.cache(), self.desc)
+
+    def test_accelerator_readback_failure_restarts_at_zero(self):
+        self.lib.accelerator_validate(False)
+        self.sa.value = 3
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.assertTrue(self.network())
+        self.assertIn("Restarting complete SD verification in software", self.console)
+        self.assertLess(self.console.index("\rSHA-256 HW "), self.console.index("\rSHA-256 CPU "))
+        self.assertIn("1 software fallbacks", self.console)
+        self.assertEqual(self.reads.count((LAYOUT["RAW_LBA"], 256)), 2)
+        self.assertEqual(self.cache(), self.desc)
+
+    def test_accelerator_bad_readback_digest_fails_closed(self):
+        self.lib.accelerator_validate(False)
+        self.sa.value = 4
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.assertFalse(self.network())
+        self.assertIn("SD readback SHA-256 failed", self.console)
+        self.assertNotIn("Restarting complete", self.console)
+        self.assertIsNone(self.cache())
+
+    def test_accelerator_timeout_stops_install(self):
+        self.sa.value = 5
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.assertFalse(self.network())
+        self.assertEqual(self.writes, [(128, 1), (256, 1)])
+        self.assertNotIn("verified and committed", self.console)
+
+    def test_accelerator_rejection_rehashes_before_write(self):
+        self.sa.value = 6
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.mutate = lambda op, pos, data: data[:-1] + bytes([data[-1] ^ 1])
+        self.assertFalse(self.network())
+        self.assertIn("digest mismatches 2", self.console)
+        self.assertIn("1 software fallbacks", self.console)
+        self.assertEqual(self.writes, [(128, 1), (256, 1)])
+
+    def test_accelerator_failed_self_test_and_unsafe_tail(self):
+        self.sa.value = 7
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.assertTrue(self.network())
+        self.assertIn("window self-test failed", self.console)
+        self.assertIn("SA3UL: 0 windows", self.console)
+        self.sa.value = 1
+        self.lib.accelerator_validate(False)
+        self.assertTrue(self.lib.accelerator_open())
+        self.assertFalse(self.lib.accelerate_readback((1 << 32) + 512))
+        self.assertFalse(self.lib.accelerate_readback((1 << 20) + 241))
+        self.assertTrue(self.lib.accelerate_readback((1 << 20) + 513))
+        self.lib.accelerator_close()
+
+    def test_accelerator_large_gate_checks_full_stream(self):
+        self.lib.accelerator_validate(True)
+        self.assertIn("SD streaming enabled including large files", self.console)
+        self.assertEqual(self.writes, [])
+        self.assertTrue(self.lib.accelerator_open())
+        self.assertTrue(self.lib.accelerate_readback(5376 << 20))
+        self.assertFalse(self.lib.accelerate_readback((1 << 32) + 255))
+        self.lib.accelerator_close()
+
+    def test_accelerator_sd_failure_drains_previous_hash(self):
+        self.lib.accelerator_validate(False)
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.read_fault = LAYOUT["RAW_LBA"] + 256
+        self.assertFalse(self.network())
+        self.assertTrue(self.lib.dmaIdle())
+        self.assertIsNone(self.cache())
+        self.assertNotIn("Restarting complete", self.console)
+        self.read_fault = None
+        self.assertTrue(self.network())
+        self.assertIn("SA3UL windows, software SD verification", self.console)
+        self.assertEqual(self.cache(), self.desc)
+
+    def test_accelerator_small_tail_and_wrong_manifest_digest(self):
+        _, original = deploy.snapshot("netboot", self.options["netboot"][1])
+        data = b"B" * ((128 << 10) + 245)
+        self.parts = (*original[:-1], data)
+        self.desc = deploy.manifest("demo", {"tiboot3.bin": original[0], "rootfs.ext4": data})
+        self.lib.accelerator_validate(False)
+        self.assertTrue(self.network())
+        self.assertIn("SA3UL: 1 windows, 0 SD files", self.console)
+        self.force = True
+        self.parts = (*original[:-1], b"X" * len(data))
+        self.assertFalse(self.network())
+        self.assertIn("SD readback SHA-256 failed", self.console)
+        self.assertIsNone(self.cache())
 
     def linux_target(self):
         _, firmware = deploy.snapshot("netboot", self.options["netboot"][1])
@@ -968,11 +1391,11 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
                          ["0", "1", "2", "9", "100"])
         self.assertIn("50.0/5000.0 MiB 100.00 MiB/s ETA 0m50s", self.console)
         now.value = 10000
-        self.lib.progress_verifying(display)
+        self.lib.progress_verifying(display, False)
         for percent in range(1, 101):
             now.value = 10000 + percent * 500
             self.lib.progress_advance(display, percent * unit)
-        self.assertEqual([int(x) for x in re.findall(r"\rSHA-256 +\[[#-]{20}\] +(\d+)%", self.console)],
+        self.assertEqual([int(x) for x in re.findall(r"\rSHA-256 CPU +\[[#-]{20}\] +(\d+)%", self.console)],
                          list(range(101)))
         self.assertIn("[########------------]  41% 2050.0/5000.0 MiB 100.00 MiB/s ETA 0m30s",
                       self.console)
@@ -989,7 +1412,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertTrue(self.network())
         output = self.console
         self.assertNotIn("tiboot3.bin", output)
-        self.assertEqual(len(re.findall(r"\rSHA-256 +\[#{20}\] 100%[^\r]* OK\r\n", output)), 2)
+        self.assertEqual(len(re.findall(r"\rSHA-256 CPU +\[#{20}\] 100%[^\r]* OK\r\n", output)), 2)
         for name in ("rootfs.ext4", "boot.img"):
             rows = re.findall(r"\r" + re.escape(name) + r" +\[([#-]{20})\] +(\d+)%", output)
             percentages = [int(percent) for _, percent in rows]
@@ -1011,7 +1434,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.corrupt_lba = LAYOUT["RAW_LBA"]
         self.assertFalse(self.network())
         self.assertIsNone(self.cache())
-        self.assertRegex(self.console, r"\rSHA-256 +\[#{20}\] 100%[^\r]* FAILED\r\nUpdate: SD readback SHA-256 failed")
+        self.assertRegex(self.console, r"\rSHA-256 CPU +\[#{20}\] 100%[^\r]* FAILED\r\n@ERROR SD readback SHA-256 failed")
         self.assertNotIn("Transfer complete", self.console)
         self.assertNotIn("PASSED", self.console)
 

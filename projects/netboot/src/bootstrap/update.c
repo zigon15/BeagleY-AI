@@ -3,6 +3,10 @@
 #include <mbedtls/sha256.h>
 #include "ethernet.h"
 #include "update.h"
+#include "accelerator.h"
+#ifdef NETBOOT_RTOS
+#include "pipeline.h"
+#endif
 
 enum { PENDING = 0, READY = 1 };
 typedef struct {
@@ -72,9 +76,14 @@ bool card_write_allowed(uint32_t lba, uint32_t blocks)
 {
     if (!card_blocks || !blocks)
         return false;
-    if (scratch_write)
+    if (scratch_write) {
+#ifdef NETBOOT_RTOS
+        return blocks <= MAX_WRITE / SECTOR && lba >= SCRATCH_LBA && lba <= FAT_LBA - blocks;
+#else
         return blocks == TRANSFER_CAPACITY / SECTOR && lba >= SCRATCH_LBA &&
                lba <= FAT_LBA - blocks && (lba - SCRATCH_LBA) % blocks == 0;
+#endif
+    }
     if (lba == META0 || lba == META1)
         return blocks == 1;
     if (lba >= ROOT_LBA)
@@ -86,23 +95,30 @@ bool card_write_allowed(uint32_t lba, uint32_t blocks)
     return false;
 }
 
-/* The template leaves this gap zeroed. Accept only blank blocks or the exact
- * pattern of an earlier run. This also protects cards updated in place. */
-bool sd_write_benchmark(void)
+enum { BLOCKS = TRANSFER_CAPACITY / SECTOR, PASSES = 16,
+       SCRATCH_BYTES = (FAT_LBA - SCRATCH_LBA) * SECTOR };
+_Static_assert((FAT_LBA - SCRATCH_LBA) % BLOCKS == 0, "scratch alignment");
+
+static void pattern(void)
 {
-    enum { BLOCKS = TRANSFER_CAPACITY / SECTOR, PASSES = 16 };
-    _Static_assert((FAT_LBA - SCRATCH_LBA) % BLOCKS == 0, "scratch alignment");
-    if (!card_blocks)
-        return false;
     uint32_t seed = 0x12345678U;
     for (unsigned i = 1; i < sizeof(bulk[0]) / sizeof(uint64_t); ++i) {
         seed = seed * 1664525U + 1013904223U;
         bulk[0][i] = (uint64_t)seed << 32 | ~seed;
     }
+}
+
+/* The template leaves this gap zeroed. Accept only blank blocks or the exact
+ * pattern of an earlier run. This also protects cards updated in place. */
+static bool check_scratch(uint8_t *passes)
+{
+    if (!card_blocks) return false;
+    pattern();
     for (uint32_t lba = SCRATCH_LBA; lba < FAT_LBA; lba += BLOCKS) {
         if (!card_read(lba, bulk[1], BLOCKS))
             return false;
         uint32_t pass = (uint32_t)bulk[1][0];
+        if (passes) *passes++ = pass;
         if (pass && pass <= PASSES) {
             bulk[0][0] = (uint64_t)lba << 32 | pass;
             if (!memcmp(bulk[0], bulk[1], TRANSFER_CAPACITY))
@@ -110,11 +126,16 @@ bool sd_write_benchmark(void)
         }
         for (unsigned i = 0; i < sizeof(bulk[1]) / sizeof(uint64_t); ++i)
             if (bulk[1][i]) {
-                update_log("unrecognized SD scratch data; refusing write test");
+                report_log('E', "unrecognized SD scratch data; refusing write test");
                 return false;
             }
     }
+    return true;
+}
 
+bool sd_write_benchmark(void)
+{
+    if (!check_scratch(NULL)) return false;
     uint64_t start = microseconds();
     for (unsigned pass = 1; pass <= PASSES; ++pass) {
         for (uint32_t lba = SCRATCH_LBA; lba < FAT_LBA; lba += BLOCKS) {
@@ -132,11 +153,70 @@ bool sd_write_benchmark(void)
         if (!card_read(lba, bulk[1], BLOCKS) || memcmp(bulk[0], bulk[1], TRANSFER_CAPACITY))
             return false;
     }
-    progress_write("@INFO SD write test (16 passes over 1 MiB; final readback passed):\r\n");
+    report_begin("SD write test (16 passes over 1 MiB; final readback passed)");
     report_rate("128 KiB writes", PASSES * (FAT_LBA - SCRATCH_LBA) * SECTOR, elapsed);
-    progress_write("-COMPLETE\r\n\r\n");
+    report_end();
     return true;
 }
+
+#ifdef NETBOOT_RTOS
+/* At least eight 1 KiB packets per negotiated window. Save the authenticated
+ * digests of the last window written to each scratch position. */
+static uint8_t scratchProof[SCRATCH_BYTES / 8192][32];
+
+void scratch_proof(const Window *w, uint32_t pos)
+{
+    memcpy(scratchProof[pos / 8192], w->digest, 32);
+}
+
+bool scratch_benchmark(unsigned slot, uint64_t size, unsigned chunk)
+{
+    uint8_t passes[SCRATCH_BYTES / TRANSFER_CAPACITY];
+    if (chunk < 8192 || chunk > PIPE_BYTES || !check_scratch(passes)) return false;
+    /* Stop on a proof boundary unless the file itself ends earlier. */
+    unsigned span = SCRATCH_BYTES / chunk * chunk;
+    if (size > SCRATCH_BYTES) size = perf.scratch == 2 ? size / chunk * chunk : span;
+    unsigned retained = size > SCRATCH_BYTES ? span : size;
+    scratch_write = true;
+    bool ok = pipeline_run(slot, size, chunk, SCRATCH_LBA, NULL);
+    scratch_write = false;
+    if (hw.quarantined) return false;
+    uint64_t start = microseconds();
+    for (uint32_t pos = 0; ok && pos < retained; pos += chunk) {
+        uint32_t n = retained - pos < chunk ? retained - pos : chunk;
+        uint8_t digest[32];
+        uint64_t t = microseconds();
+        ok = card_read(SCRATCH_LBA + pos / SECTOR, bulk[0], (n + SECTOR - 1) / SECTOR);
+        perf.read += microseconds() - t;
+        if (!ok) break;
+        perf.read_bytes += n;
+        uint32_t cycles = stamp();
+        ok = !mbedtls_sha256_ret((uint8_t *)bulk[0], n, digest, 0) &&
+             !memcmp(digest, scratchProof[pos / 8192], 32);
+        charge(&perf.hash, cycles);
+        if (ok) perf.verified += n;
+    }
+    perf.verify = microseconds() - start;
+    /* Restore the recognized scratch contents outside the timed run. */
+    for (unsigned i = 0; i < sizeof(passes) && i * TRANSFER_CAPACITY < perf.written; ++i) {
+        uint32_t lba = SCRATCH_LBA + i * BLOCKS;
+        if (passes[i]) {
+            pattern();
+            bulk[0][0] = (uint64_t)lba << 32 | passes[i];
+        } else {
+            memset(bulk[0], 0, TRANSFER_CAPACITY);
+        }
+        scratch_write = true;
+        bool restored = card_write(lba, bulk[0], BLOCKS);
+        scratch_write = false;
+        if (!restored || !card_read(lba, bulk[1], BLOCKS) || memcmp(bulk[0], bulk[1], TRANSFER_CAPACITY)) {
+            report_log('E', "SD scratch restoration failed");
+            return false;
+        }
+    }
+    return ok;
+}
+#endif
 
 static bool hash_matches(const void *data, size_t bytes, const uint8_t expected[32])
 {
@@ -278,20 +358,86 @@ static void finish_hash(void)
     pending = (HashWork){0};
 }
 
-/* Hash the previous buffer while ADMA reads the next one. With PIO the
- * same loop simply finishes all the work after the synchronous read. */
-static bool verified(unsigned slot, const Artifact *a, uint32_t start, TransferProgress *progress)
+/* The previous SHA request remains in flight while MMC1 fills the other
+ * buffer. Always collect it, even if card_read failed. Only a cleanly
+ * drained accelerator failure may retry the entire readback in software. */
+typedef enum { READBACK_FAILED, READBACK_OK, RETRY_SOFTWARE } Readback;
+
+static Readback hardware_readback(unsigned slot, const Artifact *a, uint32_t start,
+                                  TransferProgress *progress)
 {
-    mbedtls_sha256_context hash;
-    if (progress)
-        progress_verifying(progress);
-    uint64_t began = microseconds();
-    mbedtls_sha256_starts_ret(&hash, 0);
+    uint8_t digest[32];
     unsigned index = 0;
     for (uint64_t offset = 0; offset < a->size; offset += TRANSFER_CAPACITY) {
         uint64_t left = a->size - offset;
         uint32_t count = left > TRANSFER_CAPACITY ? TRANSFER_CAPACITY : (uint32_t)left;
         uint8_t *data = transfer_buffer(index);
+        uint64_t t = microseconds();
+        bool read = card_read(start + (uint32_t)(offset / SECTOR), data, (count + SECTOR - 1) / SECTOR);
+        perf.read += microseconds() - t;
+        if (read)
+            perf.read_bytes += count;
+        bool collected = !offset || readback_collect(digest);
+        if (!read || (!slot && !offset && (data[0] != 0x30 || data[1] != 0x82))) {
+            readback_disable();
+            return READBACK_FAILED;
+        }
+        if (!collected || !readback_submit(data, a->size, count, !offset))
+            return RETRY_SOFTWARE;
+        if (offset)
+            progress_advance(progress, offset);
+        network_service();
+        index ^= 1;
+    }
+    if (!readback_collect(digest))
+        return RETRY_SOFTWARE;
+    /* A completed mismatching digest is a verification failure. */
+    if (memcmp(a->sha, digest, sizeof(digest)))
+        return READBACK_FAILED;
+    ++perf.hw_files;
+    perf.hw_verified += a->size;
+    return READBACK_OK;
+}
+
+/* Hash the previous buffer while ADMA reads the next one. With PIO the
+ * same loop simply finishes all the work after the synchronous read. */
+static bool verified(unsigned slot, const Artifact *a, uint32_t start, TransferProgress *progress)
+{
+    mbedtls_sha256_context hash;
+    bool hardware = progress && accelerate_readback(a->size);
+    if (progress)
+        progress_verifying(progress, hardware);
+    uint64_t began = microseconds();
+    /* Cached boot, local recovery and retained slots stay independent of
+     * accelerator configuration and the network session. */
+    if (hardware) {
+        Readback result = hardware_readback(slot, a, start, progress);
+        if (result == READBACK_OK) {
+            perf.verify += microseconds() - began;
+            perf.verified += a->size;
+            progress_advance(progress, a->size);
+            return true;
+        }
+        readback_disable();
+        if (result == READBACK_FAILED || hw.quarantined)
+            return false;
+        ++perf.fallbacks;
+        progress_write("\r\n@WARN Restarting complete SD verification in software\r\n");
+        progress_verifying(progress, false);
+    }
+    mbedtls_sha256_starts_ret(&hash, 0);
+    unsigned index = 0;
+    unsigned stride = TRANSFER_CAPACITY;
+#ifdef NETBOOT_RTOS
+    if (progress) stride = MAX_WRITE;
+#endif
+    for (uint64_t offset = 0; offset < a->size; offset += stride) {
+        uint64_t left = a->size - offset;
+        uint32_t count = left > stride ? stride : (uint32_t)left;
+        uint8_t *data = transfer_buffer(index);
+#ifdef NETBOOT_RTOS
+        if (progress) data = readbackBuffer(index);
+#endif
         uint64_t t = microseconds();
         bool ok = card_read(start + (uint32_t)(offset / SECTOR), data, (count + SECTOR - 1) / SECTOR);
         perf.read += microseconds() - t;
@@ -322,6 +468,11 @@ static const char *transfer(unsigned slot, const Artifact *a, Fetch source,
     uint32_t size = progress ? progress->chunk : TRANSFER_CAPACITY;
     if (!size || size % SECTOR || size > TRANSFER_CAPACITY)
         return "invalid transfer size";
+#ifdef NETBOOT_RTOS
+    if (progress)
+        return pipeline_run(slot, a->size, size, slots[slot].start, progress) ?
+               NULL : "pipeline transfer failed";
+#endif
     unsigned index = 0;
     /* Network chunks are authenticated before fetch returns; local recovery
      * is verified before installation. Both paths verify full SD readback. */
@@ -414,16 +565,23 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
     Record old;
     just_verified = false;
     if (target->layout != DISK_ID) {
-        update_log("incompatible SD layout; expected netboot V2");
+        report_log('E', "incompatible SD layout; expected netboot V2");
         return false;
     }
-    if (!fetch || !manifest_valid(target) || !latest(&old) || old.generation > UINT32_MAX - 2)
+#ifdef NETBOOT_RTOS
+    if (!fetch && !progress)
+        return false;
+#else
+    if (!fetch)
+        return false;
+#endif
+    if (!manifest_valid(target) || !latest(&old) || old.generation > UINT32_MAX - 2)
         return false;
     bool same = old.state == READY && !memcmp(old.image.id, target->id, 32);
     if (!force && same && chain_ok(target)) {
         memcpy(verified_id, target->id, 32);
         just_verified = true;
-        update_log("Cached build matches");
+        report_log('I', "Cached build matches");
         return true;
     }
     Record next = {.magic = "BYAI-r04", .generation = old.generation, .image = *target};
@@ -433,7 +591,7 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
             next.retained[i - 1] = *previous;
     }
     if (!publish(&next, PENDING)) {
-        update_log("cannot mark installation pending");
+        report_log('E', "cannot mark installation pending");
         return false;
     }
     const char *names[] = {"tiboot3.bin", "tispl.bin", "u-boot.img", "boot.img", "rootfs.ext4"};
@@ -453,24 +611,24 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
         if (progress)
             progress_begin(progress, target->name, names[i], part->size);
         else
-            update_log(names[i]);
+            report_log('I', "Restoring %s", names[i]);
         const char *error = transfer(i, part, fetch, progress);
         if (!error && !verified(i, part, slots[i].start, progress))
             error = "SD readback SHA-256 failed";
         if (progress)
             progress_write(error ? " FAILED\r\n" : " OK\r\n");
         if (error) {
-            update_log(error);
+            report_log('E', "%s", error);
             return false;
         }
     }
     if (!publish(&next, READY)) {
-        update_log("metadata commit failed");
+        report_log('E', "metadata commit failed");
         return false;
     }
     memcpy(verified_id, target->id, 32);
     just_verified = true;
-    update_log("verified and committed");
+    report_log('I', "Update verified and committed");
     return true;
 }
 

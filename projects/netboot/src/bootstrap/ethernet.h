@@ -5,7 +5,11 @@
 #include <stdint.h>
 
 #define FRAME_SIZE 1536
+#ifdef NETBOOT_RTOS
+#define RX_COUNT 512U
+#else
 #define RX_COUNT 26U
+#endif
 #define RX_PAD 6U  /* Align IPv4 and the payload after the 56-byte v4 header. */
 uint64_t microseconds(void);
 bool ethernet_open(uint8_t mac[6]);

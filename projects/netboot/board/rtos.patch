@@ -1,0 +1,40 @@
+--- linker.cmd
++++ linker.cmd
+@@ -2,2 +2,2 @@
+---stack_size=16384
+---heap_size=8192
++--stack_size=6144
++--heap_size=512
+@@ -15,1 +15,1 @@
+-__SVC_STACK_SIZE = 256;         /* This is the size of stack when R5 is in SVC mode */
++__SVC_STACK_SIZE = 4096;
+@@ -34,1 +34,7 @@
++    .rtos(NOLOAD) : {
++        *(.bss.uxIdleTaskStack) *(.bss.uxTimerTaskStack) *(.bss.controls)
++        *(.bss.events) *(.bss.history)
++        *(.bss.scratchProof) *(.bss.cpuSample.*) *(.bss.uartRx)
++        *(.bss.last) *(.bss.pxReadyTasksLists)
++    } palign(8) > BTCM
+     .bss:    {} palign(8) > OCM_RAM
+@@ -37,2 +40,2 @@
+-    .sysmem: {} palign(8) > OCM_RAM
+-    .stack:  {} palign(8) > OCM_RAM
++    .sysmem: {} palign(8) > BTCM
++    .stack:  {} palign(8) > BTCM
+@@ -55,1 +58,1 @@
+-    } > OCM_RAM
++    } > BTCM
+@@ -60,2 +63,3 @@
+     .netrx(NOLOAD) : {} > NET_RX
++    .ddrpool(NOLOAD) : {} > DDR_POOL
+     .bulk(NOLOAD) : {} > MCU_BANK1
+@@ -68,4 +72,6 @@
++    BTCM : ORIGIN = 0x41011000 , LENGTH = 0x7000
+-    OCM_RAM  : ORIGIN = 0x43C40100 , LENGTH = 0x30000 - 0x100
+-    NET_DMA  : ORIGIN = 0x43C70000 , LENGTH = 0x1000
+-    NET_RX   : ORIGIN = 0x43C71000 , LENGTH = 0xA000
++    OCM_RAM  : ORIGIN = 0x43C40100 , LENGTH = 0x3B000 - 0x100
++    DDR_POOL : ORIGIN = 0x90000000 , LENGTH = 0x1F00000
++    NET_RX   : ORIGIN = 0x91F00000 , LENGTH = 0xC0000
++    NET_DMA  : ORIGIN = 0x91FC0000 , LENGTH = 0x40000
+     SHA_DMA  : ORIGIN = 0x43C7B000 , LENGTH = 0x1000

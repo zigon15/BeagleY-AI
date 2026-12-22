@@ -5,6 +5,9 @@
 #include "sd.h"
 #include "update.h"
 #include "ethernet.h"
+#ifdef NETBOOT_RTOS
+#include "pipeline.h"
+#endif
 
 static bool adma;
 static unsigned mhz, tap;
@@ -38,13 +41,13 @@ static void recover(void)
     /* Never retry an ambiguous write. Return failure to the installer so
      * its journal remains pending; leave subsequent I/O in safe PIO mode.
      * Don't use the bulk buffers here: verification may still own them. */
-    update_log("SD I/O failed; reinitializing in 25 MHz PIO");
+    report_log('W', "SD I/O failed; reinitializing in 25 MHz PIO");
     sd_close();
     if (open_card(25))
         mhz = 25;
     else {
         sd_close();
-        update_log("SD unavailable; restart Boot Manager");
+        report_log('E', "SD unavailable; restart Boot Manager");
     }
 }
 
@@ -66,6 +69,10 @@ static bool card_io(bool write, uint32_t lba, uint8_t *data, uint32_t blocks)
     /* Metadata, stack objects and initial layout checks always use PIO. */
     bool dma = adma && blocks > 1 && blocks <= TRANSFER_CAPACITY / SECTOR &&
                (data == transfer_buffer(0) || data == transfer_buffer(1));
+#ifdef NETBOOT_RTOS
+    if (adma && blocks > 1 && blocks <= MAX_WRITE / SECTOR && pipeline_dma(data, blocks * SECTOR))
+        dma = true;
+#endif
     bool ok = transfer(write, lba, data, blocks, dma);
     if (!ok && (dma || mhz > 25))
         recover();
@@ -102,14 +109,14 @@ static uint32_t sd_clock_khz(void)
 void sd_info(void)
 {
     if (!mhz) {
-        update_log("MMC1 unavailable");
+        report_log('W', "MMC1 unavailable");
         return;
     }
     const CSL_mmc_ctlcfgRegs *regs = registers();
     uint32_t width = CSL_REG8_FEXT(&regs->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_DATA_WIDTH) ? 4 : 1;
     const char *mode = mhz == 200 ? "SDR104" : mhz == 100 ? "SDR50" : mhz == 50 ? "High Speed" : "Default";
-    DebugP_log("@INFO MMC1: %s, %u-bit %u kHz, %s, ITAP %u; buffers: 2 x %u KiB\r\n",
-               mode, width, sd_clock_khz(), adma ? "ADMA2" : "PIO", tap, TRANSFER_CAPACITY / 1024U);
+    report_log('I', "MMC1: %s, %u MHz, %u-bit, %s, ITAP %u",
+               mode, sd_clock_khz() / 1000, width, adma ? "ADMA2" : "PIO", tap);
 }
 
 /* Compare immutable recovery sectors. Poison each sector before the read
@@ -133,8 +140,19 @@ static bool probe_dma(void)
     if (!dma_supported() || (((uintptr_t)a | (uintptr_t)b) & 127U) ||
         Soc_getPhyAddr((uintptr_t)a) != (uintptr_t)a || Soc_getPhyAddr((uintptr_t)b) != (uintptr_t)b)
         return false;
-    return transfer(false, LOCAL_LBA, a, TRANSFER_CAPACITY / SECTOR, false) &&
-           compare_read(b, a, true) && compare_read(a, b, true);
+    if (!transfer(false, LOCAL_LBA, a, TRANSFER_CAPACITY / SECTOR, false) ||
+        !compare_read(b, a, true) || !compare_read(a, b, true))
+        return false;
+#ifdef NETBOOT_RTOS
+    if (ddrReady) {
+        for (unsigned i = 0; i < 2; ++i) {
+            uint8_t *dest = readbackBuffer(i);
+            if (Soc_getPhyAddr((uintptr_t)dest) != (uintptr_t)dest || !compare_read(dest, a, true))
+                return false;
+        }
+    }
+#endif
+    return true;
 }
 
 static uint32_t select_speed(unsigned ceiling, bool use_dma)
@@ -163,7 +181,7 @@ static uint32_t select_speed(unsigned ceiling, bool use_dma)
             use_dma = false;
         else
             return 0;
-        DebugP_log("@WARN MMC1 setup or read test failed; retrying at up to %u MHz%s\r\n",
+        report_log('W', "MMC1 setup or read test failed; retrying at up to %u MHz%s",
                    ceiling, use_dma ? "" : " PIO");
     }
 }
@@ -179,7 +197,7 @@ void sd_toggle_speed(void)
     bool use_dma = adma;
     sd_close();
     if (!select_speed(ceiling, use_dma))
-        update_log("SD reinitialization failed");
+        report_log('E', "SD reinitialization failed");
 }
 
 void sd_toggle_dma(void)
@@ -187,7 +205,7 @@ void sd_toggle_dma(void)
     if (adma)
         adma = false;
     else if (!mhz || !dma_supported())
-        update_log("ADMA2 unavailable");
+        report_log('W', "ADMA2 unavailable");
     else if (probe_dma())
         adma = true;
     else
@@ -203,20 +221,21 @@ void sd_benchmark(void)
             sd_toggle_dma();
         if (!mhz || (mode && !adma))
             return;
+        report_begin("SD sequential read (4 MiB per size)");
         sd_info();
-        DebugP_log("@INFO SD sequential read (4 MiB per size):\r\n");
         for (unsigned bytes = 8U * 1024U; bytes <= TRANSFER_CAPACITY; bytes *= 2) {
             uint64_t start = microseconds();
             for (uint32_t pos = 0; pos < (4U << 20); pos += bytes)
                 if (!card_read(PROJECT_LBA + pos / SECTOR, transfer_buffer(0), bytes / SECTOR)) {
-                    DebugP_log("-{E} SD benchmark failed\r\n-COMPLETE\r\n\r\n");
+                    report_log('E', "SD benchmark failed");
+                    report_end();
                     return;
                 }
             uint64_t elapsed = microseconds() - start;
-            DebugP_log("-{I} %u KiB blocks\r\n", bytes / 1024U);
+            report_log('I', "%u KiB blocks", bytes / 1024U);
             report_rate("Sequential read", 4U << 20, elapsed);
         }
-        DebugP_log("-COMPLETE\r\n\r\n");
+        report_end();
     }
     adma = restore;
 }

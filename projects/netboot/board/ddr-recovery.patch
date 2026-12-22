@@ -1,0 +1,40 @@
+--- ddr.c
++++ ddr.c
+@@ -132,1 +132,2 @@
+-static uint8_t gDDRInitDoneFlag = 0U;
++static uint8_t gDDRInitDoneFlag = 0U;
++static bool trainingFailed;
+@@ -172,6 +173,6 @@
+-                                        SystemP_WAIT_FOREVER);
++                                        1000000U);
+ 
+     if(status != SystemP_SUCCESS)
+     {
+-        DebugP_logError("SOC_moduleSetClockFrequency failed !!!\n");
++        trainingFailed = true;
+     }
+@@ -225,3 +226,4 @@
+             DebugP_logError("Timeout waiting for DDR FSP frequency change request\r\n");
+-            DebugP_assert(FALSE);
++            trainingFailed = true;
++            return;
+         }
+@@ -245,1 +247,2 @@
+-        HW_WR_REG32((CSL_WKUP_CTRL_MMR0_CFG0_BASE + DDR_FSP_CLKCHNG_ACK), 0x1U);
++        if (trainingFailed) return;
++        HW_WR_REG32((CSL_WKUP_CTRL_MMR0_CFG0_BASE + DDR_FSP_CLKCHNG_ACK), 0x1U);
+@@ -257,3 +260,4 @@
+             DebugP_logError("Timeout waiting for DDR FSP frequency change acknowledge\r\n");
+-            DebugP_assert(FALSE);
++            trainingFailed = true;
++            return;
+         }
+@@ -760,6 +764,8 @@
+                 status = DDR_initFreq(prm);
++                if (trainingFailed) return SystemP_FAILURE;
+             }
+             if(status == SystemP_SUCCESS)
+             {
+                 status = DDR_start();
++                if (trainingFailed) return SystemP_FAILURE;
+             }

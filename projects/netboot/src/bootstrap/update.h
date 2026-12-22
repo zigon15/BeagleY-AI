@@ -51,7 +51,5 @@ bool cached(Manifest *installed);
 bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *progress);
 bool restore_local(void);
 bool network_update(void);
-void update_log(const char *message);
-void report_lease(uint32_t ip);
 
 #endif

@@ -1,6 +1,6 @@
 /* BeagleY-AI: CPSW3G port 1, DP83867 at MDIO address 0, RGMII-RXID.
  * Use SCI direct (no DM thread), one mapped PKTDMA channel per direction,
- * and polled dual rings. No application cores or external memory involved. */
+ * and dual rings. Only the WKUP R5F is running. */
 #include <stddef.h>
 #include <string.h>
 #include <drivers/pinmux.h>
@@ -11,6 +11,9 @@
 #include <kernel/dpl/DebugP.h>
 #include "ethernet.h"
 #include "progress.h"
+#ifdef NETBOOT_RTOS
+#include "pipeline.h"
+#endif
 
 #define REG(base, off) (*(volatile uint32_t *)((uintptr_t)(base) + (off)))
 #define CPSW (CSL_CPSW0_NUSS_BASE + 0x20000U)
@@ -29,7 +32,11 @@
 #define RX_RT (CSL_DMASS0_PKTDMA_RCHANRT_BASE + CHANNEL * 0x1000U)
 #define PEER 0x220U
 #define TIMEOUT 1000000U
+#ifdef NETBOOT_RTOS
+#define RING_SIZE 1024U
+#else
 #define RING_SIZE 32U
+#endif
 
 /* CPPI5 host descriptor, extended packet info and four PS words. */
 typedef struct {
@@ -41,15 +48,19 @@ typedef struct {
 } Packet;
 _Static_assert(sizeof(Packet) == 128, "CPPI5 host descriptor");
 
-/* The MPU maps this dedicated SRAM region uncached for both CPU and DMA. */
+/* Descriptors are uncached; frames use explicit cache maintenance. */
 static struct {
     uint64_t tx[RING_SIZE], rx[RING_SIZE];
     Packet send, receive[RX_COUNT];
 } dma __attribute__((section(".netdma"), aligned(128)));
 static uint8_t frames[RX_COUNT][FRAME_SIZE] __attribute__((section(".netrx"), aligned(128)));
-/* End RX storage below the ROM-loaded board configuration at 0x43c7c800. */
+#ifdef NETBOOT_RTOS
+_Static_assert(RX_COUNT < RING_SIZE && sizeof(dma) <= 0x40000 && sizeof(frames) <= 0xc0000 &&
+               FRAME_SIZE % 128 == 0, "DDR Ethernet pool overflow");
+#else
 _Static_assert(RX_COUNT < RING_SIZE && sizeof(dma) <= 4096 && sizeof(frames) <= 0xa000 &&
                FRAME_SIZE % 128 == 0, "PKTDMA SRAM overflow or shared cache lines");
+#endif
 static Packet *borrowed;
 static uint8_t request_frame[256] __attribute__((aligned(128)));
 static bool tx_pending;
@@ -149,9 +160,11 @@ static bool link_up(uint32_t *control)
     REG(MDIO, 4) = 0;
     REG(MDIO, 0x34) |= ENABLE;
     uint32_t id = (uint32_t)phy_read(2) << 16 | phy_read(3);
-    DebugP_log("MDIO: PHY 0 ID=0x%08x\r\n", id);
-    if ((id & 0xfffffff0U) != 0x2000a230U)
+    report_log('I', "MDIO: PHY 0, ID 0x%08x", id);
+    if ((id & 0xfffffff0U) != 0x2000a230U) {
+        report_log('E', "Unrecognized Ethernet PHY");
         return false;
+    }
     phy_write(0x10, (phy_read(0x10) & ~0xcc00U) | 0x4000U);
     phy_extended(0x86, 15, 7);     /* RX delay 2 ns */
     phy_extended(0x32, 3, 1);      /* PHY RX delay only, SoC delays TX */
@@ -164,11 +177,12 @@ static bool link_up(uint32_t *control)
             unsigned speed = status >> 14;
             *control = (1U << 5) | ((status >> 13) & 1U);
             *control |= speed == 2 ? 1U << 7 : speed == 1 ? 1U << 15 : 1U << 18;
-            DebugP_log("CPSW: link %u Mbps\r\n", speed == 2 ? 1000 : speed == 1 ? 100 : 10);
+            report_log('I', "Link: %u Mbps", speed == 2 ? 1000 : speed == 1 ? 100 : 10);
             return true;
         }
         ClockP_usleep(20000);
     }
+    report_log('E', "Link timeout");
     return false;
 }
 
@@ -186,7 +200,7 @@ static bool ring_open(Ring *r, uint32_t id, uint64_t *entries)
     struct tisci_msg_rm_ring_cfg_resp resp;
     int32_t rc = Sciclient_rmRingCfg(&req, &resp, TIMEOUT);
     if (rc)
-        DebugP_log("PKTDMA: ring %u failed (%d)\r\n", id, rc);
+        report_log('E', "PKTDMA: ring %u failed (%d)", id, rc);
     return rc == 0;
 }
 
@@ -214,8 +228,13 @@ static void enqueue(Ring *ring, Packet *packet, const uint8_t *bytes, uint32_t l
 static Packet *completion(Ring *ring)
 {
     uintptr_t reverse = CSL_DMASS0_PKTDMA_RINGRT_BASE + ring->id * 0x2000U + 0x1000U;
-    if (!(REG(reverse, 0x18) & 0xffff))
+    unsigned occupied = REG(reverse, 0x18) & 0xffff;
+    if (!occupied)
         return NULL;
+#ifdef NETBOOT_RTOS
+    if (ring == &rx && occupied > stats.highWater)
+        stats.highWater = occupied;
+#endif
     __asm__ volatile ("dmb sy" ::: "memory");
     uintptr_t address = ring->entries[ring->head];
     ring->head = (ring->head + 1) % RING_SIZE;
@@ -265,21 +284,21 @@ static bool dma_open(void)
     if (!ring_open(&tx, TX_RING, dma.tx) || !ring_open(&rx, RX_RING, dma.rx))
         return false;
     if (Sciclient_rmUdmapTxChCfg(&t, &tr, TIMEOUT)) {
-        DebugP_log("PKTDMA: TX channel configuration failed\r\n");
+        report_log('E', "PKTDMA: TX channel configuration failed");
         return false;
     }
     if (Sciclient_rmUdmapRxChCfg(&r, &rr, TIMEOUT)) {
-        DebugP_log("PKTDMA: RX channel configuration failed\r\n");
+        report_log('E', "PKTDMA: RX channel configuration failed");
         return false;
     }
     if (Sciclient_rmUdmapFlowCfg(&f, &fr, TIMEOUT)) {
-        DebugP_log("PKTDMA: RX flow configuration failed\r\n");
+        report_log('E', "PKTDMA: RX flow configuration failed");
         return false;
     }
     tx_paired = pair(0x1000 + CHANNEL, 0xc600);
     rx_paired = pair(0x4600, 0x9000 + CHANNEL);
     if (!tx_paired || !rx_paired) {
-        DebugP_log("PKTDMA: PSI-L pairing failed (TX %u, RX %u)\r\n", tx_paired, rx_paired);
+        report_log('E', "PKTDMA: PSI-L pairing failed (TX %u, RX %u)", tx_paired, rx_paired);
         return false;
     }
     borrowed = NULL;
@@ -303,22 +322,30 @@ bool ethernet_open(uint8_t mac[6])
     mac[1] = hi;
     for (unsigned i = 0; i < 4; ++i)
         mac[2 + i] = lo >> (24 - 8 * i);
-    DebugP_log("CPSW: MAC %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+    report_log('I', "MAC: %02x:%02x:%02x:%02x:%02x:%02x",
                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    if ((mac[0] & 1) || !(hi | lo))
+    if ((mac[0] & 1) || !(hi | lo)) {
+        report_log('E', "Invalid MAC address");
         return false;
+    }
     Pinmux_config(pins, PINMUX_DOMAIN_ID_MAIN);
     SOC_controlModuleUnlockMMR(SOC_DOMAIN_ID_MAIN, 1);
     REG(CSL_CTRL_MMR0_CFG0_BASE, CSL_MAIN_CTRL_MMR_CFG0_ENET1_CTRL) = 2;
     SOC_controlModuleLockMMR(SOC_DOMAIN_ID_MAIN, 1);
-    if (SOC_moduleClockEnable(TISCI_DEV_CPSW0, 1) != SystemP_SUCCESS)
+    if (SOC_moduleClockEnable(TISCI_DEV_CPSW0, 1) != SystemP_SUCCESS) {
+        report_log('E', "CPSW clock unavailable");
         return false;
+    }
     powered = true;
     uint32_t control;
     if (!link_up(&control))
         return false;
     dma_powered = SOC_moduleClockEnable(DMA, 1) == SystemP_SUCCESS;
-    if (!dma_powered || !dma_open())
+    if (!dma_powered) {
+        report_log('E', "PKTDMA clock unavailable");
+        return false;
+    }
+    if (!dma_open())
         return false;
     REG(CPSW, 4) = (1U << 14) | (1U << 13) | 4; /* pad, remove CRC, host enable */
     REG(CPSW, 0x18) = 0;
@@ -333,8 +360,10 @@ bool ethernet_open(uint8_t mac[6])
     REG(MAC, 8) = 1;
     uint32_t start = milliseconds();
     while (REG(MAC, 8) & 1)
-        if (milliseconds() - start >= 100)
+        if (milliseconds() - start >= 100) {
+            report_log('E', "MAC reset timeout");
             return false;
+        }
     REG(MAC, 0) = control;
     return true;
 }
@@ -364,7 +393,7 @@ static bool reclaim(void)
     REG(TX_RT, 0) = 0;
     REG(TX_RT, PEER) = 0;
     __asm__ volatile ("dsb sy" ::: "memory");
-    DebugP_log("PKTDMA: TX completion timeout\r\n");
+    report_log('E', "PKTDMA: TX completion timeout");
     return false;
 }
 
@@ -405,6 +434,11 @@ unsigned ethernet_receive(const uint8_t **frame)
         borrowed = NULL;
     }
     Packet *p = completion(&rx);
+#ifdef NETBOOT_RTOS
+    if (!p && pipeline_rx_wait())
+        p = completion(&rx);
+    if (p) ++stats.packets;
+#endif
     if ((uintptr_t)p < (uintptr_t)dma.receive || (uintptr_t)p >= (uintptr_t)(dma.receive + RX_COUNT) ||
         ((uintptr_t)p - (uintptr_t)dma.receive) % sizeof(Packet))
         return 0;

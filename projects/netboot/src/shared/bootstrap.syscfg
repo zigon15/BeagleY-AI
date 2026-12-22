@@ -29,14 +29,16 @@ for (const [name, base, size] of [
     if (name === "TCMA" || name === "TCMB" || name === "MS_RAM") region.attributes = "NonCached";
     if (name === "MS_RAM") region.allowExecute = false;
 }
-// Only PKTDMA rings and descriptors bypass the cache. RX payloads follow
-// at 0x43c71000 and have explicit cache maintenance on ownership changes.
-const dma = mpu.addInstance();
-dma.$name = "NET_DMA";
-dma.baseAddr = 0x43c70000;
-dma.size = 12;
-dma.attributes = "NonCached";
-dma.allowExecute = false;
+// Dedicated uncached PKTDMA rings, descriptors and SHA contexts.
+// The updater maps Ethernet descriptors separately after DDR training.
+for (const [name, base, size] of [["SHA_DMA", 0x43c7b000, 12]]) {
+    const dma = mpu.addInstance();
+    dma.$name = name;
+    dma.baseAddr = base;
+    dma.size = size;
+    dma.attributes = "NonCached";
+    dma.allowExecute = false;
+}
 
 // MAIN_UART0 on the BeagleY-AI 3-pin JST debug connector.
 const log = scripting.addModule("/kernel/dpl/debug_log");

@@ -135,7 +135,9 @@ int32_t MMCSD_write(MMCSD_Handle h, uint8_t *buf, uint32_t lba, uint32_t n)
 bool layout_ok(uint32_t count) { return count == END_LBA; }
 bool card_write_allowed(uint32_t lba, uint32_t blocks) { return lba == PROJECT_LBA; }
 uint8_t *transfer_buffer(unsigned i) { return buffers[i]; }
-void update_log(const char *message) {}
+void report_begin(const char *title) {}
+void report_log(char level, const char *format, ...) {}
+void report_end(void) {}
 uint64_t microseconds(void) { return now; }
 void report_rate(const char *label, uint64_t bytes, uint64_t usec) {}
 #define MMCSD_getBlockSize(card) SECTOR

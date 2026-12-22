@@ -1,6 +1,7 @@
 #ifndef NETBOOT_PROGRESS_H
 #define NETBOOT_PROGRESS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* One network installation, with at most one file in flight. */
@@ -9,6 +10,7 @@ typedef struct {
     uint32_t elapsed_ms, chunk;
     const char *file;
     uint32_t started, last_draw, percent, width;
+    bool hardware;
 } TransferProgress;
 
 typedef struct {
@@ -27,6 +29,11 @@ typedef struct {
     uint32_t packets, duplicates, rejected, retries, missing, overlap_packets;
     uint64_t verified, written, read_bytes, overlap_hash;
     uint32_t chunks, bad_chunks;
+    uint32_t hw_windows, hw_files, fallbacks;
+    uint64_t hw_verified;
+#ifdef NETBOOT_RTOS
+    uint32_t scratch;
+#endif
 } Metrics;
 
 extern Metrics perf;
@@ -45,12 +52,16 @@ static inline void charge(uint64_t *total, uint32_t start)
         *total += (uint32_t)(cycle_count() - start);
 }
 void save_metrics(void);
+/* Only the manager opens reports, during sequential setup or diagnostics. */
+void report_begin(const char *title);
+void report_log(char level, const char *format, ...);
+void report_end(void);
 void report_metrics(void);
 void report_rate(const char *label, uint64_t bytes, uint64_t usec);
 void report_geometry(unsigned packets, unsigned block, unsigned credit);
 
 void progress_begin(TransferProgress *p, const char *project, const char *file, uint64_t size);
-void progress_verifying(TransferProgress *p);
+void progress_verifying(TransferProgress *p, bool hardware);
 void progress_advance(TransferProgress *p, uint64_t done);
 void progress_summary(const TransferProgress *p);
 void progress_write(const char *text);

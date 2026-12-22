@@ -1,0 +1,16 @@
+--- uart_v0.c
++++ uart_v0.c
+@@ -1856,4 +1856,13 @@
+             if ((intType & UART_INTID_RX_THRES_REACH) == UART_INTID_RX_THRES_REACH)
+             {
++                /* The console keeps RX enabled between transactions. */
++                if (object->readTrans == NULL)
++                {
++                    extern uint32_t consoleFifo(uint32_t base);
++                    if (!consoleFifo(attrs->baseAddr) && intType == UART_INTID_CHAR_TIMEOUT)
++                        UART_i2310WA(attrs->baseAddr);
++                    continue;
++                }
++
+                 if ((intType & UART_INTID_RX_LINE_STAT_ERROR) ==
+                     UART_INTID_RX_LINE_STAT_ERROR)

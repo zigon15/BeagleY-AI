@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["questionary==2.1.1", "tqdm==4.67.1"]
 # ///
 
 import argparse
@@ -14,7 +14,8 @@ parser = argparse.ArgumentParser(
     formatter_class=argparse.RawDescriptionHelpFormatter,
     epilog="""Use ./setup.py's standalone R5 SDK stage. Select netboot in sudo ./flash.py.
 
-Phase 2.2: ./projects/netboot/build.py sd builds a compact 360 MiB V2 template.
+./projects/netboot/build.py sd builds a compact 360 MiB V2 template.
+The test target also runs the host UART, interrupt and deployment tests.
 Physical order: active P3 Boot Manager at 8 MiB, P1 project at 40 MiB, P2 rootfs at 104 MiB.
 Use sudo ./flash.py to expand P2 to the end of the card.
 Open ./uart.sh at 1000000 8N1 (3.3 V, 3-pin JST debug connector).
@@ -24,9 +25,15 @@ Boot Manager: press a key within 3s or let the automatic network update start.
   l             Install and boot Recovery Firmware from protected SD storage.
   r (or a)      Restart Boot Manager.
   d             Performance diagnostics and SD mode selection.
+  c             Open the net> CLI with DDR and pipeline controls.
 Diagnostics: 1 authenticated RX, 2 SHA-256, 3 HMAC, 4 SD read sweep,
 5 last timings, 6 authenticated RX without cycle profiling, s retest SRAM,
 p PIO/ADMA2, h toggle 25 MHz/auto, m return.
+a toggles automatic SA3UL window hashing versus software for this boot.
+v tests in-place SHA-256 streams in RAM and enables accelerated network
+install readback below 4 GiB only on success. V also checks 4 GiB + 128 KiB
+before enabling larger files. After a pass use m then n without resetting.
+Cached boots and local recovery always use software verification.
 w then y writes 16 MiB in 128 KiB calls, looping over the reserved 1 MiB
 at offset 7 MiB before P3. Only blank or known test data is accepted. Timing
 excludes preflight and final readback. Small-area writes can be cached.
@@ -37,7 +44,8 @@ Reads are checked against a 25 MHz baseline before enabling writes.
 Use ./netboot.py base-linux --stats with 1 and 6 to compare RX rates.
 Installations report per-file SD throughput over successful write calls,
 including sector padding and concurrent DMA work, excluding fetch and readback.
-Protocol v4 uses 64-bit byte offsets and sizes for all artifacts. Each
+DDR transfers use v5 grouped credits and v4 selective retransmissions.
+Both use 64-bit byte offsets and sizes for all artifacts. Each
 chunk is authenticated before writing and the whole file on readback.
 Older cards require a one-time reflash with the new Boot Manager.
 Returning from Recovery Firmware can reuse the previous Linux filesystems.
@@ -54,7 +62,7 @@ Use sudo ./flash.py --phase1 CASE on a test SD, then ./uart.sh and power on:
   empty    P3 active, P1 formatted but empty: expect A.
   damaged  P3 active, P1 FAT32 boot records erased: expect A.""",
 )
-targets = ("sd", "phase1")
+targets = ("sd", "phase1", "test")
 parser.add_argument("target", choices=targets, nargs="?", default="sd")
 parser.add_argument("--small-sha", action="store_true", help="build the size-optimized SHA-256 baseline")
 parser.add_argument("-j", "--jobs", nargs="?", const="", metavar="N", help="parallel Make jobs")

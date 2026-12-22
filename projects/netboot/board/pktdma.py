@@ -1,4 +1,4 @@
-"""Assign the MAIN R5's CPSW resources to WKUP R5 (nonsecure host 36) for the updater."""
+"""Assign Ethernet and nonsecure SAUL PKTDMA to the SRAM-only updater."""
 
 import struct
 import sys
@@ -19,6 +19,16 @@ for start, count, resource in [(19, 32, 1937), (118, 6, 1943),  # TX/RX rings
     entry = struct.pack("<HHHBB", start, count, resource, 38, 0)
     if new.count(entry) != 1:
         sys.exit(f"Missing or ambiguous CPSW allocation {resource}")
+    new = new.replace(entry, entry[:6] + bytes([36, 0]))
+
+# A53 host 12 is offline. SAUL TX1 and RX2/3 are disjoint from CPSW
+# and the secure firmware threads. Both RX channels share a flow range.
+for start, count, subtype in [(91, 8, 0x13), (142, 8, 0x1a), (142, 8, 0x1b),
+                              (28, 1, 0x26), (22, 1, 0x31), (43, 8, 0x32),
+                              (23, 1, 0x33), (43, 8, 0x34)]:
+    entry = struct.pack("<HHHBB", start, count, (30 << 6) | subtype, 12, 0)
+    if new.count(entry) != 1:
+        sys.exit(f"Missing or ambiguous SAUL allocation {subtype:#x}")
     new = new.replace(entry, entry[:6] + bytes([36, 0]))
 
 for filename, data in [("boardcfg_blob.bin", rom), ("boardcfg_sbldata_blob.bin", sbl),

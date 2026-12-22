@@ -1,0 +1,17 @@
+
+// Extend the Boot Manager pinmux and peripherals with interrupt-driven UART.
+log.uartLog.intrEnable = "ENABLE";
+log.uartLog.rxTrigLvl = "8";
+// The ROM may leave ATCM at its system alias.
+const tcmAlias = mpu.addInstance();
+tcmAlias.$name = "ATCM_ALIAS";
+tcmAlias.baseAddr = 0x78000000;
+tcmAlias.size = 15;
+tcmAlias.attributes = "NonCached";
+
+// Keep DDR inaccessible as normal memory until the controller is ready.
+const dram = scripting.addModule("/drivers/ddr/ddr", {}, false).addInstance();
+dram.$name = "CONFIG_DDR0";
+dram.ddrConfigIncludeFileName = "../board-ddr.h";
+dram.sdramIdx = 16;
+dram.eccEnableFlag = false;

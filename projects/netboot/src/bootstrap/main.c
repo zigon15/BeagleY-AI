@@ -1,30 +1,22 @@
+/* SRAM-only test and recovery loaders, also used by the ROM boot probes.
+ * The permanent P3 Boot Manager has its own entry point in src/rtos. */
 #include <stdbool.h>
 #include <stdint.h>
-#include <string.h>
 #include "ti_drivers_config.h"
 #include "ti_drivers_open_close.h"
 #include "console-uart.h"
 #include <drivers/bootloader.h>
-#include <kernel/dpl/CacheP.h>
 #include <kernel/dpl/ClockP.h>
-#include <kernel/dpl/HwiP.h>
-#include <kernel/dpl/MpuP_armv7.h>
+#include "boot-mode.h"
+
 #ifdef ROM_PROBE
-/* In Phase 1, C is a second filesystem loader, not the raw recovery image. */
+/* In Phase 1, C is a second filesystem loader. */
 #define RAW_LOADER (LOADER_ID == 1)
 #else
-#include "sd.h"
-#include "update.h"
-#define RAW_LOADER (LOADER_ID != 0)
-static const char *const titles[] = {"Boot Manager", "Test Firmware", "Recovery Firmware"};
+#include "layout.h"
+_Static_assert(LOADER_ID == 1 || LOADER_ID == 2, "expected test or recovery firmware");
+#define RAW_LOADER 1
 #endif
-
-/* AM67 TRM SPRUJB3D, tables 5-4 and 5-22. Preserve the oscillator, MMC
- * port and backup boot settings sampled on this particular board. */
-#define PRIMARY_MASK (0xfU << 3)
-#define MMCSD_BOOT   (8U << 3)
-#define MMC1_PORT    (1U << 9)
-#define RAW_MODE     (1U << 7)
 
 static void require(int success, const char *what)
 {
@@ -37,11 +29,6 @@ static void require(int success, const char *what)
     }
 }
 
-static uint32_t devstat(void)
-{
-    return CSL_REG32_RD(CSL_WKUP_CTRL_MMR0_CFG0_BASE + CSL_WKUP_CTRL_MMR_CFG0_MAIN_DEVSTAT);
-}
-
 static void report_boot(uint32_t pins)
 {
     uint32_t cause = SOC_getWarmResetCauseMcuDomain();
@@ -50,7 +37,7 @@ static void report_boot(uint32_t pins)
     static const char *const locations[] = {"A (P3 FAT16)", "B (raw 4 MiB)", "C (P1 FAT32)"};
     DebugP_log("\r\nPhase 1 ROM probe: %s\r\n", locations[LOADER_ID]);
 #else
-    DebugP_log("\r\nBeagleY-AI %s\r\n", titles[LOADER_ID]);
+    DebugP_log("\r\nBeagleY-AI %s\r\n", LOADER_ID == 1 ? "Test Firmware" : "Recovery Firmware");
 #endif
     DebugP_log("DEVSTAT=0x%08x (%s) RST_SRC=0x%08x (%s)\r\n", pins,
                (pins & RAW_MODE) ? "raw" : "filesystem", cause,
@@ -71,107 +58,18 @@ static void report_boot(uint32_t pins)
     } else {
         DebugP_log("ROM table index unavailable: 0x%08x\r\n", index);
     }
-    require((pins & (PRIMARY_MASK | MMC1_PORT)) == (MMCSD_BOOT | MMC1_PORT), "expected MMC1 boot");
+    require(mmc1Boot(pins), "expected MMC1 boot");
     require((pins & RAW_MODE) == (RAW_LOADER ? RAW_MODE : 0U), "loader/DEVSTAT mismatch");
 }
 
-#if !defined(ROM_PROBE) && !RAW_LOADER
-static const char *project_title(const char *name)
-{
-    if (!strcmp(name, "netboot"))
-        return titles[1];
-    if (!strcmp(name, "netboot-alt"))
-        return titles[2];
-    return name;
-}
-
-static void show_menu(bool automatic)
-{
-    Manifest image;
-    const char *title = installed_manifest(&image) ? project_title(image.name) : "none";
-    DebugP_log("\r\nInstalled: %s\r\n\r\n", title);
-    DebugP_log("  [Enter] Boot installed project now\r\n");
-    DebugP_log("  [n]     Network update\r\n");
-    DebugP_log("  [l]     Install local recovery\r\n");
-    DebugP_log("  [d]     Performance diagnostics\r\n");
-    DebugP_log("  [r]     Restart Boot Manager\r\n");
-    if (automatic)
-        DebugP_log("\r\nAutomatic network update in 3s...\r\n");
-}
-
-void update_log(const char *message)
-{
-    DebugP_log("Update: %s\r\n", message);
-}
-
-/* SysConfig routes DebugP through one blocking UART_write per character.
- * Send the whole redraw in one transaction so it can use the TX FIFO. */
-void progress_write(const char *text)
-{
-    UART_Transaction tx;
-    UART_Transaction_init(&tx);
-    tx.buf = (void *)text;
-    tx.count = strlen(text);
-    (void)UART_write(gUartHandle[CONFIG_CONSOLE_UART], &tx);
-}
-
-void report_lease(uint32_t ip)
-{
-    DebugP_log("DHCP: %u.%u.%u.%u\r\n", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
-}
-
-extern MpuP_Config gMpuConfig;
-
-_Static_assert(CSL_MCU_MSRAM_256K1_RAM_BASE == 0x79140000U &&
-               CSL_MCU_MSRAM_256K1_RAM_SIZE == 2 * TRANSFER_CAPACITY, "MCU bank 1 bounds");
-
-/* A fault cannot be recovered by retrying the same bank on reset. Use
- * polled UART directly on the small abort stack, then halt. */
-void HwiP_user_data_abort_handler_c(DFSR dfsr, ADFSR adfsr, uint32_t addr, uint32_t lr, uint32_t spsr)
-{
-    if (addr - CSL_MCU_MSRAM_256K1_RAM_BASE < CSL_MCU_MSRAM_256K1_RAM_SIZE) {
-        uint32_t uart = gUartConfig[CONFIG_CONSOLE_UART].attrs->baseAddr;
-        for (const char *s = "\r\nFAIL: MCU SRAM bank 1 access fault\r\n"; *s; ++s) {
-            while (!(UART_readLineStatus(uart) & UART_LSR_TX_FIFO_E_MASK)) {}
-            UART_putChar(uart, *s);
-        }
-    }
-    for (;;) {}
-}
-
-void sram_sync(void *data, uint32_t size)
-{
-    CacheP_wbInv(data, size, CacheP_TYPE_ALLD);
-    __asm__ volatile ("dsb sy" ::: "memory");
-}
-
-/* Every boot starts with bank 1 mapped uncached for ECC initialization. */
-static void init_buffers(void)
-{
-    require(gMpuConfig.numRegions < 16, "no MPU region for MCU SRAM");
-    require(test_transfer_buffers(), "MCU SRAM bank 1 pattern test");
-    MpuP_RegionAttrs attrs = {
-        .isEnable = 1, .isCacheable = 1, .isBufferable = 1, .tex = 1,
-        .isExecuteNever = 1, .accessPerm = MpuP_AP_ALL_RW
-    };
-    MpuP_setRegion(gMpuConfig.numRegions, (void *)CSL_MCU_MSRAM_256K1_RAM_BASE,
-                   MpuP_RegionSize_256K, &attrs);
-}
-
-#endif
-
-static uint8_t get_key(UART_Handle uart, bool automatic)
+static uint8_t get_key(UART_Handle uart)
 {
     uint8_t key;
     UART_Transaction rx;
     UART_Transaction_init(&rx);
     rx.buf = &key;
     rx.count = 1;
-    if (automatic)
-        rx.timeout = ClockP_usecToTicks(3000000);
     int32_t status = UART_read(uart, &rx);
-    if (automatic && status == SystemP_TIMEOUT)
-        return 'n';
     require(status == SystemP_SUCCESS && rx.count == 1, "UART read");
     return key;
 }
@@ -184,46 +82,6 @@ static void select_mode(uint32_t value)
     DebugP_log("DEVSTAT readback=0x%08x\r\n", actual);
     require(actual == value, "DEVSTAT write");
 }
-
-#if !defined(ROM_PROBE) && !RAW_LOADER
-static void diagnostics(UART_Handle uart)
-{
-    for (;;) {
-        sd_info();
-        DebugP_log("[1] Profile RX  [6] RX without profiling (both read-only)\r\n");
-        DebugP_log("[2] SHA-256  [3] HMAC-SHA256\r\n");
-        DebugP_log("[4] SD read sweep  [5] Last timings  [s] Retest MCU SRAM\r\n");
-        DebugP_log("[w] SD scratch write test (requires confirmation)\r\n");
-        DebugP_log("[p] Toggle PIO/ADMA2  [h] Toggle 25 MHz/auto  [m] Boot Manager\r\n");
-        switch (get_key(uart, false)) {
-        case '1':
-            if (!network_benchmark())
-                update_log("RX benchmark failed");
-            break;
-        case '6':
-            if (!network_benchmark_plain())
-                update_log("RX benchmark failed");
-            break;
-        case '2': hash_benchmark(false); break;
-        case '3': hash_benchmark(true); break;
-        case '4': sd_benchmark(); break;
-        case '5': report_metrics(); break;
-        case 'w':
-            DebugP_log("@WARN Write 16 MiB to the reserved 1 MiB SD scratch area? Press 'y' to confirm.\r\n");
-            if (get_key(uart, false) == 'y' && !sd_write_benchmark())
-                DebugP_log("@ERROR SD scratch write test failed\r\n");
-            break;
-        case 'h': sd_toggle_speed(); break;
-        case 's':
-            require(test_transfer_buffers(), "MCU SRAM bank 1 pattern test");
-            update_log("MCU SRAM test passed");
-            break;
-        case 'p': sd_toggle_dma(); break;
-        case 'm': return;
-        }
-    }
-}
-#endif
 
 int main(void)
 {
@@ -246,17 +104,17 @@ int main(void)
     if (RAW_LOADER) {
         /* This reset tests retention. Do not even rewrite the current value. */
         DebugP_log("Press 'r' to warm reset without changing DEVSTAT, or power cycle for FAT.\r\n");
-        while (get_key(uart, false) != 'r') {}
+        while (get_key(uart) != 'r') {}
     } else {
         DebugP_log("Press 'b' to select raw boot and warm reset to B.\r\n");
-        while (get_key(uart, false) != 'b') {}
+        while (get_key(uart) != 'b') {}
         select_mode(pins | RAW_MODE);
     }
-#elif RAW_LOADER
+#else
     Drivers_mmcsdOpen();
-    uint8_t sector[SECTOR] __attribute__((aligned(128)));
+    uint8_t sector[512] __attribute__((aligned(128)));
     MMCSD_Handle card = gMmcsdHandle[CONFIG_SD];
-    require(card && MMCSD_getBlockSize(card) == SECTOR &&
+    require(card && MMCSD_getBlockSize(card) == sizeof(sector) &&
             MMCSD_read(card, sector, RAW_LBA, 1) == SystemP_SUCCESS &&
             sector[0] == 0x30 && sector[1] == 0x82, "raw SD read after warm reset");
     Drivers_mmcsdClose();
@@ -264,7 +122,7 @@ int main(void)
     DebugP_log("\r\n  [m] Return to Boot Manager\r\n"
                "  [r] Restart firmware\r\n");
     for (;;) {
-        uint8_t key = get_key(uart, false);
+        uint8_t key = get_key(uart);
         if (key == 'r')
             break;
         if (key == 'm' || key == 'a') {
@@ -272,55 +130,6 @@ int main(void)
             break;
         }
     }
-#else
-    init_buffers();
-    uint32_t blocks = sd_open();
-    require(blocks, "MMC1 initialization, read test or netboot SD layout");
-    sd_info();
-    uint32_t root_blocks = blocks - ROOT_LBA;
-    DebugP_log("SD: OK (SRAM only). Netboot protocol v4: P3 updater LBA %u, P1 project LBA %u, P2 rootfs %u.%u MiB.\r\n",
-               FAT_LBA, PROJECT_LBA, root_blocks / 2048U, (root_blocks % 2048U) * 10U / 2048U);
-    bool automatic = true;
-    for (;;) {
-        show_menu(automatic);
-        uint8_t key = get_key(uart, automatic);
-        automatic = false;
-        if (key == 'r' || key == 'a')
-            break;
-        bool updated = false;
-        switch (key) {
-        case '\r':
-        case '\n':
-        case 'b':
-            break;
-        case 'd':
-            diagnostics(uart);
-            continue;
-        case 'l':
-            if (!restore_local()) {
-                update_log("local recovery installation failed");
-                continue;
-            }
-            updated = true;
-            break;
-        case 'n':
-            updated = network_update();
-            if (!updated)
-                update_log("network unavailable or update failed; checking installed project");
-            break;
-        default:
-            continue;
-        }
-        Manifest image;
-        if (!(updated ? boot_verified(&image) : cached(&image))) {
-            update_log("no verified installation; press 'n' for network or 'l' for recovery");
-            continue;
-        }
-        DebugP_log("Booting %s\r\n", project_title(image.name));
-        select_mode(pins | RAW_MODE);
-        break;
-    }
-    sd_close();
 #endif
     DebugP_log("Warm reset -> %s\r\n", (devstat() & RAW_MODE) ? "raw" : "FAT");
     UART_flushTxFifo(uart);
