@@ -11,4 +11,5 @@ All projects share a 1 Mbaud console on the board's 3-pin JST debug connector (M
 | [debian-linux](projects/debian-linux/) | Headless BeagleY-AI Debian IoT with SSH, code-server and a project-built TI kernel. |
 | [r5-hello](projects/r5-hello/) | How Linux starts bare-metal MCU R5F firmware and reads its output through shared memory. |
 | [r5-freertos-dsp](projects/r5-freertos-dsp/) | Under 25 ms from secondary bootloader clock start to the first DSP result on 50 consecutive warm restarts. |
+| [r5-sha256](projects/r5-sha256/) | An SRAM-only WKUP R5F test of SA3UL hardware hashing against mbedTLS, including fragmented messages larger than 4 GiB. |
 | [netboot](projects/netboot/) | An Ethernet boot manager that updates and recovers the SD card using only on-chip SRAM. |

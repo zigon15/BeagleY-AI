@@ -1,0 +1,40 @@
+// @cliArgs --device "J722S_TDA4VEN_TDA4AEN_AM67" --context "wkup-r5fss0-0" --package "AMW"
+// @v2CliArgs --device "TDA4VEN-Q1" --context "wkup-r5fss0-0" --package "FCBGA (AMW)"
+
+const boot = scripting.addModule("/drivers/bootloader/bootloader", {}, false).addInstance();
+boot.bootMedia = "MEM";
+boot.bootloaderDma = false;
+scripting.addModule("/drivers/gtc/gtc");
+scripting.addModule("/kernel/dpl/clock").usecPerTick = 1000;
+
+const mpu = scripting.addModule("/kernel/dpl/mpu_armv7", {}, false);
+const registers = mpu.addInstance();
+registers.$name = "REGISTER_REGION";
+registers.size = 31;
+registers.attributes = "Device";
+registers.allowExecute = false;
+for (const [name, base, size, uncached] of [
+    ["TCMA", 0, 15, true],
+    ["TCMB", 0x41010000, 15, true],
+    ["HSM_RAM", 0x43c00000, 18, false],
+    ["OCM_RAM", 0x43c40000, 18, false],
+    ["SHA_DMA", 0x43c70000, 13, true],
+    ["MS_RAM", 0x79140000, 18, true],
+]) {
+    const region = mpu.addInstance();
+    region.$name = name;
+    region.baseAddr = base;
+    region.size = size;
+    if (uncached) region.attributes = "NonCached";
+    if (name === "MS_RAM" || name === "SHA_DMA") region.allowExecute = false;
+}
+
+const log = scripting.addModule("/kernel/dpl/debug_log");
+log.enableCssLog = false;
+log.enableUartLog = true;
+log.uartLog.$name = "CONFIG_CONSOLE_UART";
+log.uartLog.intrEnable = "DISABLE";
+log.uartLog.useWakeupDomainPeripherals = false;
+log.uartLog.UART.$assign = "USART0";
+log.uartLog.UART.RXD.$assign = "UART0_RXD";
+log.uartLog.UART.TXD.$assign = "UART0_TXD";

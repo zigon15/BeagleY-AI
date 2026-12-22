@@ -1028,6 +1028,33 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.card[8192 * 512 + 900] ^= 1
         self.assertIsNone(self.cache())
 
+    @unittest.skipUnless((ROOT / "build/r5-sha256/sd/sd.img").is_file(), "build r5-sha256 first")
+    def test_sha256_firmware_only_update_and_reboot(self):
+        self.desc, self.parts = self.linux_target()
+        self.assertTrue(self.network())
+        previous = self.desc, self.parts
+        self.writes.clear()
+        self.requests.clear()
+        self.payload = 1344
+        name = "r5-sha256"
+        self.desc, self.parts = deploy.snapshot(name, self.options[name][1])
+        loader = (ROOT / "build/r5-sha256/sd/stage/boot/tiboot3.bin").read_bytes()
+        self.assertEqual(self.parts, (loader, b"", b"", b"", b""))
+        self.assertTrue(self.network())
+        self.assertEqual({op for op, _, _ in self.requests}, {0, 1, deploy.DONE})
+        self.assertTrue(all(lba in (LAYOUT["META0"], LAYOUT["META1"]) or
+                            LAYOUT["RAW_LBA"] <= lba < lba + n <= LAYOUT["LOCAL_LBA"]
+                            for lba, n in self.writes))
+        self.assertEqual(self.cache(), self.desc)
+        self.assertTrue(self.lib.boot_verified(ct.create_string_buffer(deploy.MANIFEST_SIZE)))
+        self.writes.clear()
+        self.assertTrue(self.network())
+        self.assertEqual(self.writes, [])
+        self.desc, self.parts = previous
+        self.requests.clear()
+        self.assertTrue(self.network())
+        self.assertEqual({op for op, _, _ in self.requests}, {0, 1, deploy.DONE})
+
     @unittest.skipUnless((ROOT / "build/r5-freertos-dsp/sd/sd.img").is_file(), "build r5-freertos-dsp first")
     def test_project_fat_mounts_same_app_on_partition_one(self):
         name = "r5-freertos-dsp"
