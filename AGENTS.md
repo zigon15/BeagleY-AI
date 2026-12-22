@@ -35,9 +35,31 @@ Give each setup stage its own named function in `setup.py`.
 - Use the same format for host benchmark results. Keep UART printing out of timed loops. Use `rtosPrintf()` for task-safe output and send a complete report in one call.
 - Use **1,000,000 baud, 8N1, no flow control** throughout the shared MAIN_UART0 console handoff on the 3-pin JST debug connector: Boot Manager, recovery, RTOS, SPL, TF-A, OP-TEE, U-Boot, Linux and `./uart.sh`. On MCU+ SDK targets use 16× sampling with the 48 MHz clock (divisor 3).
 
+## R5 UART CLI
+
+Standalone R5F applications that own the UART console must provide an interactive CLI. Use `projects/r5-freertos-hdmi/src/app/cli.c` and `command.c` as the reference.
+
+- Use a short project-specific prompt such as `hdmi> `. Keep the console quiet while idle and follow the logging rules above for command responses.
+- Accept case-insensitive commands. Keep eight history entries and support Up/Down to recall commands, Left/Right and Home/End to move the cursor, Backspace and Delete to edit, Ctrl+U to clear the line and Ctrl+C to cancel input.
+- Reject the entire line if it exceeds the input buffer. Include host tests for parsing, overlong input, history and editing.
+- In FreeRTOS applications, run the CLI in a low-priority task that blocks on interrupt-driven UART reception. Avoid busy polling.
+- Provide the standard commands below alongside project-specific commands. List all available commands in `help`.
+
+| Command | Behavior |
+|---|---|
+| `help` | List commands and keyboard controls. |
+| `status` | Report application state and key metrics. |
+| `monitor` | Report one task snapshot per active FreeRTOS core. |
+| `reset` | Perform a warm reset to return to the Boot Manager. |
+| `bench` | Run a reproducible benchmark, where applicable. |
+| `profile` | Report detailed execution timings, where applicable. |
+| `stats` | Report application-specific counters, where applicable. |
+
 ## RTOS Task Monitor
 
-FreeRTOS projects should run a low-priority `monitor` task. Use `uxTaskGetSystemState()` and the FreeRTOS run-time counter every `RTOS_MONITOR_PERIOD_MS` (default 4000). In `r5-freertos-dsp`, `src/app/task_Monitor.c` reports the WKUP R5F scheduler, including the SCI Server tasks, on the shared UART. Keep the MCU R5F out of the boot image.
+FreeRTOS projects should run a low-priority `monitor` task. Sample `uxTaskGetSystemState()` and the FreeRTOS run-time counter every `RTOS_MONITOR_PERIOD_MS` (default 4000). On an interactive console, print the report only when the user enters `monitor`.
+
+In `r5-freertos-dsp`, `src/app/task_Monitor.c` reports the WKUP R5F scheduler, including the SCI Server tasks, on the shared UART. Keep the MCU R5F out of that project's boot image.
 
 ```text
 @TASK RTOS monitor:
