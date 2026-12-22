@@ -49,6 +49,16 @@ class DebianTests(unittest.TestCase):
                        "cdns-csi2rx", "j721e-csi2rx", "imx219"):
             self.assertIn(f"/{module}.ko:", deps)
 
+    def test_debug_console(self):
+        self.assertIn(b"console=ttyS2,1000000n8", self.boot_file("extlinux/extlinux.conf"))
+        override = self.debugfs("cat /etc/systemd/system/serial-getty@ttyS2.service.d/console.conf")
+        self.assertIn("TTYReset=no", override.splitlines())
+        self.assertIn("ExecStart=\nExecStart=-/sbin/agetty ", override)
+        self.assertIn("--local-line", override.split())
+        self.assertIn("--8bits", override)
+        self.assertIn(" 1000000 - ", override)
+        self.assertNotIn("--keep-baud", override)
+
     def test_zram_and_wifi(self):
         release = (BUILD / "work/linux/release").read_text().strip()
         modules = f"/usr/lib/modules/{release}"
