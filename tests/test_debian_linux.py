@@ -42,6 +42,44 @@ class DebianTests(unittest.TestCase):
         release = (BUILD / "work/linux/release").read_text().strip()
         self.assertIn(release, self.debugfs("ls /usr/lib/modules"))
         self.assertNotIn("arm64-k3", self.debugfs("ls /usr/lib/modules"))
+        deps = self.debugfs(f"cat /usr/lib/modules/{release}/modules.dep")
+        for module in ("overlay", "bridge", "br_netfilter", "veth", "nf_tables", "nft_compat",
+                       "nft_masq", "nft_chain_nat", "libcomposite", "usb_f_ncm", "usb_f_acm",
+                       "cdns-csi2rx", "j721e-csi2rx", "imx219"):
+            self.assertIn(f"/{module}.ko:", deps)
+
+    def test_zram_and_wifi(self):
+        release = (BUILD / "work/linux/release").read_text().strip()
+        modules = f"/usr/lib/modules/{release}"
+        deps = self.debugfs(f"cat {modules}/modules.dep")
+        self.assertRegex(deps, r"/zram\.ko: .*zsmalloc\.ko")
+        self.assertIn("[zram0]", self.debugfs("cat /usr/lib/systemd/zram-generator.conf").splitlines())
+
+        aliases = self.debugfs(f"cat {modules}/modules.alias")
+        self.assertIn("alias sdio:c*v0097d4077* cc33xx_sdio", aliases)
+        self.assertIn("alias platform:cc33xx cc33xx", aliases)
+        self.assertIn("iwd.service", self.debugfs("ls /etc/systemd/system/multi-user.target.wants"))
+        self.assertIn("DHCP=ipv4", self.debugfs("cat /etc/systemd/network/wlan0.network"))
+        config = (BUILD / "work/linux/config").read_text().splitlines()
+        for option in ("SWAP", "RFKILL", "KEYS", "CRYPTO_USER_API_HASH", "CRYPTO_USER_API_SKCIPHER"):
+            self.assertIn(f"CONFIG_{option}=y", config)
+        for name in ("regulatory.db", "regulatory.db.p7s", "ti-connectivity/cc33xx_2nd_loader.bin",
+                     "ti-connectivity/cc33xx_fw.bin", "ti-connectivity/cc33xx-conf.bin"):
+            self.assertRegex(self.debugfs(f"stat /usr/lib/firmware/{name}"), r"Size: [1-9]")
+
+    def test_peripheral_device_tree(self):
+        dtb = BUILD / "sd/stage/boot/k3-am67a-beagley-ai.dtb"
+        self.assertEqual(self.boot_file(dtb.name), dtb.read_bytes())
+
+        def prop(node, name):
+            return subprocess.check_output(["fdtget", dtb, node, name], text=True).strip()
+
+        mmc = prop("/aliases", "mmc2")
+        self.assertEqual(prop(mmc, "status"), "okay")
+        self.assertEqual(prop(mmc + "/wifi@2", "compatible"), "ti,cc3300")
+        self.assertEqual(prop(mmc + "/wifi@2", "interrupts"), "5 1")
+        self.assertEqual(prop("/bus@f0000/usb@f900000", "status"), "okay")
+        self.assertEqual(prop("/bus@f0000/usb@f900000/usb@31000000", "dr_mode"), "otg")
 
     def test_vendor_login_and_ssh_regeneration(self):
         info = (BUILD / "sd/build-info.txt").read_text().splitlines()

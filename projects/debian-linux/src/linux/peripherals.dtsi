@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * BeagleMod BM3301 and USB-C wiring from BeagleBoard's 6.12 k3-am67a-beagley-ai.dts.
+ * Copyright (C) 2024 Texas Instruments Incorporated - https://www.ti.com/
+ * Copyright (C) 2024 Robert Nelson, BeagleBoard.org Foundation
+ */
+
+/ {
+	aliases {
+		mmc2 = &sdhci2;
+	};
+
+	wlan_en: regulator-7 {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan_en";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&vdd_3v3>;
+		gpio = <&main_gpio0 4 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en_pins>;
+	};
+};
+
+&main_pmx0 {
+	wlan_en_pins: wlan-en-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x0010, PIN_OUTPUT, 7) /* GPIO0_4 */
+		>;
+	};
+
+	wlan_irq_pins: wlan-irq-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x0014, PIN_INPUT, 7) /* GPIO0_5 */
+		>;
+	};
+
+	mmc2_pins: mmc2-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x0120, PIN_INPUT, 0)  /* MMC2_CMD */
+			J722S_IOPAD(0x0118, PIN_OUTPUT, 0) /* MMC2_CLK */
+			J722S_IOPAD(0x0114, PIN_INPUT, 0)  /* MMC2_DAT0 */
+			J722S_IOPAD(0x0110, PIN_INPUT, 0)  /* MMC2_DAT1 */
+			J722S_IOPAD(0x010c, PIN_INPUT, 0)  /* MMC2_DAT2 */
+			J722S_IOPAD(0x0108, PIN_INPUT, 0)  /* MMC2_DAT3 */
+			J722S_IOPAD(0x011c, PIN_INPUT, 0)  /* MMC2_CLKLB */
+		>;
+	};
+};
+
+&mcu_pmx0 {
+	wifi_32k_clk: wifi-clock-default-pins {
+		pinctrl-single,pins = <
+			J722S_MCU_IOPAD(0x0084, PIN_OUTPUT, 0) /* WKUP_CLKOUT0 */
+		>;
+	};
+};
+
+&usbss0 {
+	ti,vbus-divider;
+	status = "okay";
+};
+
+&usb0 {
+	dr_mode = "otg";
+	usb-role-switch;
+};
+
+&sdhci2 {
+	status = "okay";
+	vmmc-supply = <&wlan_en>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&mmc2_pins>, <&wifi_32k_clk>;
+	assigned-clocks = <&k3_clks 157 174>;
+	assigned-clock-parents = <&k3_clks 157 175>;
+	bus-width = <4>;
+	non-removable;
+	ti,fails-without-test-cd;
+	cap-power-off-card;
+	keep-power-in-suspend;
+	ti,driver-strength-ohm = <50>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	wifi@2 {
+		/* The SDK matches the CC3301 SDIO function as ti,cc3300. */
+		compatible = "ti,cc3300";
+		reg = <2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_irq_pins>;
+		interrupt-parent = <&main_gpio0>;
+		interrupts = <5 IRQ_TYPE_EDGE_RISING>;
+	};
+};

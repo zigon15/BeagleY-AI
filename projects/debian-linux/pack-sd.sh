@@ -15,6 +15,16 @@ install_boot_firmware() {
     install -m 0644 "$SPL_A53" "$UBOOT" "$boot/"
 }
 
+install_wifi_firmware() {
+    # Pair the CC33xx driver with TI's firmware and signed regulatory database.
+    tar -xJf "$SDK/filesystem/tisdk-edgeai-image-j722s-evm.rootfs.tar.xz" \
+        --occurrence=1 --numeric-owner -C "$root" \
+        ./usr/lib/firmware/regulatory.db{,.p7s} \
+        ./usr/lib/firmware/ti-connectivity/cc33xx{_2nd_loader,_fw,-conf}.bin
+    install -Dm644 "$SDK/licenses/aarch64/cc33xx-fw/LICENCE" "$root/usr/share/doc/cc33xx-fw/copyright"
+    install -Dm644 "$SDK/licenses/allarch/wireless-regdb/LICENSE" "$root/usr/share/doc/wireless-regdb/copyright"
+}
+
 fill_boot_partition() {
     local fat="$1@@1048576" boot_mib=$2 entry
     mformat -i "$fat" -T "$((boot_mib * 2048))" -H 2048 -F -N "$PARTITION_ID" -v BOOT ::
@@ -53,6 +63,7 @@ release=$(cat "$kernel/release")
 mkdir -p "$root"
 
 python -B src/rootfs.py "$root"
+install_wifi_firmware
 root_mode=$(stat -c %a "$root")
 mkdir -p "$root/usr/lib/modules"
 tar --no-overwrite-dir --numeric-owner -xpf "$kernel/modules.tar" -C "$root/usr/lib/modules"
