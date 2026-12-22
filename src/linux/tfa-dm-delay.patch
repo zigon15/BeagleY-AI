@@ -1,0 +1,15 @@
+--- a/plat/ti/k3/board/lite/soc.c
++++ b/plat/ti/k3/board/lite/soc.c
+@@ -6,2 +6,3 @@
+ #include <common/debug.h>
++#include <drivers/delay_timer.h>
+ #include <plat_private.h>
+@@ -52 +53,7 @@
+-		if (ti_sci_device_get(PLAT_BOARD_DEVICE_ID)) {
++		/*
++		 * A TIFS version reply can precede WKUP R5F SciServer startup.
++		 * Give DM time to start before the first power request.
++		 */
++		generic_delay_timer_init();
++		mdelay(20U);
++		if (ti_sci_device_get(PLAT_BOARD_DEVICE_ID)) {

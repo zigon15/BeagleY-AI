@@ -25,8 +25,9 @@ $(UBOOT_SRC)/.prepared: $(UBOOT_ARCHIVE) ../../src/linux/beagley-boot.patch ../.
 	cp ../../src/linux/console.dtsi "$(UBOOT_SRC)/arch/arm/dts/"
 	touch "$@"
 
-$(BL31): bootloader.mk
+$(BL31): bootloader.mk ../../src/linux/tfa-k3.mk ../../src/linux/tfa-dm-delay.patch
 	$(MAKE) -B -C "$(SDK)/board-support/trusted-firmware-a-2.12+git" BUILD_BASE="$(BOOT_OBJ)/atf" \
+		PLAT_MAKEFILE_FULL="$(abspath ../../src/linux/tfa-k3.mk)" \
 		CROSS_COMPILE="$(CROSS_COMPILE)" PLAT=k3 TARGET_BOARD=lite SPD=opteed K3_USART=0 K3_USART_BAUD=1000000 bl31
 
 $(TEE): bootloader.mk
