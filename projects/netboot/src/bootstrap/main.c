@@ -193,6 +193,7 @@ static void diagnostics(UART_Handle uart)
         DebugP_log("[1] Profile RX  [6] RX without profiling (both read-only)\r\n");
         DebugP_log("[2] SHA-256  [3] HMAC-SHA256\r\n");
         DebugP_log("[4] SD read sweep  [5] Last timings  [s] Retest MCU SRAM\r\n");
+        DebugP_log("[w] SD scratch write test (requires confirmation)\r\n");
         DebugP_log("[p] Toggle PIO/ADMA2  [h] Toggle 25 MHz/auto  [m] Boot Manager\r\n");
         switch (get_key(uart, false)) {
         case '1':
@@ -207,6 +208,11 @@ static void diagnostics(UART_Handle uart)
         case '3': hash_benchmark(true); break;
         case '4': sd_benchmark(); break;
         case '5': report_metrics(); break;
+        case 'w':
+            DebugP_log("@WARN Write 16 MiB to the reserved 1 MiB SD scratch area? Press 'y' to confirm.\r\n");
+            if (get_key(uart, false) == 'y' && !sd_write_benchmark())
+                DebugP_log("@ERROR SD scratch write test failed\r\n");
+            break;
         case 'h': sd_toggle_speed(); break;
         case 's':
             require(test_transfer_buffers(), "MCU SRAM bank 1 pattern test");

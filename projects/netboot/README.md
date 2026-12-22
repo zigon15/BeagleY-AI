@@ -24,3 +24,8 @@ before writing, while the recovery image stays compact.
 The Boot Manager tunes MMC1 up to SDR104 at 200 MHz. It checks recovery
 sectors against a 25 MHz reference and tests both DMA buffers before
 writing. It restores 3.3 V signaling before handing the card back to ROM.
+
+Installation statistics time successful SD payload writes, including work
+overlapped with DMA. A separate test writes 16 MiB in 128 KiB blocks over
+a reserved 1 MiB area before P3. It excludes preflight and final readback
+from the timed interval. Card caching can affect this small-area test.

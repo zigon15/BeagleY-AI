@@ -20,13 +20,15 @@ _Static_assert(sizeof(Artifact) == 40 && offsetof(Manifest, part) == 48 &&
                offsetof(Record, sha) == 480, "wire format");
 _Static_assert(0 < META0 && META0 < META1 && META1 < TISPL_LBA &&
                TISPL_LBA < UBOOT_LBA && UBOOT_LBA < RAW_LBA &&
-               RAW_LBA < LOCAL_LBA && LOCAL_LBA + 1 + (LOCAL_LBA - RAW_LBA) <= FAT_LBA &&
+               RAW_LBA < LOCAL_LBA && LOCAL_LBA + 1 + (LOCAL_LBA - RAW_LBA) <= SCRATCH_LBA &&
+               SCRATCH_LBA + 2048 == FAT_LBA &&
                FAT_LBA < PROJECT_LBA && PROJECT_LBA < ROOT_LBA && ROOT_LBA < END_LBA,
                "overlapping SD regions");
 _Static_assert(RAW_LBA * SECTOR == 0x400000, "ROM raw fallback address");
 
 /* Fixed slots for the loaders and FAT; P2 capacity comes from the validated MBR. */
 static const struct { uint32_t start, end; } slots[SLOTS] = SLOT_BOUNDS;
+_Static_assert(sizeof(perf.files) / sizeof(perf.files[0]) == SLOTS, "per-slot SD statistics");
 static uint32_t card_blocks; /* Zero until the MBR and fixed P3 are validated. */
 static uint8_t buffer[SECTOR] __attribute__((aligned(128)));
 /* Bank 1 is NOLOAD: initialize full ECC words before the first read.
@@ -35,6 +37,7 @@ static uint64_t bulk[2][TRANSFER_CAPACITY / sizeof(uint64_t)]
     __attribute__((section(".bulk"), aligned(128)));
 static uint8_t verified_id[32];
 static bool just_verified;
+static bool scratch_write;
 
 uint8_t *transfer_buffer(unsigned index)
 {
@@ -63,12 +66,15 @@ bool test_transfer_buffers(void)
     return true;
 }
 
-/* Each driver write must fit in one journal sector or one deployment slot.
- * Compare against remaining space so a request cannot wrap around the card. */
+/* Installation and diagnostics have disjoint write ranges. Compare against
+ * remaining space so a request cannot wrap around the card. */
 bool card_write_allowed(uint32_t lba, uint32_t blocks)
 {
     if (!card_blocks || !blocks)
         return false;
+    if (scratch_write)
+        return blocks == TRANSFER_CAPACITY / SECTOR && lba >= SCRATCH_LBA &&
+               lba <= FAT_LBA - blocks && (lba - SCRATCH_LBA) % blocks == 0;
     if (lba == META0 || lba == META1)
         return blocks == 1;
     if (lba >= ROOT_LBA)
@@ -78,6 +84,58 @@ bool card_write_allowed(uint32_t lba, uint32_t blocks)
             return blocks <= slots[i].end - lba;
     }
     return false;
+}
+
+/* The template leaves this gap zeroed. Accept only blank blocks or the exact
+ * pattern of an earlier run. This also protects cards updated in place. */
+bool sd_write_benchmark(void)
+{
+    enum { BLOCKS = TRANSFER_CAPACITY / SECTOR, PASSES = 16 };
+    _Static_assert((FAT_LBA - SCRATCH_LBA) % BLOCKS == 0, "scratch alignment");
+    if (!card_blocks)
+        return false;
+    uint32_t seed = 0x12345678U;
+    for (unsigned i = 1; i < sizeof(bulk[0]) / sizeof(uint64_t); ++i) {
+        seed = seed * 1664525U + 1013904223U;
+        bulk[0][i] = (uint64_t)seed << 32 | ~seed;
+    }
+    for (uint32_t lba = SCRATCH_LBA; lba < FAT_LBA; lba += BLOCKS) {
+        if (!card_read(lba, bulk[1], BLOCKS))
+            return false;
+        uint32_t pass = (uint32_t)bulk[1][0];
+        if (pass && pass <= PASSES) {
+            bulk[0][0] = (uint64_t)lba << 32 | pass;
+            if (!memcmp(bulk[0], bulk[1], TRANSFER_CAPACITY))
+                continue;
+        }
+        for (unsigned i = 0; i < sizeof(bulk[1]) / sizeof(uint64_t); ++i)
+            if (bulk[1][i]) {
+                update_log("unrecognized SD scratch data; refusing write test");
+                return false;
+            }
+    }
+
+    uint64_t start = microseconds();
+    for (unsigned pass = 1; pass <= PASSES; ++pass) {
+        for (uint32_t lba = SCRATCH_LBA; lba < FAT_LBA; lba += BLOCKS) {
+            bulk[0][0] = (uint64_t)lba << 32 | pass;
+            scratch_write = true;
+            bool ok = card_write(lba, bulk[0], BLOCKS);
+            scratch_write = false;
+            if (!ok)
+                return false;
+        }
+    }
+    uint64_t elapsed = microseconds() - start;
+    for (uint32_t lba = SCRATCH_LBA; lba < FAT_LBA; lba += BLOCKS) {
+        bulk[0][0] = (uint64_t)lba << 32 | PASSES;
+        if (!card_read(lba, bulk[1], BLOCKS) || memcmp(bulk[0], bulk[1], TRANSFER_CAPACITY))
+            return false;
+    }
+    progress_write("@INFO SD write test (16 passes over 1 MiB; final readback passed):\r\n");
+    report_rate("128 KiB writes", PASSES * (FAT_LBA - SCRATCH_LBA) * SECTOR, elapsed);
+    progress_write("-COMPLETE\r\n\r\n");
+    return true;
 }
 
 static bool hash_matches(const void *data, size_t bytes, const uint8_t expected[32])
@@ -222,9 +280,11 @@ static void finish_hash(void)
 
 /* Hash the previous buffer while ADMA reads the next one. With PIO the
  * same loop simply finishes all the work after the synchronous read. */
-static bool verified(unsigned slot, const Artifact *a, uint32_t start)
+static bool verified(unsigned slot, const Artifact *a, uint32_t start, TransferProgress *progress)
 {
     mbedtls_sha256_context hash;
+    if (progress)
+        progress_verifying(progress);
     uint64_t began = microseconds();
     mbedtls_sha256_starts_ret(&hash, 0);
     unsigned index = 0;
@@ -236,6 +296,9 @@ static bool verified(unsigned slot, const Artifact *a, uint32_t start)
         bool ok = card_read(start + (uint32_t)(offset / SECTOR), data, (count + SECTOR - 1) / SECTOR);
         perf.read += microseconds() - t;
         finish_hash();
+        /* The preceding buffer is hashed; this one is still pending. */
+        if (progress && offset)
+            progress_advance(progress, offset);
         if (!ok || (!slot && !offset && (data[0] != 0x30 || data[1] != 0x82)))
             return false;
         network_service();
@@ -248,6 +311,8 @@ static bool verified(unsigned slot, const Artifact *a, uint32_t start)
     mbedtls_sha256_finish_ret(&hash, digest);
     perf.verify += microseconds() - began;
     perf.verified += a->size;
+    if (progress)
+        progress_advance(progress, a->size);
     return !memcmp(a->sha, digest, sizeof(digest));
 }
 
@@ -275,13 +340,24 @@ static const char *transfer(unsigned slot, const Artifact *a, Fetch source,
             pending.next = transfer_buffer(index ^ 1);
         uint64_t t = microseconds();
         bool ok = card_write(lba, data, blocks);
-        perf.write += microseconds() - t;
+        uint64_t usec = microseconds() - t;
         pending.next = NULL;
         if (!ok)
             return "SD write failed";
+        /* Measure only successful payload writes, including sector padding
+         * and work overlapped with ADMA. Exclude the journal and readback. */
+        WriteStats *stats = &perf.files[slot];
+        stats->bytes += blocks * SECTOR;
+        stats->usec += usec;
+        ++stats->calls;
+        if (usec > stats->longest)
+            stats->longest = usec;
+        if (usec >= 10000)
+            ++stats->stalls;
+        perf.write += usec;
         perf.written += count;
         if (progress)
-            progress_written(progress, offset + count);
+            progress_advance(progress, offset + count);
         index ^= 1;
     }
     return NULL;
@@ -291,7 +367,7 @@ static const char *transfer(unsigned slot, const Artifact *a, Fetch source,
 static bool chain_ok(const Manifest *m)
 {
     for (unsigned i = 0; i < 3; ++i) {
-        if (m->part[i].size && !verified(i, &m->part[i], slots[i].start))
+        if (m->part[i].size && !verified(i, &m->part[i], slots[i].start, NULL))
             return false;
     }
     return true;
@@ -371,7 +447,7 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
         if (!force && previous && !memcmp(part, previous, sizeof(*part))) {
             /* Revalidate an inactive boot FAT before reactivating it. Linux
              * modifies and grows P2, so its identity is always the seed. */
-            if (i == 4 || (i == 3 && old.image.part[i].size) || verified(i, part, slots[i].start))
+            if (i == 4 || (i == 3 && old.image.part[i].size) || verified(i, part, slots[i].start, NULL))
                 continue;
         }
         if (progress)
@@ -379,7 +455,7 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
         else
             update_log(names[i]);
         const char *error = transfer(i, part, fetch, progress);
-        if (!error && !verified(i, part, slots[i].start))
+        if (!error && !verified(i, part, slots[i].start, progress))
             error = "SD readback SHA-256 failed";
         if (progress)
             progress_write(error ? " FAILED\r\n" : " OK\r\n");
@@ -412,7 +488,7 @@ bool restore_local(void)
         if (recovery.image.part[i].size)
             return false;
     /* A damaged recovery slot must not overwrite a good installation. */
-    if (!verified(0, &recovery.image.part[0], LOCAL_LBA + 1))
+    if (!verified(0, &recovery.image.part[0], LOCAL_LBA + 1, NULL))
         return false;
     return install(&recovery.image, local_fetch, true, NULL);
 }

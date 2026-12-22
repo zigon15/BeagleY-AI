@@ -8,8 +8,13 @@ typedef struct {
     uint64_t bytes, size;
     uint32_t elapsed_ms, chunk;
     const char *file;
-    uint32_t started, filled;
+    uint32_t started, last_draw, percent, width;
 } TransferProgress;
+
+typedef struct {
+    uint64_t bytes, usec, longest;
+    uint32_t calls, stalls;
+} WriteStats;
 
 /* Short intervals are accumulated in CPU cycles, converted once at reporting.
  * SD I/O, retry and wall times use the independent 64-bit microsecond clock. */
@@ -18,6 +23,7 @@ typedef struct {
     uint64_t empty_polls, requests, rx_bytes, rx_usec;
     uint32_t mhz;
     uint64_t write, read, verify, retry, elapsed;
+    WriteStats files[5];
     uint32_t packets, duplicates, rejected, retries, missing, overlap_packets;
     uint64_t verified, written, read_bytes, overlap_hash;
     uint32_t chunks, bad_chunks;
@@ -44,7 +50,8 @@ void report_rate(const char *label, uint64_t bytes, uint64_t usec);
 void report_geometry(unsigned packets, unsigned block, unsigned credit);
 
 void progress_begin(TransferProgress *p, const char *project, const char *file, uint64_t size);
-void progress_written(TransferProgress *p, uint64_t done);
+void progress_verifying(TransferProgress *p);
+void progress_advance(TransferProgress *p, uint64_t done);
 void progress_summary(const TransferProgress *p);
 void progress_write(const char *text);
 

@@ -77,12 +77,13 @@ class DeploymentTests(unittest.TestCase):
 void (*capture)(const char *);
 void putchar_(char c) {}
 void progress_write(const char *s) { capture(s); }
+TransferProgress display;
 void update_log(const char *s) { capture("Update: "); capture(s); capture("\r\n"); }
 void report_lease(uint32_t ip) {}
 uint32_t now;
 uint32_t milliseconds(void) { return now++; }
 uint64_t microseconds(void) { return (uint64_t)now * 1000U; }
-uint32_t ticks;
+uint32_t ticks, write_ms;
 uint32_t profile_clock_mhz(void) { return 800; }
 uint32_t cycle_count(void) { return ticks += 800; }
 unsigned bad_ram;
@@ -101,6 +102,7 @@ bool card_read(uint32_t l, void *p, uint32_t n) {
 }
 bool card_write(uint32_t l, const void *p, uint32_t n) {
     poll(n);
+    if (n > 1) now += write_ms;
     return card_write_allowed(l, n) && io(true,l,(void *)p,n);
 }
 unsigned (*wire)(void *, unsigned);
@@ -126,9 +128,12 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         cls.lib.fetch_tail.argtypes = (ct.c_uint64, ct.c_uint32)
         cls.lib.fetch_tail.restype = ct.c_bool
         cls.lib.transfer_buffer.restype = ct.c_void_p
+        cls.lib.progress_begin.argtypes = (ct.c_void_p, ct.c_char_p, ct.c_char_p, ct.c_uint64)
+        cls.lib.progress_advance.argtypes = (ct.c_void_p, ct.c_uint64)
+        cls.lib.progress_verifying.argtypes = (ct.c_void_p,)
         cls.lib.card_write_allowed.argtypes = (ct.c_uint32, ct.c_uint32)
         for name in ("network_update", "network_benchmark", "network_benchmark_plain", "test_transfer_buffers", "boot_verified",
-                     "restore_local", "layout_ok", "cached", "card_write_allowed"):
+                     "restore_local", "layout_ok", "cached", "card_write_allowed", "sd_write_benchmark"):
             getattr(cls.lib, name).restype = ct.c_bool
         cls.key = deploy.read_key(BUILD / "work/netboot.key")
         cls.options = deploy.bundles(ROOT)
@@ -318,6 +323,43 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         for start, count in [(128, 1), (256, 1), (1024, 4096), (5120, 3072), (8192, 2048),
                              (81920, 131072), (212992, 524288)]:
             self.assertTrue(allowed(start, count), (start, count))
+
+    def test_scratch_test_is_scoped_verified_and_repeatable(self):
+        first, end = LAYOUT["SCRATCH_LBA"], LAYOUT["FAT_LBA"]
+        before = self.cache()
+        self.assertFalse(self.lib.card_write_allowed(first, 256))
+        write_ms = ct.c_uint32.in_dll(self.lib, "write_ms")
+        write_ms.value = 2
+        self.addCleanup(setattr, write_ms, "value", 0)
+        expected = [(lba, 256) for lba in range(first, end, 256)] * 16
+        self.assertEqual(len(expected), 128)
+        for _ in range(2):
+            self.writes.clear()
+            self.assertTrue(self.lib.sd_write_benchmark())
+            self.assertEqual(self.writes, expected)
+            self.assertFalse(self.lib.card_write_allowed(first, 256))
+            self.assertEqual(self.cache(), before)
+        self.assertIn("62.50 MiB/s", self.console)
+        self.assertIn("final readback passed", self.console)
+
+        self.uart.clear()
+        self.writes.clear()
+        self.limit = 3
+        self.assertFalse(self.lib.sd_write_benchmark())
+        self.assertFalse(self.lib.card_write_allowed(first, 256))
+        self.assertTrue(self.lib.card_write_allowed(LAYOUT["META0"], 1))
+        self.assertEqual(self.writes, expected[:3])
+        self.limit = None
+        self.corrupt_lba = end - 256
+        self.assertFalse(self.lib.sd_write_benchmark())
+        self.assertNotIn("readback passed", self.console)
+        self.writes.clear()
+        self.assertFalse(self.lib.sd_write_benchmark())
+        self.assertIn("unrecognized SD scratch data", self.console)
+        self.assertEqual(self.writes, [])
+        self.assertFalse(self.lib.layout_ok(0))
+        self.assertFalse(self.lib.sd_write_benchmark())
+        self.assertEqual(self.writes, [])
 
     def test_flash_to_full_card_and_deploy(self):
         # Reproduce the 31.91 GB card that fell back to raw boot with P3 at
@@ -517,7 +559,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertIn((1, 0, 2), self.requests)
         # A retried packet and the partial final sector count only once.
         self.assertIn(f"Downloaded:    {len(self.parts[0]) / 1024:.1f} KiB", self.console)
-        self.assertEqual(self.console.count("[##########] 100%"), 1)
+        self.assertEqual(self.console.count("[####################] 100%"), 2)
         self.assertEqual(self.requests[-1][0], deploy.DONE)
         self.assertEqual(self.cache(), self.desc)
         self.assertTrue(all(l in (LAYOUT["META0"], LAYOUT["META1"]) or
@@ -722,6 +764,19 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertIn("Authenticated RX", self.console)
         self.assertEqual(self.writes, [])
 
+    def test_sd_write_report_counts_padded_data_and_excludes_journal(self):
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.polls.value = 0
+        write_ms = ct.c_uint32.in_dll(self.lib, "write_ms")
+        write_ms.value = 12
+        self.addCleanup(setattr, write_ms, "value", 0)
+        self.assertTrue(self.network())
+        payload = [(lba, n) for lba, n in self.writes if lba >= LAYOUT["RAW_LBA"]]
+        size = sum(n * 512 for _, n in payload)
+        self.assertIn(f"SD write tiboot3.bin: {size} bytes in {len(payload) * 12000} us", self.console)
+        self.assertIn(f"{len(payload)} calls, max 12000 us, {len(payload)} >=10 ms", self.console)
+        self.assertEqual(self.console.count("SD write "), 1)
+
     def test_pipelined_install_and_readback_all_slots(self):
         self.polls.value = 64
         self.probe_arp = True
@@ -735,7 +790,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.drop_positions = {64 * self.payload, 101 * self.payload}
         self.assertTrue(self.network())
         self.assertFalse(self.drop_positions)
-        self.assertEqual(self.console.count("SHA-256... OK"), 5)
+        self.assertEqual(len(re.findall(r"\rSHA-256 +\[#{20}\] 100%[^\r]* OK\r\n", self.console)), 5)
         self.assertEqual(self.arp_replies, 1)
         self.assertRegex(self.console, r"During SD I/O: [1-9]\d* packets received, [1-9]\d* KiB hashed")
         for filename, start, _ in deploy.SLOTS:
@@ -898,29 +953,56 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
             ], check=True)
             subprocess.run([exe], check=True, timeout=5)
 
+    def test_uart_progress_throttles_both_phases_and_handles_clock_wrap(self):
+        now = ct.c_uint32.in_dll(self.lib, "now")
+        display = ct.byref(ct.c_char.in_dll(self.lib, "display"))
+        unit = 50 << 20
+        start = 0xffffff00
+        now.value = start
+        self.lib.progress_begin(display, b"large", b"rootfs.ext4", 100 * unit)
+        for ms, percent in [(499, 1), (500, 1), (1000, 1), (1001, 2), (1300, 4),
+                            (1500, 7), (1501, 9), (1502, 100)]:
+            now.value = start + ms
+            self.lib.progress_advance(display, percent * unit)
+        self.assertEqual(re.findall(r"\rrootfs\.ext4 +\[[#-]{20}\] +(\d+)%", self.console),
+                         ["0", "1", "2", "9", "100"])
+        self.assertIn("50.0/5000.0 MiB 100.00 MiB/s ETA 0m50s", self.console)
+        now.value = 10000
+        self.lib.progress_verifying(display)
+        for percent in range(1, 101):
+            now.value = 10000 + percent * 500
+            self.lib.progress_advance(display, percent * unit)
+        self.assertEqual([int(x) for x in re.findall(r"\rSHA-256 +\[[#-]{20}\] +(\d+)%", self.console)],
+                         list(range(101)))
+        self.assertIn("[########------------]  41% 2050.0/5000.0 MiB 100.00 MiB/s ETA 0m30s",
+                      self.console)
+
     def test_uart_progress_for_changed_files(self):
-        self.window = 16  # enough chunks to draw each 10% step on small files
+        self.window = 16
         _, original = deploy.snapshot("netboot", self.options["netboot"][1])
         data = {"tiboot3.bin": original[0], "boot.img": bytes(512 << 10), "rootfs.ext4": bytes(1 << 20)}
         self.desc = deploy.manifest("demo", data)
         self.parts = tuple(data.get(f, b"") for f, _, _ in deploy.SLOTS)
         # Wrap the millisecond clock during the first file.
-        ct.c_uint32.in_dll(self.lib, "now").value = 0xfffffe00
+        now = ct.c_uint32.in_dll(self.lib, "now")
+        now.value = 0xfffffe00
         self.assertTrue(self.network())
         output = self.console
         self.assertNotIn("tiboot3.bin", output)
-        self.assertEqual(output.count("SHA-256... OK\r\n"), 2)
+        self.assertEqual(len(re.findall(r"\rSHA-256 +\[#{20}\] 100%[^\r]* OK\r\n", output)), 2)
         for name in ("rootfs.ext4", "boot.img"):
-            rows = re.findall(r"\r" + re.escape(name) + r" +\[([#-]{10})\] +(\d+)%", output)
+            rows = re.findall(r"\r" + re.escape(name) + r" +\[([#-]{20})\] +(\d+)%", output)
             percentages = [int(percent) for _, percent in rows]
-            self.assertEqual(percentages, list(range(0, 101, 10)))
+            self.assertEqual((percentages[0], percentages[-1]), (0, 100))
+            self.assertEqual(percentages, sorted(set(percentages)))
             for bar, percent in rows:
-                self.assertEqual(bar.count("#"), int(percent) // 10)
-            self.assertRegex(output, re.escape(name) + r" +\[##########\] 100% +[\d.]+ [KM]iB +[\d.]+ [KM]iB/s")
+                self.assertEqual(bar.count("#"), int(percent) // 5)
+            self.assertRegex(output, re.escape(name) + r" +\[#{20}\] 100% [\d.]+/[\d.]+ [KM]iB [\d.]+ [KM]iB/s")
         self.assertIn("Downloaded:    1.5 MiB", output)
         seconds = float(re.search(r"Duration: +([\d.]+) s", output)[1])
         self.assertGreater(seconds, 0)
-        self.assertLess(seconds, 3)
+        # The reported duration excludes verification and setup, even at wrap.
+        self.assertLess(seconds, ((now.value - 0xfffffe00) & 0xffffffff) / 1000)
         self.assertIn(f"Average speed: {1536 / seconds:.2f} KiB/s", output)
         self.assertLess(output.index("verified and committed"), output.index("Verification:  PASSED"))
 
@@ -929,7 +1011,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.corrupt_lba = LAYOUT["RAW_LBA"]
         self.assertFalse(self.network())
         self.assertIsNone(self.cache())
-        self.assertIn("SHA-256... FAILED\r\nUpdate: SD readback SHA-256 failed", self.console)
+        self.assertRegex(self.console, r"\rSHA-256 +\[#{20}\] 100%[^\r]* FAILED\r\nUpdate: SD readback SHA-256 failed")
         self.assertNotIn("Transfer complete", self.console)
         self.assertNotIn("PASSED", self.console)
 
@@ -1010,7 +1092,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertFalse(list(deploy.replies(bytes(deploy.HEADER.size + 32), self.key, self.desc, self.parts, False)))
 
     def test_only_changed_slots_and_readback(self):
-        self.window = 8  # exercise the 8 KiB progress threshold with an 8500-byte image
+        self.window = 8
         def protected():
             regions = [(0, 1), (LAYOUT["LOCAL_LBA"], LAYOUT["FAT_LBA"]),
                        (LAYOUT["FAT_LBA"], LAYOUT["PROJECT_LBA"])]
@@ -1023,9 +1105,9 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.parts = tuple(data.get(f, b"") for f, _, _ in deploy.SLOTS)
         self.assertTrue(self.network())
         self.assertEqual({op for op, _, _ in self.requests}, {0, 4, 5, 6})
-        # One chunk for rootfs, two for boot.img: no catch-up redraws.
+        # Neither tiny file lasts 500 ms. Don't replay skipped percentages.
         self.assertEqual(re.findall(r"\rrootfs\.ext4 +\[[#-]+\] +(\d+)%", self.console), ["0", "100"])
-        self.assertEqual(re.findall(r"\rboot\.img +\[[#-]+\] +(\d+)%", self.console), ["0", "90", "100"])
+        self.assertEqual(re.findall(r"\rboot\.img +\[[#-]+\] +(\d+)%", self.console), ["0", "100"])
         boot, root = LAYOUT["PROJECT_LBA"] * 512, LAYOUT["ROOT_LBA"] * 512
         self.assertEqual(self.card[boot:boot + 8500], data["boot.img"])
         self.assertEqual(self.card[root:root + 5000], data["rootfs.ext4"])

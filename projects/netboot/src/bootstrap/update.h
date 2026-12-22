@@ -35,6 +35,7 @@ bool card_write(uint32_t lba, const void *data, uint32_t blocks);
 bool layout_ok(uint32_t blocks);
 uint8_t *transfer_buffer(unsigned index);
 bool test_transfer_buffers(void);
+bool sd_write_benchmark(void);
 void sram_sync(void *data, uint32_t size);
 bool manifest_valid(const Manifest *m);
 bool boot_verified(Manifest *image);

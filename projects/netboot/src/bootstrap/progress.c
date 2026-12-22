@@ -1,9 +1,10 @@
 #include <kernel/nortos/dpl/common/printf.h>
 #include <inttypes.h>
+#include <string.h>
 #include "ethernet.h"
 #include "progress.h"
 
-enum { KIB = 1024, MIB = KIB * 1024, BAR_WIDTH = 10 };
+enum { KIB = 1024, MIB = KIB * 1024, BAR_WIDTH = 20, REDRAW_MS = 500 };
 Metrics perf;
 static Metrics last;
 
@@ -25,17 +26,39 @@ static void speed(char *out, size_t length, uint64_t bytes, uint64_t us)
     snprintf(out, length, "%u.%02u %s/s", rate / 100, rate % 100, unit == MIB ? "MiB" : "KiB");
 }
 
-static void redraw(const TransferProgress *p, uint64_t done)
+static void redraw(TransferProgress *p, uint64_t done, uint32_t ms)
 {
-    char line[96], bar[BAR_WIDTH + 1] = {0};
+    char line[128], bar[BAR_WIDTH + 1] = {0}, rate[24] = "", eta[24] = "";
     for (unsigned i = 0; i < BAR_WIDTH; ++i)
-        bar[i] = i < p->filled ? '#' : '-';
+        bar[i] = i < p->percent * BAR_WIDTH / 100 ? '#' : '-';
     unsigned unit = p->size >= MIB ? MIB : KIB;
     unsigned current = tenths(done, unit), total = tenths(p->size, unit);
-    snprintf(line, sizeof(line), "\r%-12s [%s] %3u%% %4u.%u / %4u.%u %s",
-             p->file, bar, p->filled * 100U / BAR_WIDTH, current / 10, current % 10,
-             total / 10, total % 10, unit == MIB ? "MiB" : "KiB");
+    if (done)
+        speed(rate, sizeof(rate), done, (uint64_t)ms * 1000);
+    if (done && done < p->size) {
+        /* Split milliseconds before multiplying so even a full MBR card fits. */
+        uint64_t left = p->size - done;
+        uint64_t seconds = (left * (ms / 1000) + left * (ms % 1000) / 1000 + done - 1) / done;
+        snprintf(eta, sizeof(eta), " ETA %um%02us", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
+    }
+    snprintf(line, sizeof(line), "\r%-12s [%s] %3u%% %u.%u/%u.%u %s%s%s%s",
+             p->file ? p->file : "SHA-256", bar, p->percent, current / 10, current % 10,
+             total / 10, total % 10, unit == MIB ? "MiB" : "KiB", done ? " " : "", rate, eta);
+    /* Erase a previous ETA or longer rate on plain serial terminals. */
+    unsigned width = strlen(line);
+    for (unsigned i = width; i < p->width; ++i)
+        line[i] = ' ';
+    line[width < p->width ? p->width : width] = '\0';
+    p->width = width;
     progress_write(line);
+}
+
+static void start_phase(TransferProgress *p, const char *file)
+{
+    p->file = file; /* NULL denotes the separate SD readback pass. */
+    p->percent = p->width = 0;
+    redraw(p, 0, 0);
+    p->last_draw = p->started = milliseconds();
 }
 
 void progress_begin(TransferProgress *p, const char *project, const char *file, uint64_t size)
@@ -45,38 +68,34 @@ void progress_begin(TransferProgress *p, const char *project, const char *file, 
         snprintf(line, sizeof(line), "Update: downloading %s\r\n", project);
         progress_write(line);
     }
-    p->file = file;
     p->size = size;
-    p->filled = 0;
-    redraw(p, 0);
-    p->started = milliseconds();
+    start_phase(p, file);
 }
 
-void progress_written(TransferProgress *p, uint64_t done)
+void progress_verifying(TransferProgress *p)
 {
-    if (done < p->size) {
-        /* Only divide and redraw when a new block fills. A single SD write
-         * can cross several 10% marks on small files; show only the latest. */
-        uint64_t scaled = (uint64_t)done * BAR_WIDTH;
-        if (scaled >= (uint64_t)(p->filled + 1) * p->size) {
-            p->filled = (uint32_t)(scaled / p->size);
-            redraw(p, done);
-        }
-        return;
-    }
+    progress_write("\r\n");
+    start_phase(p, NULL);
+}
 
-    /* Unsigned subtraction handles timer wrap. Include retries and SD writes
-     * in the rate, but exclude the separate verification pass. */
-    uint32_t ms = milliseconds() - p->started;
-    p->bytes += p->size;
-    p->elapsed_ms += ms;
-    char line[96], rate[24];
-    speed(rate, sizeof(rate), p->size, (uint64_t)ms * 1000);
-    unsigned unit = p->size >= MIB ? MIB : KIB;
-    unsigned total = tenths(p->size, unit);
-    snprintf(line, sizeof(line), "\r%-12s [##########] 100%% %4u.%u %s  %12s  SHA-256...",
-             p->file, total / 10, total % 10, unit == MIB ? "MiB" : "KiB", rate);
-    progress_write(line);
+void progress_advance(TransferProgress *p, uint64_t done)
+{
+    /* Gate on both a whole percentage point and time. Never replay skipped
+     * updates, and always show the end of a phase, even for tiny files. */
+    uint64_t scaled = done * 100;
+    if (scaled < (p->percent + 1) * p->size)
+        return;
+    uint32_t now = milliseconds();
+    if (done < p->size && now - p->last_draw < REDRAW_MS)
+        return;
+    p->last_draw = now;
+    p->percent = (unsigned)(scaled / p->size);
+    uint32_t ms = now - p->started;
+    redraw(p, done, ms);
+    if (done == p->size && p->file) {
+        p->bytes += p->size;
+        p->elapsed_ms += ms;
+    }
 }
 
 void progress_summary(const TransferProgress *p)
@@ -171,7 +190,21 @@ void report_metrics(void)
                  last.overlap_packets, (unsigned)(last.overlap_hash / KIB), last.mhz ? us(last.overlap) : 0);
         progress_write(line);
     }
-    report_rate("SD writes", last.written, last.write);
+    static const char *const names[] = {"tiboot3.bin", "tispl.bin", "u-boot.img", "boot.img", "rootfs.ext4"};
+    uint64_t physical = 0;
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        const WriteStats *s = &last.files[i];
+        if (!s->calls)
+            continue;
+        physical += s->bytes;
+        char rate[24];
+        speed(rate, sizeof(rate), s->bytes, s->usec);
+        snprintf(line, sizeof(line), "-{I} SD write %s: %" PRIu64 " bytes in %" PRIu64 " us (%s),"
+                 " %u calls, max %" PRIu64 " us, %u >=10 ms\r\n",
+                 names[i], s->bytes, s->usec, rate, s->calls, s->longest, s->stalls);
+        progress_write(line);
+    }
+    report_rate("SD writes", physical, last.write);
     report_rate("SD reads", last.read_bytes, last.read);
     report_rate("Verification", last.verified, last.verify);
     report_rate("Installation", last.written, last.elapsed);
