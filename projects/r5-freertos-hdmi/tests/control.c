@@ -1,0 +1,245 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <drivers/soc.h>
+#include <drivers/sciclient.h>
+#include "boot.h"
+#include "command.h"
+#include "display.h"
+
+static void testInput(void)
+{
+    CommandLine line = {0};
+    const char *input = "help\r\n  MoNitor  \ntasks\rstatus\nclox\bcks\rretty\177\177ry\r"
+                         "retry\003\n?\nunknown\n01234567890123456789012345678901reset\nstatus\n"
+                         " ReSeT \r\nreset now\nreset\003";
+    const enum Input expected[] = {HELP,MONITOR,MONITOR,STATUS,CLOCKS,RETRY,
+                                   EMPTY,EMPTY,HELP,UNKNOWN,TOO_LONG,STATUS,RESET_BOOT,UNKNOWN,EMPTY};
+    unsigned count = 0;
+    for (; *input; ++input) {
+        enum Input event = commandInput(&line, *input);
+        if (event == IGNORE || event == ECHO || event == ERASE || event == REDRAW)
+            continue;
+        assert(count < sizeof(expected)/sizeof(*expected) && event == expected[count]);
+        ++count;
+    }
+    assert(count == sizeof(expected)/sizeof(*expected));
+}
+
+static enum Input keys(CommandLine *line, const char *s)
+{
+    enum Input event = IGNORE;
+    while (*s) {
+        event = commandInput(line,*s++);
+        assert(line->cursor <= line->used && line->used < LINE_BYTES);
+        assert(line->bytes[line->used] == '\0');
+    }
+    return event;
+}
+
+static void testEditor(void)
+{
+    CommandLine l = {0};
+    assert(keys(&l,"\033[A") == IGNORE && keys(&l,"\033[B") == IGNORE);
+    assert(keys(&l,"monitor\r") == MONITOR);
+    assert(keys(&l,"\n") == IGNORE);
+    assert(keys(&l,"  MONITOR \n") == MONITOR && l.count == 1);
+    assert(keys(&l,"status\n") == STATUS);
+    assert(keys(&l,"hep\033[D\033[A") == REDRAW && !strcmp(l.bytes,"status"));
+    assert(keys(&l,"\033OA") == REDRAW && !strcmp(l.bytes,"monitor"));
+    assert(keys(&l,"\033[A") == IGNORE);
+    assert(keys(&l,"\033[B\033[B") == REDRAW && !strcmp(l.bytes,"hep") && l.cursor == 2);
+    assert(keys(&l,"l\033[C\r") == HELP);
+    assert(keys(&l,"xclocks\033[H\033[3~\033[F\r") == CLOCKS);
+    assert(keys(&l,"sttus\033[1~\033[C\033[Ca\033[4~\r") == STATUS);
+    assert(keys(&l,"prxofile\033[H\033[C\033[C\033[C\b\r") == PROFILE);
+    assert(keys(&l,"reset\025") == REDRAW && !l.used);
+    assert(keys(&l,"mode fifo\r") == MODE_FIFO);
+    assert(keys(&l,"mode mailbox\r") == MODE_MAILBOX);
+    assert(keys(&l,"stats\r") == STATS_CMD && keys(&l,"bench\r") == BENCH_CMD);
+    assert(keys(&l,"bench cached\r") == BENCH_CMD);
+    assert(keys(&l,"render base\r") == UNKNOWN && keys(&l,"bench base\r") == UNKNOWN);
+    assert(keys(&l,"reset\033[8~\003") == EMPTY);
+    assert(keys(&l,"\033[99~\r") == EMPTY);
+    for (int i = 0; i < 12; ++i) {
+        char cmd[12];
+        snprintf(cmd,sizeof(cmd),"item%d\n",i);
+        assert(keys(&l,cmd) == UNKNOWN);
+    }
+    assert(l.count == HISTORY);
+    for (unsigned i = 0; i < HISTORY; ++i)
+        assert(keys(&l,"\033[A") == REDRAW);
+    assert(keys(&l,"\033[A") == IGNORE && !strcmp(l.bytes,"item4"));
+    assert(keys(&l,"\003") == EMPTY);
+    assert(keys(&l,"\033[A") == REDRAW && !strcmp(l.bytes,"item11"));
+}
+
+static void testBootMode(void)
+{
+    uint32_t pins = 0xa5a502c5U, next = 0;
+    assert(bootManagerPins(pins, &next));
+    assert(next == 0xa5a50245U);
+    assert(!bootManagerPins(next, &next));            /* standalone filesystem boot */
+    assert(!bootManagerPins(pins & ~(1U<<9), &next)); /* MMC0 */
+    assert(!bootManagerPins(pins ^ (1U<<3), &next));  /* different primary boot mode */
+}
+
+/* Link the actual clock sequence against the SDK's API with scripted
+ * responses. Exercise failures without needing to map any DSS registers. */
+static CSL_main_ctrl_mmr_cfg0Regs ctrl;
+static uint32_t parent[256];
+static unsigned calls, failAt, queryCall, wrongParent, locks, unlocks;
+static bool gated, stuckMux, stuckLocked, stuckOpen;
+static uint64_t pixel;
+
+void SOC_controlModuleUnlockMMR(uint32_t domain, uint32_t partition)
+{
+    assert(domain == SOC_DOMAIN_ID_MAIN && partition == 1);
+    ++unlocks;
+    if (!stuckLocked)
+        ctrl.LOCK1_KICK0 |= 1;
+}
+
+void SOC_controlModuleLockMMR(uint32_t domain, uint32_t partition)
+{
+    assert(domain == SOC_DOMAIN_ID_MAIN && partition == 1);
+    ++locks;
+    if (!stuckOpen)
+        ctrl.LOCK1_KICK0 &= ~1U;
+}
+
+static int32_t result(uint32_t timeout)
+{
+    assert(timeout && timeout != SystemP_WAIT_FOREVER);
+    return ++calls == failAt ? SystemP_FAILURE : SystemP_SUCCESS;
+}
+
+int32_t Sciclient_pmSetModuleClkParent(uint32_t dev, uint32_t clk, uint32_t value, uint32_t wait)
+{
+    assert(clk == 0 && dev < 256);
+    if (dev == 245) {
+        assert(ctrl.LOCK1_KICK0 & 1);
+        if (!stuckMux)
+            ctrl.DPI0_OUT_SEL = (ctrl.DPI0_OUT_SEL & ~3U) | value;
+    }
+    parent[dev] = value;
+    return result(wait);
+}
+
+int32_t Sciclient_pmGetModuleClkParent(uint32_t dev, uint32_t clk, uint32_t *value, uint32_t wait)
+{
+    assert(clk == 0 && dev < 256);
+    *value = wrongParent == dev ? 99 : parent[dev];
+    return result(wait);
+}
+
+int32_t Sciclient_pmSetModuleState(uint32_t dev, uint32_t state, uint32_t flags, uint32_t wait)
+{
+    assert(dev == 232 && state == TISCI_MSG_VALUE_DEVICE_SW_STATE_ON && flags);
+    return result(wait);
+}
+
+int32_t Sciclient_pmSetModuleRst(uint32_t dev, uint32_t reset, uint32_t wait)
+{
+    assert(dev == 232 && !reset);
+    return result(wait);
+}
+
+int32_t Sciclient_pmModuleClkRequest(uint32_t dev, uint32_t clk, uint32_t state,
+                                     uint32_t flags, uint32_t wait)
+{
+    assert(dev == 232 && clk == 0);
+    gated = state == TISCI_MSG_VALUE_CLOCK_SW_STATE_UNREQ;
+    assert(!gated || (flags & TISCI_MSG_FLAG_CLOCK_ALLOW_FREQ_CHANGE));
+    return result(wait);
+}
+
+int32_t Sciclient_pmQueryModuleClkFreq(uint32_t dev, uint32_t clk, uint64_t hz,
+                                      uint64_t *possible, uint32_t wait)
+{
+    assert(gated && dev == 232 && clk == 0 && hz == 148500000);
+    *possible = hz;
+    queryCall = calls+1;
+    return result(wait);
+}
+
+int32_t Sciclient_pmSetModuleClkFreq(uint32_t dev, uint32_t clk, uint64_t hz,
+                                    uint32_t flags, uint32_t wait)
+{
+    assert(gated && dev == 232 && clk == 0 && hz == 148500000);
+    assert(flags & TISCI_MSG_FLAG_CLOCK_ALLOW_FREQ_CHANGE);
+    assert(parent[240] == 1 && parent[241] == 2 && parent[245] == 2 && parent[232] == 1);
+    return result(wait);
+}
+
+int32_t Sciclient_pmGetModuleState(uint32_t dev, uint32_t *power, uint32_t *reset,
+                                  uint32_t *losses, uint32_t wait)
+{
+    assert(dev == 232);
+    *power = TISCI_MSG_VALUE_DEVICE_HW_STATE_ON;
+    *reset = *losses = 0;
+    return result(wait);
+}
+
+int32_t Sciclient_pmModuleGetClkStatus(uint32_t dev, uint32_t clk, uint32_t *ready, uint32_t wait)
+{
+    assert(dev == 232 && clk == 0);
+    *ready = TISCI_MSG_VALUE_CLOCK_HW_STATE_READY;
+    return result(wait);
+}
+
+int32_t Sciclient_pmGetModuleClkFreq(uint32_t dev, uint32_t clk, uint64_t *hz, uint32_t wait)
+{
+    assert(dev == 232 && (clk == 0 || clk == 8));
+    *hz = clk ? 200000000 : pixel;
+    return result(wait);
+}
+
+int main(void)
+{
+    testInput();
+    testEditor();
+    testBootMode();
+    ClockReport r;
+    ctrl.DPI0_OUT_SEL = 0x101; /* default DSS0 DPI1, with unrelated bits */
+    ctrl.LOCK1_KICK0 = 0x100;
+    pixel = 148500000;
+    assert(pixelClock(&r,&ctrl) && r.pixelRead && r.pixelHz == pixel && !gated);
+    assert(ctrl.DPI0_OUT_SEL == 0x102 && ctrl.LOCK1_KICK0 == 0x100);
+    assert(locks == 1 && unlocks == 1 && r.count <= MAX_CLOCK_STEPS);
+    unsigned steps = calls;
+    for (failAt = 1; failAt <= steps; ++failAt) {
+        calls = 0;
+        bool ok = pixelClock(&r,&ctrl);
+        assert(ctrl.LOCK1_KICK0 == 0x100 && locks == unlocks);
+        assert(ok == (failAt == queryCall)); /* query is advisory */
+        bool found = false;
+        for (unsigned i = 0; i < r.count; ++i)
+            if (!r.step[i].valid && r.step[i].status == SystemP_FAILURE)
+                found = true;
+        assert(found && !gated && r.pixelRead == (failAt != steps));
+    }
+    failAt = 0;
+    wrongParent = 245;
+    assert(!pixelClock(&r,&ctrl) && r.pixelRead && !(ctrl.LOCK1_KICK0 & 1));
+    wrongParent = 0;
+    ctrl.DPI0_OUT_SEL = 1;
+    stuckMux = true;
+    assert(!pixelClock(&r,&ctrl) && parent[245] == 2 && !(ctrl.LOCK1_KICK0 & 1));
+    stuckMux = false;
+    stuckLocked = true;
+    assert(!pixelClock(&r,&ctrl) && ctrl.DPI0_OUT_SEL == 1);
+    stuckLocked = false;
+    stuckOpen = true;
+    assert(!pixelClock(&r,&ctrl) && (ctrl.LOCK1_KICK0 & 1));
+    stuckOpen = false;
+    unsigned changes = locks + unlocks;
+    assert(pixelClock(&r,&ctrl) && (ctrl.LOCK1_KICK0 & 1));
+    assert(changes == locks + unlocks); /* preserve a previously unlocked partition */
+    pixel = 150000000;
+    assert(!pixelClock(&r,&ctrl) && r.pixelRead && r.pixelHz == pixel);
+    pixel = 148500000;
+    assert(pixelClock(&r,&ctrl) && r.pixelHz == pixel);
+    printf("@INFO CLI reset, boot selection, VOUT0 locking, %u clock failures and retry passed\r\n", steps);
+    return 0;
+}

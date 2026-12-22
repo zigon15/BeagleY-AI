@@ -161,7 +161,12 @@ def prepare_rtos_sdk() -> None:
     """Install the J722S MCU+ component, its build tools and the board DDR profile."""
     release = "ti-processor-sdk-rtos-j722s-evm-11_02_00_10"
     component = Path(release) / "mcu_plus_sdk_j722s_11_02_00_18"
+    assets = [Path(release) / "SRVDEPS/include/stb/stb_truetype.h",
+              Path(release) / "psdk_rtos/docs/user_guide/_static/fonts/Lato-Regular.ttf"]
+    missing = [path for path in assets if not (SDK_DIR / path).is_file()]
     if not (SDK_DIR / component / "imports.mak").is_file():
+        missing.append(component)
+    if missing:
         archive = SDK_DIR / f"{release}.tar.gz"
         download_verified(
             archive,
@@ -170,9 +175,10 @@ def prepare_rtos_sdk() -> None:
             "9d1a3a9836bc3872322cfc3083fce512f53ba149d5275eabeca89371ef827535",
         )
         with TemporaryDirectory(dir=SDK_DIR) as temp:
-            subprocess.run(["tar", "-xzf", archive, "-C", temp, component], check=True)
-            (SDK_DIR / release).mkdir(exist_ok=True)
-            (Path(temp) / component).rename(SDK_DIR / component)
+            subprocess.run(["tar", "-xzf", archive, "-C", temp, *missing], check=True)
+            for path in missing:
+                (SDK_DIR / path).parent.mkdir(parents=True, exist_ok=True)
+                (Path(temp) / path).rename(SDK_DIR / path)
 
     tools = [
         ("MD-ayxs93eZNN/4.0.4.LTS", "ti_cgt_armllvm_4.0.4.LTS_linux-x64_installer.bin",
@@ -255,7 +261,7 @@ def main() -> None:
                                value=prepare_kernel_build_tools),
             questionary.Choice("Cache WKUP network updater host tools (Debian/Ubuntu)",
                                value=prepare_updater_tools),
-            questionary.Choice("Prepare standalone R5 SDK (netboot and FreeRTOS + DSP)", value=prepare_rtos_sdk),
+            questionary.Choice("Prepare standalone R5 SDK (netboot and FreeRTOS projects)", value=prepare_rtos_sdk),
         ],
     ).unsafe_ask()
     if extract_and_install_sdk in stages and download_and_verify_sdk not in stages:

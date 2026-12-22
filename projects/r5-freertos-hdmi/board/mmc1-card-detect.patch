@@ -1,0 +1,35 @@
+--- mmcsd_v0.c
++++ mmcsd_v0.c
+@@ -1097,3 +1097,8 @@
++        /* The ROM has already read this card. BeagleY-AI needs the SDHCI
++         * card-detect test bits restored after reset (ti,fails-without-test-cd). */
++        CSL_REG8_FINS(&pReg->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_CD_TEST_LEVEL, 1U);
++        CSL_REG8_FINS(&pReg->HOST_CONTROL1, MMC_CTLCFG_HOST_CONTROL1_CD_SIG_SEL, 1U);
++
+         /* Wait for card detect */
+         status = MMCSD_halIsCardInserted(attrs->ctrlBaseAddr);
+     }
+@@ -1711,3 +1716,4 @@
+-                if((SystemP_SUCCESS == status) && (isRetuneNeeded == TRUE))
++                /* Retuning uses emmcData, which is NULL for SD. */
++                if(status == SystemP_SUCCESS && isRetuneNeeded && obj->cardType == MMCSD_CARD_TYPE_EMMC)
+                 {
+                     status = MMCSD_retune(handle);
+@@ -1889,3 +1895,3 @@
+-                SemaphoreP_post(&obj->cmdMutex);
+-
+             }
++            /* A failed SD transfer must also release the locks for recovery. */
++            SemaphoreP_post(&obj->cmdMutex);
+@@ -1914,4 +1920,4 @@
+-                SemaphoreP_post(&obj->xferMutex);
+             }
++            SemaphoreP_post(&obj->xferMutex);
+         }
+         else
+@@ -1959,4 +1965,4 @@
+-                SemaphoreP_post(&obj->cmdMutex);
+             }
++            SemaphoreP_post(&obj->cmdMutex);
+         }
+     }

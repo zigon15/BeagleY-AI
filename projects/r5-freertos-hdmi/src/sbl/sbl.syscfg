@@ -1,0 +1,24 @@
+// MAIN_UART0 on the BeagleY-AI 3-pin JST debug connector.
+debug_log.uartLog.$name = "CONFIG_CONSOLE_UART";
+debug_log.uartLog.useWakeupDomainPeripherals = false;
+debug_log.uartLog.useMcuDomainPeripherals = false;
+debug_log.uartLog.UART.$assign = "USART0";
+debug_log.uartLog.UART.RXD.$assign = "UART0_RXD";
+debug_log.uartLog.UART.TXD.$assign = "UART0_TXD";
+
+// BeagleY-AI: Kingston 4 GiB LPDDR4, not the EVM memory configuration.
+ddr1.ddrConfigIncludeFileName = "../board-ddr.h";
+ddr1.sdramIdx = 16;
+ddr1.eccEnableFlag = false;
+
+// Use the SDK's standard 3.3 V SD mode.
+const gpio = scripting.addModule("/drivers/gpio/gpio", {}, false);
+for (const [name, pin] of [["SD_IO_3V3", "MMC1_SDWP"], ["SD_POWER", "USB0_DRVVBUS"]]) {
+    const output = gpio.addInstance();
+    output.$name = name;
+    output.useMcuDomainPeripherals = false;
+    output.pinDir = "OUTPUT";
+    output.defaultValue = "1";
+    output.GPIO.$assign = "GPIO1";
+    output.GPIO.gpioPin.$assign = pin;
+}
