@@ -152,10 +152,15 @@ def _make_fat(path, files):
             raise ValueError(f"FAT32 readback failed: {name}")
 
 
-def _convert(source, disk, boot_start, root, stage, metadata):
+def _convert(source, disk, boot_start, root, stage, metadata, standalone):
     files, paths = _boot_files(source, boot_start)
-    loaders = _split_boot(files, paths, root is not None)
-    _make_fat(stage / "boot.img", files)
+    if standalone:
+        if set(paths) != {"tiboot3.bin"} or not files[paths["tiboot3.bin"]]:
+            raise ValueError("Standalone firmware requires only tiboot3.bin on the FAT partition")
+        loaders = {"tiboot3.bin": files[paths["tiboot3.bin"]]}
+    else:
+        loaders = _split_boot(files, paths, root is not None)
+        _make_fat(stage / "boot.img", files)
     for name, data in loaders.items():
         (stage / name).write_bytes(data)
     if root:
@@ -187,12 +192,18 @@ def prepare(name, source):
         digest = hashlib.file_digest(disk, "sha256").hexdigest()
         deploy.verify_checksum(info, source, digest)
         start, root = _partitions(disk)
-        kind = "Linux" if root else "RTOS"
+        # A missing RTOS app must never silently become a loader-only install.
+        standalone = "Netboot payload: tiboot3.bin only" in info.splitlines()
+        if standalone and root:
+            raise ValueError("Standalone firmware cannot contain a Linux root partition")
+        kind = "Firmware" if standalone else "Linux" if root else "RTOS"
         geometry = hashlib.sha256((deploy.HERE / "layout.env").read_bytes()).hexdigest()
         metadata = (f"{deploy.LAYOUT_TAG}\n{deploy.SOURCE_TAG}{digest}\n"
                     f"Converter version: {CONVERTER_VERSION}\nLayout SHA-256: {geometry}\n"
                     f"Image type: {kind}\n")
         expected = set(deploy.LIMITS) if root else {"tiboot3.bin", "boot.img"}
+        if standalone:
+            expected = {"tiboot3.bin"}
         try:
             if ((folder / "build-info.txt").read_text().startswith(metadata) and
                     {p.name for p in folder.iterdir()} == expected | {"build-info.txt"}):
@@ -206,7 +217,7 @@ def prepare(name, source):
         with tempfile.TemporaryDirectory(dir=build, prefix=".convert.") as work:
             stage = Path(work) / "deploy"
             stage.mkdir()
-            _convert(source, disk, start, root, stage, metadata)
+            _convert(source, disk, start, root, stage, metadata, standalone)
             snapshot = deploy.read_bundle(name, stage)
             old = Path(work) / "previous"
             try:

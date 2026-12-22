@@ -131,6 +131,28 @@ class ImageTests(unittest.TestCase):
         self.sd.unlink()
         self.assertNotIn("sample", deploy.bundles(self.root))
 
+    def test_single_file_firmware_requires_explicit_marker_and_exact_contents(self):
+        self.make_sd()
+        marker = "Netboot payload: tiboot3.bin only\n"
+        self.info.write_text(self.info.read_text() + marker)
+        with self.assertRaisesRegex(ValueError, "only tiboot3.bin"):
+            self.prepare()
+        fat("mdel", self.fat, "::app", "::assets/Extra File.txt")
+        fat("mrd", self.fat, "::assets")
+        self.sign()
+        with self.assertRaisesRegex(ValueError, "Unsupported SD image"):
+            self.prepare()
+        self.info.write_text(self.info.read_text() + marker)
+        desc, parts = self.prepare()
+        self.assertEqual(parts, (LOADER, b"", b"", b"", b""))
+        self.assertFalse((self.cache / "boot.img").exists())
+        with patch.object(image, "_tool", side_effect=AssertionError("unnecessary repack")):
+            self.assertEqual(self.prepare(), (desc, parts))
+        self.make_sd(linux=True)
+        self.info.write_text(self.info.read_text() + marker)
+        with self.assertRaisesRegex(ValueError, "Linux root"):
+            self.prepare()
+
     def test_linux_preserves_raw_and_ext4_and_only_edits_deployment_config(self):
         self.make_sd(linux=True)
         fat("mcopy", self.fat, "-", "::uEnv.txt", data=b"custom=on\nuenvcmd=old\n")
