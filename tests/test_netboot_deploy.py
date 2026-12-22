@@ -82,6 +82,9 @@ void report_lease(uint32_t ip) {}
 uint32_t now;
 uint32_t milliseconds(void) { return now++; }
 uint64_t microseconds(void) { return (uint64_t)now * 1000U; }
+uint32_t ticks;
+uint32_t profile_clock_mhz(void) { return 800; }
+uint32_t cycle_count(void) { return ticks += 800; }
 unsigned bad_ram;
 void sram_sync(void *p, uint32_t n) { if (bad_ram) ((uint8_t *)p)[n-1] ^= 1; }
 bool ethernet_open(uint8_t mac[6]) { memcpy(mac,"\2\3\4\5\6\10",6); return true; }
@@ -108,6 +111,7 @@ unsigned ethernet_receive(const uint8_t **p) {
     return wire(frame + RX_PAD,0);
 }
 bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
+bool ethernet_request(const uint8_t *p, unsigned n) { return wire((void *)p,n); }
 #include "network.c"
 /* Exercise the production receiver on a specific chunk after DHCP and
  * manifest validation, without simulating millions of earlier packets. */
@@ -123,7 +127,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         cls.lib.fetch_tail.restype = ct.c_bool
         cls.lib.transfer_buffer.restype = ct.c_void_p
         cls.lib.card_write_allowed.argtypes = (ct.c_uint32, ct.c_uint32)
-        for name in ("network_update", "network_benchmark", "test_transfer_buffers", "boot_verified",
+        for name in ("network_update", "network_benchmark", "network_benchmark_plain", "test_transfer_buffers", "boot_verified",
                      "restore_local", "layout_ok", "cached", "card_write_allowed"):
             getattr(cls.lib, name).restype = ct.c_bool
         cls.key = deploy.read_key(BUILD / "work/netboot.key")
@@ -550,7 +554,8 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.polls.value = 256  # enough DMA time to receive and hash an entire following buffer
         self.force = True
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
-        for self.window, self.payload in [(8, 1024), (16, 1280), (32, 1024), (64, 1280), (128, 1024)]:
+        for self.window, self.payload in [(8, 1024), (16, 1280), (32, 1024), (64, 1280),
+                                         (64, 1344), (128, 1024)]:
             with self.subTest(packets=self.window, payload=self.payload):
                 self.peak = 0
                 self.requests.clear()
@@ -561,7 +566,9 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
                 self.assertFalse(self.drop_positions)
                 self.assertIn(f"{self.window} x {self.payload}", self.console)
                 self.assertIn("duplicates 1", self.console)
-                self.assertLessEqual(self.peak, 17)
+                self.assertLessEqual(self.peak, 25)
+                if self.window >= 32:
+                    self.assertEqual(self.requests[1], (1, 0, (1 << 24) - 1))
                 if self.window == 128:
                     self.assertIn((1, 0, (1 << 31) | 2), self.requests)
                     self.assertIn((1, 96 * self.payload, 1 << 31), self.requests)
@@ -571,7 +578,8 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
 
     def test_malformed_negotiation_and_authenticated_partial_replies(self):
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
-        for flags in (12 << 8, 129 << 8, 128 << 8 | 2, 16 << 8 | deploy.BENCHMARK, 0xffffffff, 0, 1):
+        for flags in (12 << 8, 129 << 8, 128 << 8 | 2, 128 << 8 | 8, 64 << 8 | 10,
+                      16 << 8 | deploy.BENCHMARK, 0xffffffff, 0, 1):
             self.invalid_flags = flags
             self.assertFalse(self.network())
             self.assertEqual(self.writes, [])
@@ -687,6 +695,31 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertIsNone(self.error)
         self.assertEqual(self.requests[-1][0], deploy.FAILED)
         self.assertIn("digest mismatches 2", self.console)
+        self.assertEqual(self.writes, [])
+
+    def test_rx_profiling_wrap_and_plain_comparison(self):
+        self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
+        self.payload = 1344
+        ticks = ct.c_uint32.in_dll(self.lib, "ticks")
+        ticks.value = 0xfffff000
+        self.drop_positions = {1344}
+        self.assertTrue(self.lib.network_benchmark())
+        self.assertIsNone(self.error)
+        self.assertIn("64 x 1344", self.console)
+        self.assertRegex(self.console, r"empty polls [1-9]\d*")
+        self.assertIn("TX DMA wait", self.console)
+        self.assertIn("RX wall", self.console)
+        self.assertIn("remaining (control and profiling)", self.console)
+        self.assertTrue(self.console.endswith("-COMPLETE\r\n\r\n"))
+        self.assertLess(ticks.value, 100000000)
+        self.uart.clear()
+        before = ticks.value
+        self.assertTrue(self.lib.network_benchmark_plain())
+        self.assertIsNone(self.error)
+        self.assertEqual(before, ticks.value)
+        self.assertIn("Cycle profiling off", self.console)
+        self.assertNotIn("empty polls", self.console)
+        self.assertIn("Authenticated RX", self.console)
         self.assertEqual(self.writes, [])
 
     def test_pipelined_install_and_readback_all_slots(self):

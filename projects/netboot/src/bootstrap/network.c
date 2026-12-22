@@ -7,8 +7,9 @@
 
 enum { IP = 14, UDP = 34, DATA = 42, CLIENT = 49170, BLOCK = 1024 };
 enum { MANIFEST = 0, DONE = SLOTS + 1, FAILED, BENCH_DONE };
-enum { LARGE_BLOCK = 2, BENCHMARK = 4, CREDIT = 16 };
+enum { LARGE_BLOCK = 2, BENCHMARK = 4, MAX_BLOCK = 8, PLAIN_RX = 16, CREDIT = 24 };
 _Static_assert(CREDIT + 1 < RX_COUNT, "allow for a borrowed frame and background traffic");
+_Static_assert(CREDIT < 32, "single request mask");
 static uint8_t tx[FRAME_SIZE] __attribute__((aligned(128)));
 static const uint8_t *rx;
 static uint8_t mac[6], server_mac[6];
@@ -90,7 +91,7 @@ static uint16_t udp_checksum(const uint8_t *frame, unsigned len)
     return checksum(frame + IP + 12, 8 + len, 17 + len);
 }
 
-static bool send_udp(unsigned bytes, bool dhcp)
+static bool send_udp(unsigned bytes, bool dhcp, bool async)
 {
     ipv4(dhcp ? broadcast : server_mac, dhcp ? UINT32_MAX : SERVER_IP, 17, bytes + 8);
     put16(tx + UDP, dhcp ? 68 : CLIENT);
@@ -99,7 +100,7 @@ static bool send_udp(unsigned bytes, bool dhcp)
     put16(tx + UDP + 6, 0);
     uint16_t sum = udp_checksum(tx, bytes + 8);
     put16(tx + UDP + 6, sum ? sum : 0xffff);
-    return ethernet_send(tx, bytes + DATA);
+    return async ? ethernet_request(tx, bytes + DATA) : ethernet_send(tx, bytes + DATA);
 }
 
 static bool arp(uint32_t ip, const uint8_t *dest, bool reply)
@@ -120,9 +121,8 @@ static bool arp(uint32_t ip, const uint8_t *dest, bool reply)
 }
 
 /* Consume auxiliary traffic while waiting for the requested UDP service. */
-static unsigned receive(bool dhcp)
+static unsigned parse_frame(bool dhcp, unsigned n)
 {
-    unsigned n = ethernet_receive(&rx);
     if (n < DATA || (memcmp(rx, mac, 6) && memcmp(rx, broadcast, 6)))
         return 0;
     const uint8_t *h = rx + IP;
@@ -157,6 +157,11 @@ static unsigned receive(bool dhcp)
     return len - 8;
 }
 
+static unsigned receive(bool dhcp)
+{
+    return parse_frame(dhcp, ethernet_receive(&rx));
+}
+
 /* A Linux readback can outlast the host's ARP probes. Keep answering
  * while no data is in flight, without consuming a requested data frame. */
 void network_service(void)
@@ -185,7 +190,7 @@ static bool dhcp_request(uint32_t offered, uint32_t server)
         put32(d + 263, server);
     }
     d[offered ? 267 : 255] = 255;
-    return send_udp(300, true);
+    return send_udp(300, true, false);
 }
 
 static bool lease(void)
@@ -280,7 +285,7 @@ static void prepare_keys(void)
 
 static void sign_packet(const uint8_t *data, unsigned length, uint8_t tag[32])
 {
-    uint64_t t = microseconds();
+    uint32_t t = stamp();
     mbedtls_sha256_context ctx;
     mbedtls_sha256_clone(&ctx, &inner_key);
     mbedtls_sha256_update_ret(&ctx, data, length);
@@ -288,7 +293,7 @@ static void sign_packet(const uint8_t *data, unsigned length, uint8_t tag[32])
     mbedtls_sha256_clone(&ctx, &outer_key);
     mbedtls_sha256_update_ret(&ctx, tag, 32);
     mbedtls_sha256_finish_ret(&ctx, tag);
-    perf.hmac += microseconds() - t;
+    charge(&perf.hmac, t);
 }
 
 void hash_benchmark(bool hmac)
@@ -304,7 +309,10 @@ void hash_benchmark(bool hmac)
             mbedtls_sha256_ret(data, BLOCK, tag, 0);
         data[0] = tag[0];
     }
-    report_rate(hmac ? "HMAC-SHA256" : "SHA-256", 1024 * BLOCK, microseconds() - start);
+    uint64_t elapsed = microseconds() - start;
+    progress_write("@INFO Hash benchmark (1024 x 1 KiB):\r\n");
+    report_rate(hmac ? "HMAC-SHA256" : "SHA-256", 1024 * BLOCK, elapsed);
+    progress_write("-COMPLETE\r\n\r\n");
 }
 
 typedef struct __attribute__((packed)) {
@@ -315,11 +323,12 @@ typedef struct __attribute__((packed)) {
     uint32_t mask;
 } Header;
 _Static_assert(sizeof(Header) == 56 && TRANSFER_CAPACITY == 128 * BLOCK &&
-               RX_PAD + DATA + sizeof(Header) + 1280 + 64 <= FRAME_SIZE &&
+               RX_PAD + DATA + sizeof(Header) + 1344 + 64 <= FRAME_SIZE &&
+               DATA - IP + sizeof(Header) + 1344 + 64 <= 1500 &&
                (RX_PAD + DATA + sizeof(Header)) % 8 == 0,
                "UDP range format");
 
-/* Both negotiated strides and the padded payload start are 8-byte aligned.
+/* All negotiated strides and the padded payload start are 8-byte aligned.
  * Keep the bulk loop inline: the size-optimized TI runtime copies one byte
  * per iteration even for __aeabi_memcpy8. Only a final tail can be short. */
 static void copy_payload(uint8_t *restrict dest, const uint8_t *restrict src, unsigned n)
@@ -347,7 +356,14 @@ static bool request(unsigned op, uint64_t offset, unsigned mask)
         memcpy(h.id, target.id, 32);
     memcpy(tx + DATA, &h, sizeof(h));
     sign_packet(tx + DATA, sizeof(h), tx + DATA + sizeof(h));
-    return send_udp(sizeof(h) + 32, false);
+    bool data = op >= 1 && op <= SLOTS;
+    uint32_t t = stamp();
+    bool sent = send_udp(sizeof(h) + 32, false, data);
+    if (data) {
+        charge(&perf.tx, t);
+        ++perf.requests;
+    }
+    return sent;
 }
 
 static bool authenticated(const uint8_t *body, unsigned bytes)
@@ -363,10 +379,17 @@ static bool authenticated(const uint8_t *body, unsigned bytes)
 
 static unsigned reply(unsigned op, Header *h)
 {
-    uint64_t t = microseconds();
-    unsigned len = receive(false);
-    if (len)
-        perf.udp += microseconds() - t;
+    uint32_t t = stamp();
+    unsigned n = ethernet_receive(&rx);
+    if (!n) {
+        if (perf.mhz) {
+            charge(&perf.idle, t);
+            ++perf.empty_polls;
+        }
+        return 0;
+    }
+    unsigned len = parse_frame(false, n);
+    charge(&perf.udp, t);
     if (len < sizeof(*h))
         return 0;
     const uint8_t *body = rx + DATA;
@@ -456,9 +479,9 @@ static void poll_packet(void)
     } else if (h.mask || n != size) {
         return;
     }
-    uint64_t t = microseconds();
+    uint32_t t = stamp();
     copy_payload(window.dest + pos, data, size);
-    perf.copy += microseconds() - t;
+    charge(&perf.copy, t);
     ++perf.packets;
     window.need[index / 32] &= ~bit;
     --window.outstanding;
@@ -486,9 +509,9 @@ static uint32_t hash_prefix(uint32_t limit)
     uint32_t count = ready - window.hashed;
     if (count > limit)
         count = limit;
-    uint64_t t = microseconds();
+    uint32_t t = stamp();
     mbedtls_sha256_update_ret(&window.hash, window.dest + window.hashed, count);
-    perf.hash += microseconds() - t;
+    charge(&perf.hash, t);
     window.hashed += count;
     return count;
 }
@@ -510,12 +533,14 @@ static bool fill_window(void)
     unsigned retry = 0;
     uint32_t retry_start = 0;
     while (window.outstanding && !window.failed) {
-        uint64_t start = microseconds();
-        uint64_t busy = perf.udp + perf.hmac + perf.copy;
         poll_packet();
-        perf.wait += (microseconds() - start) - (perf.udp + perf.hmac + perf.copy - busy);
+        uint32_t t = stamp();
+        uint64_t hashed = perf.hash;
         hash_prefix(payload);
-        if (!window.outstanding || milliseconds() - window.last < (40U << retry))
+        bool expired = window.outstanding && milliseconds() - window.last >= (40U << retry);
+        if (perf.mhz)
+            perf.loop += (uint32_t)(cycle_count() - t) - (perf.hash - hashed);
+        if (!expired)
             continue;
         if (retry == 4) {
             perf.retry += (milliseconds() - retry_start) * 1000U;
@@ -551,7 +576,9 @@ static bool fetch(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
             return false;
         uint8_t digest[32];
         hash_prefix(bytes);
+        uint32_t t = stamp();
         mbedtls_sha256_finish_ret(&window.hash, digest);
+        charge(&perf.hash, t);
         if (window.hashed == bytes && !memcmp(digest, window.digest, sizeof(digest))) {
             ++perf.chunks;
             break;
@@ -593,7 +620,8 @@ static bool receive_sample(void)
             return false;
         index ^= 1;
     }
-    report_rate("Authenticated RX", file_size, microseconds() - start);
+    perf.rx_usec = microseconds() - start;
+    perf.rx_bytes = file_size;
     return true;
 }
 
@@ -603,10 +631,11 @@ static bool fetch_artifact(unsigned slot, uint64_t offset, uint8_t *dest, uint32
     return fetch(slot, offset, dest, bytes);
 }
 
-static bool download(bool benchmark)
+static bool download(bool benchmark, bool profile)
 {
     const uint32_t capacity = TRANSFER_CAPACITY / BLOCK;
-    uint32_t offer = (capacity << 8) | (benchmark ? BENCHMARK : 0);
+    uint32_t mode = benchmark ? BENCHMARK | (profile ? 0 : PLAIN_RX) : 0;
+    uint32_t offer = (capacity << 8) | mode;
     memset(&target, 0, sizeof(target));
     for (unsigned retry = 0; retry < 4; ++retry) {
         if (!request(MANIFEST, 0, offer))
@@ -620,15 +649,18 @@ static bool download(bool benchmark)
             if (memcmp(h.id, target.id, 32))
                 return false;
             unsigned packets = (h.mask >> 8) & 255U;
-            payload = h.mask & LARGE_BLOCK ? 1280U : BLOCK;
-            if ((h.mask & ~0xff03U) != (offer & BENCHMARK) ||
+            payload = h.mask & MAX_BLOCK ? 1344U : h.mask & LARGE_BLOCK ? 1280U : BLOCK;
+            if ((h.mask & ~(0xff01U | LARGE_BLOCK | MAX_BLOCK)) != mode ||
+                (h.mask & (MAX_BLOCK | LARGE_BLOCK)) == (MAX_BLOCK | LARGE_BLOCK) ||
                 packets < 8 || packets > 128 || (packets & (packets - 1)) ||
                 packets * payload > TRANSFER_CAPACITY)
                 return false;
             chunk = packets * payload;
-            report_geometry(packets, payload);
+            report_geometry(packets, payload, CREDIT);
             TransferProgress progress = {.chunk = chunk};
             memset(&perf, 0, sizeof(perf));
+            if (profile)
+                perf.mhz = profile_clock_mhz();
             memset(&window, 0, sizeof(window));
             uint64_t begin = microseconds();
             online = true;
@@ -656,7 +688,7 @@ static bool download(bool benchmark)
     return false;
 }
 
-static bool run_network(bool benchmark)
+static bool run_network(bool benchmark, bool profile)
 {
     bool result = false;
     prepare_keys();
@@ -671,7 +703,7 @@ static bool run_network(bool benchmark)
         } else {
             report_lease(address);
             if (resolve())
-                result = download(benchmark);
+                result = download(benchmark, profile);
             else
                 update_log("ARP timeout");
         }
@@ -680,5 +712,6 @@ static bool run_network(bool benchmark)
     return result;
 }
 
-bool network_update(void) { return run_network(false); }
-bool network_benchmark(void) { return run_network(true); }
+bool network_update(void) { return run_network(false, true); }
+bool network_benchmark(void) { return run_network(true, true); }
+bool network_benchmark_plain(void) { return run_network(true, false); }

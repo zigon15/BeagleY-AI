@@ -11,19 +11,37 @@ typedef struct {
     uint32_t started, filled;
 } TransferProgress;
 
-/* Stage timings overlap during DMA. The wall clock is the installation time. */
+/* Short intervals are accumulated in CPU cycles, converted once at reporting.
+ * SD I/O, retry and wall times use the independent 64-bit microsecond clock. */
 typedef struct {
-    uint64_t wait, udp, hmac, copy, hash, write, read, verify, retry, elapsed, overlap;
+    uint64_t idle, udp, hmac, copy, hash, tx, tx_wait, loop, overlap;
+    uint64_t empty_polls, requests, rx_bytes, rx_usec;
+    uint32_t mhz;
+    uint64_t write, read, verify, retry, elapsed;
     uint32_t packets, duplicates, rejected, retries, missing, overlap_packets;
     uint64_t verified, written, read_bytes, overlap_hash;
     uint32_t chunks, bad_chunks;
 } Metrics;
 
 extern Metrics perf;
+uint32_t profile_clock_mhz(void);
+uint32_t cycle_count(void);
+
+static inline uint32_t stamp(void)
+{
+    return perf.mhz ? cycle_count() : 0;
+}
+
+/* Each individual interval is much shorter than a 32-bit counter wrap. */
+static inline void charge(uint64_t *total, uint32_t start)
+{
+    if (perf.mhz)
+        *total += (uint32_t)(cycle_count() - start);
+}
 void save_metrics(void);
 void report_metrics(void);
 void report_rate(const char *label, uint64_t bytes, uint64_t usec);
-void report_geometry(unsigned packets, unsigned block);
+void report_geometry(unsigned packets, unsigned block, unsigned credit);
 
 void progress_begin(TransferProgress *p, const char *project, const char *file, uint64_t size);
 void progress_written(TransferProgress *p, uint64_t done);

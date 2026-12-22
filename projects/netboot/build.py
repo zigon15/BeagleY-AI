@@ -25,12 +25,13 @@ Boot Manager: press a key within 3s or let the automatic network update start.
   r (or a)      Restart Boot Manager.
   d             Read-only performance diagnostics and SD mode selection.
 Diagnostics: 1 authenticated RX, 2 SHA-256, 3 HMAC, 4 SD read sweep,
-5 last timings, s retest SRAM, p PIO/ADMA2, h toggle 25 MHz/auto, m return.
+5 last timings, 6 authenticated RX without cycle profiling, s retest SRAM,
+p PIO/ADMA2, h toggle 25 MHz/auto, m return.
 Every Boot Manager start validates two fixed 128 KiB MCU SRAM buffers.
 An SRAM test failure halts the manager before any SD writes.
 MMC1 tries SDR104 (200 MHz), SDR50 (100 MHz), 50 MHz and 25 MHz.
 Reads are checked against a 25 MHz baseline before enabling writes.
-Use ./netboot.py base-linux --stats with 1 to measure RX.
+Use ./netboot.py base-linux --stats with 1 and 6 to compare RX rates.
 Protocol v4 uses 64-bit byte offsets and sizes for all artifacts. Each
 chunk is authenticated before writing and the whole file on readback.
 Older cards require a one-time reflash with the new Boot Manager.

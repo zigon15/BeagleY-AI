@@ -1,5 +1,6 @@
 """Exercise the UDP server without binding a socket or needing a paired card."""
 
+import errno
 import hashlib
 import hmac
 import io
@@ -28,15 +29,27 @@ class ServerTests(unittest.TestCase):
         body = deploy.HEADER.pack(magic, session, op, build, offset, mask)
         return body + hmac.digest(self.key, body, "sha256")
 
-    def serve(self, requests, *, pace_us=0, **options):
+    def serve(self, requests, *, pace_us=0, batch=True, segment_error=None, **options):
         stream = io.StringIO()
         server = deploy.Responder(self.key, self.desc, self.parts, True, **options)
         with patch.object(deploy.socket, "socket") as socket, redirect_stdout(stream):
             sock = socket.return_value.__enter__.return_value
             sock.recvfrom.side_effect = [(q, self.peer) for q in requests] + [KeyboardInterrupt()]
+            def segment(packets, ancillary, flags, peer):
+                if segment_error:
+                    raise segment_error
+                self.assertEqual(ancillary, [(deploy.socket.IPPROTO_UDP, 103, struct.pack("=H", len(packets[0])))])
+                self.assertEqual(flags, 0)
+                self.assertTrue(1 < len(packets) <= 32)
+                self.assertEqual(len(set(map(len, packets))), 1)
+                for packet in packets:
+                    sock.sendto(packet, peer)
+                return sum(map(len, packets))
+            sock.sendmsg.side_effect = segment
             with self.assertRaises(KeyboardInterrupt):
                 deploy.serve("example", lambda: server, ipaddress.ip_network("192.168.68.0/24"),
-                             pace_us=pace_us, stats=True)
+                             pace_us=pace_us, stats=True, batch=batch)
+            self.sendmsg_calls = sock.sendmsg.call_count
         packets = []
         for call in sock.sendto.call_args_list:
             packet, peer = call.args
@@ -58,6 +71,27 @@ class ServerTests(unittest.TestCase):
                 payload = packet[deploy.HEADER.size:-32]
             packets.append((header, payload))
         return packets, stream.getvalue()
+
+    def test_udp_segmentation_preserves_proofs_gaps_and_short_tail(self):
+        block = 1344
+        requests = [self.request(0, 128 << 8), self.request(1, (1 << 24) - 1),
+                    self.request(1, 0x1ff, 24 * block), self.request(1, 0b10101),
+                    self.request(deploy.DONE)]
+        expected, _ = self.serve(requests, batch=False, block_size=block)
+        self.assertEqual(self.sendmsg_calls, 0)
+        self.assertEqual(b"".join(data for _, data in expected[1:34]), self.data)
+        packets, text = self.serve(requests, block_size=block)
+        self.assertEqual(packets, expected)
+        self.assertIn("64 x 1344", text)
+        self.assertIn("33 packets in 3 batches", text)
+        packets, text = self.serve(requests, block_size=block,
+                                   segment_error=OSError(errno.EOPNOTSUPP, "unsupported"))
+        self.assertEqual(self.sendmsg_calls, 1)
+        self.assertEqual(packets, expected)
+        self.assertIn("segmentation unavailable", text)
+        packets, _ = self.serve(requests, block_size=block, pace_us=1)
+        self.assertEqual(packets, expected)
+        self.assertEqual(self.sendmsg_calls, 0)
 
     def test_reload_pins_manifest_retries_and_data_to_each_session(self):
         old = deploy.Responder(self.key, self.desc, self.parts, False)
@@ -199,17 +233,19 @@ class ServerTests(unittest.TestCase):
         self.assertIn("installation failed", text)
 
     def test_receive_only_runs_and_cache_hit(self):
-        requests = []
-        for session in range(1, 4):
-            requests += [self.request(0, 128 << 8 | deploy.BENCHMARK, session=session),
+        requests = [self.request(0, 128 << 8 | deploy.PLAIN_RX)]  # invalid without BENCHMARK
+        for session in range(1, 7):
+            mode = deploy.BENCHMARK | (deploy.PLAIN_RX if session % 2 else 0)
+            requests += [self.request(0, 128 << 8 | mode, session=session),
                          self.request(1, 1 << 31, session=session),
                          self.request(deploy.DONE, session=session),
                          self.request(deploy.BENCH_DONE, session=session)]
         requests += [self.request(0, 16 << 8), self.request(deploy.DONE)]
         packets, text = self.serve(requests, window=128, block_size=1280)
-        self.assertEqual(len(packets), 11)
+        self.assertEqual(len(packets), 20)
         self.assertIn("64 x 1280", text)
-        self.assertEqual(text.count("Benchmark complete"), 3)
+        self.assertEqual(text.count("Benchmark complete (plain RX)"), 3)
+        self.assertEqual(text.count("Benchmark complete (profiled RX)"), 3)
         self.assertNotIn("Installation confirmed", text)
-        self.assertIn("Last 3 runs: median", text)
+        self.assertEqual(text.count("Last 3 runs: median"), 2)
         self.assertIn("cached build matches", text)

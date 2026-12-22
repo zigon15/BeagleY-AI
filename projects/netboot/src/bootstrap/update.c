@@ -185,9 +185,9 @@ static HashWork pending;
 
 static void hash_bytes(mbedtls_sha256_context *hash, const uint8_t *data, uint32_t count)
 {
-    uint64_t start = microseconds();
+    uint32_t start = stamp();
     mbedtls_sha256_update_ret(hash, data, count);
-    perf.hash += microseconds() - start;
+    charge(&perf.hash, start);
 }
 
 /* Bound each polling slice to one frame and one KiB of SHA. */
@@ -195,7 +195,7 @@ void netboot_sd_poll(void)
 {
     if (!pending.next && pending.done == pending.limit)
         return;
-    uint64_t start = microseconds();
+    uint32_t start = stamp();
     uint32_t packets = perf.packets;
     uint64_t hashed = perf.overlap_hash;
     if (pending.next)
@@ -210,7 +210,7 @@ void netboot_sd_poll(void)
     } else if (packets == perf.packets && hashed == perf.overlap_hash) {
         return; /* An idle poll is not useful work hidden by DMA. */
     }
-    perf.overlap += microseconds() - start;
+    charge(&perf.overlap, start);
 }
 
 static void finish_hash(void)

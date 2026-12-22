@@ -1,5 +1,6 @@
 """Wire format, bootstrap provisioning and deployment service for WKUP R5F."""
 
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -47,9 +48,11 @@ BLOCK = 1024
 DONE, FAILED, BENCH_DONE = 6, 7, 8
 WINDOWS = (8, 16, 32, 64, 128)
 DEFAULT_WINDOW = max(WINDOWS)
-PAYLOADS = (1024, 1280)
+PAYLOADS = (1024, 1280, 1344)
 LARGE_BLOCK = 2
 BENCHMARK = 4
+MAX_BLOCK = 8
+PLAIN_RX = 16
 
 
 def read_key(path):
@@ -294,14 +297,17 @@ class Responder:
             return None
         if op == 0:
             capacity = (mask >> 8) & 255  # KiB per receive buffer
-            if offset or any(build) or mask & ~0xff04 or capacity not in WINDOWS:
+            if (offset or any(build) or mask & ~(0xff00 | BENCHMARK | PLAIN_RX) or capacity not in WINDOWS
+                    or (mask & PLAIN_RX and not mask & BENCHMARK)):
                 return None
             window = min(self.window, capacity if self.block_size == BLOCK else capacity // 2)
             if window not in WINDOWS:
                 return None
-            flags = self.force | (window << 8) | (mask & BENCHMARK)
+            flags = self.force | (window << 8) | (mask & (BENCHMARK | PLAIN_RX))
             if self.block_size == 1280:
                 flags |= LARGE_BLOCK
+            elif self.block_size == 1344:
+                flags |= MAX_BLOCK
             return session, op, 0, flags
         if build != self.build:
             return None
@@ -361,7 +367,7 @@ class TransferProgress:
     def __init__(self, session, flags):
         self.session = session
         self.flags = flags
-        self.block = 1280 if flags & LARGE_BLOCK else BLOCK
+        self.block = 1344 if flags & MAX_BLOCK else 1280 if flags & LARGE_BLOCK else BLOCK
         self.window = (flags >> 8) & 255
         self.benchmark = bool(flags & BENCHMARK)
         self.files = {}
@@ -373,6 +379,7 @@ class TransferProgress:
         self.max_gap = 0
         self.started = self.last_request = self.last_send = None
         self.preparation = self.pacing = 0
+        self.batches = self.batched_packets = self.sending = 0
 
     def total(self, size):
         # Match the board's read-only sample, rounded down to a whole datagram.
@@ -452,18 +459,63 @@ class TransferProgress:
                      f"{self.packets} packets ({self.repeats} retransmitted, {100*self.repeats/self.packets:.2f}%)"
                      f"\n  Request gaps avg/p50/p95/max (ms): {average/1e6:.3f}/"
                      f"{median(gaps)/1e6:.3f}/{gaps[(len(gaps)*95-1)//100]/1e6:.3f}/{self.max_gap/1e6:.3f}"
-                     f"\n  Generation {self.preparation/1e9:.3f}s, pacing {self.pacing/1e9:.3f}s, "
+                     f"\n  UDP segmentation: {self.batched_packets} packets in {self.batches} batches"
+                     f"\n  Generation {self.preparation/1e9:.3f}s, sending {self.sending/1e9:.3f}s, pacing {self.pacing/1e9:.3f}s, "
                      f"final confirmation {(confirmed-self.last_send)/1e9:.3f}s")
         return text
 
 
-def serve(name, latest, network, *, pace_us=0, stats=False):
+def packet_groups(packets, block, batch):
+    """Group full-size data frames from one selective request (at most 32).
+
+    Send the proof immediately. It has an extra 64 bytes and cannot share
+    the segmentation size of the following packets. Keep short tails separate.
+    """
+    group = []
+    for pos, packet in packets:
+        if batch and len(packet) == HEADER.size + block:
+            group.append((pos, packet))
+        else:
+            if group:
+                yield group
+                group = []
+            yield [(pos, packet)]
+    if group:
+        yield group
+
+
+def send_group(sock, peer, group, progress):
+    """One Linux UDP_SEGMENT sendmsg, or ordinary datagrams on older paths."""
+    if len(group) > 1:
+        packets = [packet for _, packet in group]
+        # Linux <linux/udp.h>; some Python versions omit UDP_SEGMENT.
+        segment = (socket.IPPROTO_UDP, getattr(socket, "UDP_SEGMENT", 103),
+                   struct.pack("=H", len(packets[0])))
+        try:
+            sock.sendmsg(packets, [segment], 0, peer)
+        except OSError as error:
+            if error.errno not in (errno.EINVAL, errno.ENOPROTOOPT, errno.EOPNOTSUPP,
+                                   errno.EMSGSIZE, errno.EIO, errno.ENOSYS):
+                raise
+            # The kernel rejected the entire message. Retry it once unbatched.
+            for packet in packets:
+                sock.sendto(packet, peer)
+            return False
+        progress.batches += 1
+        progress.batched_packets += len(group)
+    else:
+        sock.sendto(group[0][1], peer)
+    return True
+
+
+def serve(name, latest, network, *, pace_us=0, stats=False, batch=True):
     """Pin each session to the immutable responder that supplied its manifest."""
     # Firmware builds also run this module with plain Python for header/provision.
     from tqdm import tqdm
 
     clock = time.perf_counter_ns
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        batch = batch and not pace_us and sys.platform == "linux" and hasattr(sock, "sendmsg")
         sock.bind((SERVER, PORT))
         server = latest()
         print(f"Serving {display_name(name)} {server.build.hex()} on {SERVER}:{PORT}/udp"
@@ -510,7 +562,7 @@ def serve(name, latest, network, *, pace_us=0, stats=False):
                 elif op != FAILED and (op == BENCH_DONE) != progress.benchmark:
                     continue
                 ready = clock()
-                for pos, packet in server.packets(parsed, progress):
+                for group in packet_groups(server.packets(parsed, progress), progress.block, batch):
                     progress.preparation += clock() - ready
                     if pace_us and 1 <= op <= len(server.parts) and progress.last_send is not None:
                         start = clock()
@@ -521,9 +573,13 @@ def serve(name, latest, network, *, pace_us=0, stats=False):
                         while clock() < deadline:
                             pass
                         progress.pacing += clock() - start
-                    sock.sendto(packet, peer)
+                    start = clock()
+                    if not send_group(sock, peer, group, progress):
+                        batch = False
+                        tqdm.write("@WARN UDP segmentation unavailable; using individual datagrams.")
+                    finished = clock()
+                    progress.sending += finished - start
                     if op in (DONE, FAILED, BENCH_DONE):
-                        finished = clock()
                         del active[peer]
                         progress.close()
                         if op == FAILED:
@@ -533,19 +589,24 @@ def serve(name, latest, network, *, pace_us=0, stats=False):
                                 tqdm.write(progress.summary(finished, True))
                         elif progress.sent:
                             label = "Benchmark complete" if op == BENCH_DONE else "Installation confirmed"
-                            tqdm.write(f"{client}: {label}: {progress.summary(finished, stats)}")
+                            if op == BENCH_DONE:
+                                label += " (plain RX)" if progress.flags & PLAIN_RX else " (profiled RX)"
+                            result = progress.summary(finished, stats)
                             if stats:
-                                key_id = (peer, server.build, op, progress.sent, progress.block, progress.window)
+                                key_id = (peer, server.build, op, progress.sent, progress.flags, batch)
                                 samples = runs.setdefault(key_id, deque(maxlen=3))
                                 samples.append((finished - progress.started) / 1e9)
                                 if len(samples) == 3:
-                                    tqdm.write(f"  Last 3 runs: median {median(samples):.3f}s including confirmation")
+                                    result += f"\n  Last 3 runs: median {median(samples):.3f}s including confirmation"
+                            details = "".join(f"-{{I}} {line.strip()}\r\n" for line in result.splitlines())
+                            tqdm.write(f"@INFO {client}: {label}:\r\n{details}-COMPLETE\r\n\r\n", end="")
                         else:
                             tqdm.write(f"{client}: cached build matches. No transfer needed.")
                         if not active:
                             tqdm.write("Waiting for next request...")
                     elif op:
-                        progress.record(client, op, pos, total, clock())
+                        for pos, _ in group:
+                            progress.record(client, op, pos, total, finished)
                     ready = clock()
         finally:
             for _, progress in active.values():

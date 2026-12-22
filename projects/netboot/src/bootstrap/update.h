@@ -43,6 +43,7 @@ void network_poll(const uint8_t *dest);
 void network_service(void);
 void hash_benchmark(bool hmac);
 bool network_benchmark(void);
+bool network_benchmark_plain(void);
 /* The menu reads metadata only. Boot with cached() or the one-shot verified handoff. */
 bool installed_manifest(Manifest *image);
 bool cached(Manifest *installed);

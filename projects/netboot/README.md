@@ -9,6 +9,11 @@ network reception, hashing and SD writes. It authenticates transfers with
 HMAC-SHA256 and verifies the data read back from the card before marking
 an installation complete.
 
+The R5F keeps up to 24 packets in flight across 26 receive descriptors.
+It can process incoming data while the Ethernet DMA sends the next request.
+The receive benchmark times the first data request through the last verified
+chunk, with optional cycle counts for polling, packet handling and hashing.
+
 The Boot Manager and a local recovery image occupy separate regions of the
 card, so replacing a project preserves both recovery paths.
 

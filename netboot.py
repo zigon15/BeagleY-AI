@@ -119,9 +119,10 @@ Run ./netboot.py netboot for Test Firmware or ./netboot.py netboot-alt for Recov
 Active P3 is fixed at 8 MiB, before P1. flash.py expands P2 to the card end.
 Linux grows its compact ext4 seed on boot using systemd-growfs-root.
 On power-up, press Enter to boot locally, n to update now, or wait 3s for the network.
-Press d then 1 for authenticated receive only. The Boot Manager uses two
-128 KiB buffers on every start. The default window is 128 x 1024 bytes;
-older cards can negotiate smaller windows. Bursts are limited to 16 packets.
+Press d then 1 for profiled authenticated RX, or 6 for the same test with
+cycle profiling off. Compare --block-size 1024, 1280 and 1344 with --stats.
+The default is 128 x 1024 bytes per buffer; larger payloads use up to 64
+packets. The updated Boot Manager supports 1344 bytes and 24 in flight.
 Protocol v4 uses 64-bit byte offsets and authenticates each window before SD writes.
 Reflash older Boot Manager cards once. All installations verify full files from SD.
 Compare --pace-us 100, 50, 25 and 0 with --stats. Leave the server running for
@@ -132,6 +133,8 @@ Only bundles with a matching layout tag and verified SHA-256 entries are served.
     parser.add_argument("project", nargs="?", help="built project (default: select interactively)")
     parser.add_argument("--pace-us", type=int, default=0, metavar="US",
                         help="minimum gap between data packets in microseconds (default: 0; old server: 100)")
+    parser.add_argument("--no-batch", action="store_true",
+                        help="disable Linux UDP segmentation (also disabled by nonzero pacing)")
     parser.add_argument("--window", type=int, choices=deploy.WINDOWS, default=deploy.DEFAULT_WINDOW,
                         help="maximum packets per firmware buffer (default: %(default)s; negotiated with the board)")
     parser.add_argument("--block-size", type=int, choices=deploy.PAYLOADS, default=1024,
@@ -168,7 +171,7 @@ Only bundles with a matching layout tag and verified SHA-256 entries are served.
     key = deploy.read_key(keyfile)
     network = local_network(deploy.SERVER)
     with watch_build(name, project, key, args) as latest:
-        deploy.serve(name, latest, network, pace_us=args.pace_us, stats=args.stats)
+        deploy.serve(name, latest, network, pace_us=args.pace_us, stats=args.stats, batch=not args.no_batch)
 
 
 if __name__ == "__main__":

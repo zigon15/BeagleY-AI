@@ -7,8 +7,10 @@
 #include <drivers/soc.h>
 #include <kernel/dpl/CacheP.h>
 #include <kernel/dpl/ClockP.h>
+#include <kernel/dpl/CycleCounterP.h>
 #include <kernel/dpl/DebugP.h>
 #include "ethernet.h"
+#include "progress.h"
 
 #define REG(base, off) (*(volatile uint32_t *)((uintptr_t)(base) + (off)))
 #define CPSW (CSL_CPSW0_NUSS_BASE + 0x20000U)
@@ -45,9 +47,12 @@ static struct {
     Packet send, receive[RX_COUNT];
 } dma __attribute__((section(".netdma"), aligned(128)));
 static uint8_t frames[RX_COUNT][FRAME_SIZE] __attribute__((section(".netrx"), aligned(128)));
-_Static_assert(RX_COUNT < RING_SIZE && sizeof(dma) <= 4096 && sizeof(frames) <= 28672 &&
+/* End RX storage below the ROM-loaded board configuration at 0x43c7c800. */
+_Static_assert(RX_COUNT < RING_SIZE && sizeof(dma) <= 4096 && sizeof(frames) <= 0xa000 &&
                FRAME_SIZE % 128 == 0, "PKTDMA SRAM overflow or shared cache lines");
 static Packet *borrowed;
+static uint8_t request_frame[256] __attribute__((aligned(128)));
+static bool tx_pending;
 
 typedef struct {
     uint64_t *entries;
@@ -63,7 +68,20 @@ uint64_t microseconds(void)
 
 uint32_t milliseconds(void)
 {
-    return (uint32_t)(ClockP_getTimeUsec() / 1000U);
+    /* NoRTOS ClockP is configured for one tick per millisecond. */
+    return ClockP_getTicks();
+}
+
+uint32_t profile_clock_mhz(void)
+{
+    uint64_t hz = SOC_getSelfCpuClk();
+    CycleCounterP_init(hz);
+    return (uint32_t)((hz + 500000) / 1000000);
+}
+
+uint32_t cycle_count(void)
+{
+    return CycleCounterP_getCount32();
 }
 
 static const Pinmux_PerCfg_t pins[] = {
@@ -265,6 +283,7 @@ static bool dma_open(void)
         return false;
     }
     borrowed = NULL;
+    tx_pending = false;
     CacheP_wbInv(frames, sizeof(frames), CacheP_TYPE_ALLD);
     for (unsigned i = 0; i < RX_COUNT; ++i)
         enqueue(&rx, &dma.receive[i], frames[i], FRAME_SIZE);
@@ -320,26 +339,61 @@ bool ethernet_open(uint8_t mac[6])
     return true;
 }
 
-bool ethernet_send(uint8_t frame[FRAME_SIZE], unsigned length)
+/* One TX descriptor. Reclaim it only when needed, so RX and SHA can run
+ * immediately after the doorbell. Never overwrite an outstanding frame. */
+static bool reclaim(void)
 {
-    if (tx_failed || length > FRAME_SIZE || ((uintptr_t)frame & 127U))
+    if (tx_failed)
         return false;
-    if (length < 60) {
-        memset(frame + length, 0, 60 - length);
-        length = 60;
+    if (!tx_pending)
+        return true;
+    uint32_t t = stamp();
+    Packet *done = completion(&tx);
+    if (!done) {
+        uint32_t start = milliseconds();
+        do {
+            done = completion(&tx);
+        } while (!done && milliseconds() - start < 100);
+        charge(&perf.tx_wait, t);
     }
-    CacheP_wb(frame, length, CacheP_TYPE_ALLD);
-    enqueue(&tx, &dma.send, frame, length);
-    uint32_t start = milliseconds();
-    while (milliseconds() - start < 100)
-        if (completion(&tx) == &dma.send)
-            return true;
+    if (done == &dma.send) {
+        tx_pending = false;
+        return true;
+    }
     tx_failed = true; /* Do not reuse an outstanding descriptor. */
     REG(TX_RT, 0) = 0;
     REG(TX_RT, PEER) = 0;
     __asm__ volatile ("dsb sy" ::: "memory");
     DebugP_log("PKTDMA: TX completion timeout\r\n");
     return false;
+}
+
+static void submit(uint8_t *frame, unsigned length)
+{
+    CacheP_wb(frame, length, CacheP_TYPE_ALLD);
+    enqueue(&tx, &dma.send, frame, length);
+    tx_pending = true;
+}
+
+bool ethernet_request(const uint8_t *frame, unsigned length)
+{
+    if (length < 60 || length > sizeof(request_frame) || !reclaim())
+        return false;
+    memcpy(request_frame, frame, length);
+    submit(request_frame, length);
+    return true;
+}
+
+bool ethernet_send(uint8_t frame[FRAME_SIZE], unsigned length)
+{
+    if (length > FRAME_SIZE || ((uintptr_t)frame & 127U) || !reclaim())
+        return false;
+    if (length < 60) {
+        memset(frame + length, 0, 60 - length);
+        length = 60;
+    }
+    submit(frame, length);
+    return reclaim();
 }
 
 unsigned ethernet_receive(const uint8_t **frame)
@@ -369,6 +423,9 @@ void ethernet_close(void)
 {
     if (!powered)
         return;
+    if (tx_paired && tx_pending)
+        reclaim();
+    tx_pending = false;
     REG(MAC, 0) = 0;
     REG(ALE, 8) = 0;
     REG(CPSW, 4) = 0;
