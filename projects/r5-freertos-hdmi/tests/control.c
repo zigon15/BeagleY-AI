@@ -5,6 +5,7 @@
 #include <drivers/sciclient.h>
 #include "boot.h"
 #include "command.h"
+#include "camera_controls.h"
 #include "display.h"
 
 static void testInput(void)
@@ -58,6 +59,49 @@ static void testEditor(void)
     assert(keys(&l,"mode mailbox\r") == MODE_MAILBOX);
     assert(keys(&l,"stats\r") == STATS_CMD && keys(&l,"bench\r") == BENCH_CMD);
     assert(keys(&l,"bench cached\r") == BENCH_CMD);
+    assert(keys(&l,"Camera probe\r") == CAM_PROBE);
+    assert(keys(&l,"camera start\r") == CAM_START && keys(&l,"camera stop\r") == CAM_STOP);
+    assert(keys(&l,"camera raw\r") == CAM_RAW && keys(&l,"camera test\r") == CAM_TEST);
+    assert(keys(&l,"camera pattern\r") == CAM_PATTERN && keys(&l,"camera stats\r") == CAM_STATUS);
+    assert(keys(&l,"camera rgb\r") == CAM_RGB && keys(&l,"CAMERA GRAY\r") == CAM_GRAY);
+    assert(keys(&l,"camera dss\r") == CAM_DSS && keys(&l,"camera gray 1\r") == UNKNOWN);
+    assert(keys(&l,"camera gain 10\r") == CAM_GAIN && l.value == 10);
+    assert(keys(&l,"camera gain 11\r") == UNKNOWN && keys(&l,"camera gain -1\r") == UNKNOWN);
+    assert(keys(&l,"camera exposure 10000\r") == CAM_EXPOSURE && l.value == 10000);
+    assert(keys(&l,"camera exposure 19\r") == UNKNOWN && keys(&l,"camera exposure 33251\r") == UNKNOWN);
+    assert(keys(&l,"camera exposure 4294967300\r") == UNKNOWN);
+    assert(keys(&l,"camera auto on\r") == CAM_AUTO && l.value == 1);
+    assert(keys(&l,"camera auto off\r") == CAM_AUTO && l.value == 0);
+    assert(keys(&l,"camera auto maybe\r") == UNKNOWN);
+    assert(keys(&l,"camera auto fast\r") == CAM_RESPONSE && l.value == RESPONSE_FAST);
+    assert(keys(&l,"camera auto normal\r") == CAM_RESPONSE && l.value == RESPONSE_NORMAL);
+    assert(keys(&l,"camera dpc on\r") == CAM_DPC && l.value == 1);
+    assert(keys(&l,"camera dpc off\r") == CAM_DPC && !l.value);
+    assert(keys(&l,"camera dpc fast\r") == UNKNOWN && keys(&l,"camera dpc 1\r") == UNKNOWN);
+    assert(keys(&l,"camera noise auto\r") == CAM_NOISE && l.value == NOISE_AUTO);
+    assert(keys(&l,"camera noise off\r") == CAM_NOISE && l.value == NOISE_OFF);
+    assert(keys(&l,"camera noise low\r") == CAM_NOISE && l.value == NOISE_LOW);
+    assert(keys(&l,"camera noise medium\r") == CAM_NOISE && l.value == NOISE_MEDIUM);
+    assert(keys(&l,"camera noise HIGH\r") == CAM_NOISE && l.value == NOISE_HIGH);
+    assert(keys(&l,"camera noise high extra\r") == UNKNOWN);
+    assert(keys(&l,"camera gain auto\r") == CAM_GAIN && !l.value);
+    assert(keys(&l,"camera exposure auto\r") == CAM_EXPOSURE && !l.value);
+    assert(keys(&l,"camera wb 160 100 200\r") == CAM_WB && l.value == packWhite(160,100,200));
+    assert(keys(&l,"camera wb auto\r") == CAM_WB && !l.value);
+    assert(keys(&l,"camera wb 50 50 50\r") == CAM_WB);
+    assert(keys(&l,"camera wb 50 50\r") == UNKNOWN && keys(&l,"camera wb 49 100 200\r") == UNKNOWN);
+    assert(keys(&l,"camera wb 100 100 401\r") == UNKNOWN && keys(&l,"camera wb 80 80 80x\r") == UNKNOWN);
+    assert(keys(&l,"camera saturation 0\r") == CAM_SATURATION && !l.value);
+    assert(keys(&l,"camera saturation 120\r") == CAM_SATURATION && l.value == 120);
+    assert(keys(&l,"camera saturation 201\r") == UNKNOWN && keys(&l,"camera saturation\r") == UNKNOWN);
+    assert(keys(&l,"camera contrast 110\r") == CAM_CONTRAST && l.value == 110);
+    assert(keys(&l,"camera contrast 151\r") == UNKNOWN && keys(&l,"camera gamma 0\r") == UNKNOWN);
+    assert(keys(&l,"camera gamma 105\r") == CAM_GAMMA && l.value == 105);
+    assert(keys(&l,"camera ccm off\r") == CAM_CCM && !l.value);
+    assert(keys(&l,"camera meter H3A\r") == CAM_METER && l.value == 1);
+    assert(keys(&l,"camera meter raw\r") == CAM_METER && !l.value);
+    assert(keys(&l,"demo dashboard\r") == DEMO_CAMERA && keys(&l,"demo plots\r") == DEMO_PLOTS);
+    assert(keys(&l,"demo camera\r") == DEMO_CAMERA && keys(&l,"demo preview\r") == DEMO_PREVIEW);
     assert(keys(&l,"render base\r") == UNKNOWN && keys(&l,"bench base\r") == UNKNOWN);
     assert(keys(&l,"reset\033[8~\003") == EMPTY);
     assert(keys(&l,"\033[99~\r") == EMPTY);

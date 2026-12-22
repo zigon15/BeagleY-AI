@@ -8,6 +8,7 @@
 #include "ipc.h"
 #include "display.h"
 #include "render.h"
+#include "camera.h"
 
 /* Cacheable DDR, outside the SDK's WKUP/MCU images, mailbox and SBL buffer.
  * Reserve 8 MiB per 1920x1080 XRGB8888 surface. */
@@ -84,6 +85,7 @@ static void renderTask(void *arg)
         MAILBOX->state = MCU_ERROR;
         vTaskDelete(NULL);
     }
+    if (!cameraTaskStart()) MAILBOX->camera.state = CAMERA_FAILED;
     for (;;) {
         waitForInit();
         uint32_t attempt = MAILBOX->initRequest;
@@ -93,7 +95,8 @@ static void renderTask(void *arg)
         MAILBOX->consumed = MAILBOX->submitted;
         MAILBOX->startedBatch = MAILBOX->submitted;
         renderInit(&renderer, (uint32_t *)0xb1000000U, (uint32_t *)0xb1800000U,
-                   (uint32_t *)0xb3000000U, (uint32_t *)0xb2000000U, (uint32_t *)0xb2800000U);
+                    (uint32_t *)0xb3000000U, (uint32_t *)0xb2000000U, (uint32_t *)0xb2800000U);
+        renderer.frames = &MAILBOX->frames;
         enum DisplayState result = displayStart(&renderer);
         if (result == RUNNING) {
             MAILBOX->state = RUNNING;

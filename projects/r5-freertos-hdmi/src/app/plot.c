@@ -93,20 +93,66 @@ bool plotLine(Axes *a, const float *x, const float *y, size_t count, uint32_t rg
 {
     if (!a || !y || count < 2 || a->count >= MAX_SERIES)
         return false;
-    a->series[a->count++] = (Series){x, y, count, rgb, name};
+    a->series[a->count++] = (Series){.x=x,.y=y,.count=count,.rgb=rgb,.name=name,.style=PLOT_LINE};
     plotInvalidate(a);
     return true;
 }
 
 bool plotSetData(Axes *a, unsigned index, const float *x, const float *y, size_t count)
 {
-    if (!a || index >= a->count || !y || count < 2)
+    if (!a || index >= a->count || (!y && count))
         return false;
     Series *s = &a->series[index];
+    if (s->style == PLOT_LINE ? count < 2 : (!s->workspace || x || count > UINT32_MAX))
+        return false;
     s->x = x;
     s->y = y;
     s->count = count;
     return true;
+}
+
+bool plotHistogramBins(Axes *a, const uint32_t *bins, size_t n, float low, float high,
+                       uint32_t rgb, const char *name)
+{
+    if (!a || a->count >= MAX_SERIES || !bins || !n || n > SIZE_MAX/sizeof(*bins) ||
+        !isfinite(high-low) || !(high > low) || (base(a)->x.log && low <= 0))
+        return false;
+    a->series[a->count++] = (Series){.bins=bins,.binCount=n,.low=low,.high=high,
+                                     .rgb=rgb,.name=name,.style=PLOT_BARS};
+    plotInvalidate(a);
+    return true;
+}
+
+bool plotHistogram(Axes *a, const float *values, size_t count, uint32_t *workspace,
+                   size_t n, float low, float high, uint32_t rgb, const char *name)
+{
+    if ((!values && count) || count > UINT32_MAX ||
+        !plotHistogramBins(a,workspace,n,low,high,rgb,name)) return false;
+    Series *s = &a->series[a->count-1];
+    s->workspace = workspace;
+    s->y = values;
+    s->count = count;
+    return true;
+}
+
+bool plotHistogramStyle(Axes *a, unsigned index, enum PlotStyle style)
+{
+    if (!a || index >= a->count || !a->series[index].bins ||
+        (style != PLOT_BARS && style != PLOT_STEP)) return false;
+    a->series[index].style = style;
+    return true;
+}
+
+static void binSamples(const Series *s)
+{
+    memset(s->workspace,0,s->binCount*sizeof(*s->workspace));
+    double scale = s->binCount / ((double)s->high - s->low);
+    for (size_t i = 0; i < s->count; ++i) {
+        float value = s->y[i];
+        if (!(value >= s->low && value <= s->high)) continue;
+        size_t bin = (size_t)(((double)value-s->low)*scale);
+        ++s->workspace[bin < s->binCount ? bin : s->binCount-1];
+    }
 }
 
 static bool limits(Axes *a, Axis *axis, float lo, float hi)
@@ -131,7 +177,14 @@ static bool logarithmic(Axes *a, Axis *axis, bool enabled)
     return true;
 }
 
-bool plotXLog(Axes *a, bool enabled) { return logarithmic(a, &base(a)->x, enabled); }
+bool plotXLog(Axes *a, bool enabled)
+{
+    if (enabled)
+        for (Axes *p = base(a); p; p = p->twin)
+            for (unsigned i = 0; i < p->count; ++i)
+                if (p->series[i].bins && p->series[i].low <= 0) return false;
+    return logarithmic(a, &base(a)->x, enabled);
+}
 bool plotYLog(Axes *a, bool enabled) { return logarithmic(a, &a->y, enabled); }
 
 void plotAutoScale(Axes *a, bool enabled)
@@ -201,6 +254,17 @@ static void autoscale(Axes *a)
         Range yr = {INFINITY, -INFINITY};
         for (unsigned j = 0; j < p->count; ++j) {
             const Series *s = &p->series[j];
+            if (s->bins) {
+                if (s->low < xr.lo) xr.lo = s->low;
+                if (s->high > xr.hi) xr.hi = s->high;
+                if (p->y.manual) continue;
+                float baseline = p->y.log ? 1 : 0;
+                if (yr.lo > baseline) yr.lo = baseline;
+                if (yr.hi < 1) yr.hi = 1;
+                for (size_t i = 0; i < s->binCount; ++i)
+                    if (s->bins[i] > yr.hi) yr.hi = s->bins[i];
+                continue;
+            }
             for (size_t i = 0; i < s->count; ++i) {
                 float x, y;
                 if (!sample(s, i, p, &x, &y))
@@ -367,6 +431,12 @@ static unsigned fontFor(Canvas c)
     return FONT14;
 }
 
+static bool plotFill(Graphics *g, Canvas c, uint32_t rgb)
+{
+    if (g->overlay && c.surface == SCREEN) rgb |= 0xff000000U;
+    return gfxClear(g,c,rgb);
+}
+
 static bool decorate(Graphics *g, Canvas c, Axes *a)
 {
     unsigned font = fontFor(c);
@@ -386,7 +456,7 @@ static bool decorate(Graphics *g, Canvas c, Axes *a)
     int bottom = c.h - 2*h - (labels && a->xlabel ? 3*h/2 : 0);
     unsigned muted = lightPanel(a) ? 0x42474e : MUTED;
     unsigned grid = lightPanel(a) ? 0xd7dadd : GRID;
-    if (!gfxClear(g,c,a->background))
+    if (!plotFill(g,c,a->background))
         return false;
     a->plot = c;
     /* Tiny viewports become sparklines, retaining the full data range. */
@@ -492,6 +562,43 @@ static bool trace(Graphics *g, Axes *a, const Series *s, unsigned width)
     return (!pending || emit(&path,column)) && flush(&path);
 }
 
+static bool histogram(Graphics *g, Axes *a, const Series *s, unsigned width)
+{
+    Canvas c = a->plot;
+    Transform x = transform(&base(a)->x,c.w), y = transform(&a->y,c.h);
+    int bottom = a->y.log ? c.h-1 : c.h-1-project(y,0);
+    int left = project(x,s->low), last = bottom;
+    float dx = (s->high-s->low)/s->binCount;
+    Path path = {.g=g,.c=c,.rgb=s->rgb,.width=width};
+    for (size_t i = 0; i < s->binCount; ++i) {
+        float edge = i+1 == s->binCount ? s->high : s->low+(i+1)*dx;
+        int right = project(x,edge);
+        int top = s->bins[i] ? c.h-1-project(y,s->bins[i]) : bottom;
+        if (s->style == PLOT_STEP) {
+            /* Join horizontal runs, including consecutive empty bins. */
+            if (top != last) {
+                if (!vertex(&path,(Point){left,last}) || !vertex(&path,(Point){left,top}))
+                    return false;
+                last = top;
+            }
+        } else if (s->bins[i] && right >= 0 && left < c.w && bottom >= 0 && top < c.h) {
+            int start = left < 0 ? 0 : left;
+            int end = right > left ? right : left+1;
+            if (end > c.w || (i+1 == s->binCount && end == c.w-1)) end = c.w;
+            int y0 = top < 0 ? 0 : top, y1 = bottom >= c.h ? c.h-1 : bottom;
+            if (end > start && y1 >= y0) {
+                Canvas bar = {c.x+start,c.y+y0,end-start,y1-y0+1,c.surface};
+                if (!plotFill(g,bar,s->rgb)) return false;
+            }
+        }
+        left = right;
+    }
+    if (s->style != PLOT_STEP || !path.n) return true;
+    if (last != bottom && (!vertex(&path,(Point){left,last}) ||
+                           !vertex(&path,(Point){left,bottom}))) return false;
+    return flush(&path);
+}
+
 static Canvas cell(Canvas c, Axes *a)
 {
     int x = lroundf(a->left*c.w), y = lroundf(a->top*c.h);
@@ -518,6 +625,9 @@ bool plotRender(Graphics *g, Figure *fig)
     for (unsigned i = 0; i < fig->count; ++i) {
         Axes *a = &fig->axes[i];
         if (a->primary) continue;
+        for (Axes *p = a; p; p = p->twin)
+            for (unsigned j = 0; j < p->count; ++j)
+                if (p->series[j].workspace) binSamples(&p->series[j]);
         autoscale(a);
         Canvas panel = cell(c,a);
         if (!gfxValidCanvas(panel))
@@ -532,9 +642,10 @@ bool plotRender(Graphics *g, Figure *fig)
     for (unsigned i = 0; i < fig->count; ++i) {
         Axes *a = &fig->axes[i];
         unsigned width = a->plot.w >= 1200 ? 3 : a->plot.w >= 260 ? 2 : 1;
-        for (unsigned j = 0; j < a->count; ++j)
-            if (!trace(g,a,&a->series[j],width))
-                return false;
+        for (unsigned j = 0; j < a->count; ++j) {
+            const Series *s = &a->series[j];
+            if (s->bins ? !histogram(g,a,s,width) : !trace(g,a,s,width)) return false;
+        }
     }
     return true;
 }

@@ -30,6 +30,15 @@ FONT := $(SDK)/psdk_rtos/docs/user_guide/_static/fonts/Lato-Regular.ttf
 STB := $(SDK)/SRVDEPS/include/stb
 INCS := -I$(abspath src/shared) -I$(abspath ../../src)
 SHARED := $(wildcard src/shared/*) ../../src/console-uart.h
+DRIVERS := $(MCU)/source/drivers
+VHWA := $(DRIVERS)/vhwa
+TUNING := $(SDK)/imaging/sensor_drv/src/imx219/dcc_xmls/linear_10b
+VISS_LIB := $(VHWA)/lib/vhwa.j722s.main-r5fss0-0.ti-arm-clang.release.lib
+CSI_FLAGS := -I$(OBJ)/mcu -DFVID2_CFG_TRACE_ENABLE -DFVID2_CFG_ASSERT_ENABLE -I$(DRIVERS)/csirx/v0/soc/j722s \
+	-I$(DRIVERS)/csirx/v0/hw_include \
+	-I$(VHWA) -DMCU_PLUS_SDK -DVPAC3L -DVHWA_M2M_VPAC_INSTANCE=0
+CSI := $(wildcard $(DRIVERS)/csirx/v0/src/*.c $(DRIVERS)/csirx/v0/hw_include/*.c \
+	$(DRIVERS)/csirx/v0/soc/j722s/*.c $(DRIVERS)/fvid2/v0/*.c)
 export PATH := $(PATH):$(TOOLS)/mtools/usr/bin
 
 .PHONY: all sd _image test clean
@@ -49,19 +58,50 @@ $(OBJ)/mcu/coverage.h: board/coverage.py
 	mkdir -p $(@D)
 	python3 $< > $@
 
-test: $(OBJ)/mcu/font.h $(OBJ)/wkup/metrics.h $(OBJ)/mcu/coverage.h
+$(OBJ)/mcu/filters.h: board/scaler.py $(DRIVERS)/dss/v1/hw_include/V3/csl_dssVideoPipe.c
+	mkdir -p $(@D)
+	python3 $^ > $@
+
+$(OBJ)/mcu/tuning.h: board/csi.py $(TUNING)/IMX219_flxd_cfa.xml $(TUNING)/lut_remap_10bto16b.txt \
+		$(TUNING)/lut_remap_16bto10b.txt $(TUNING)/lut_viss_fcc_gamma.txt
+	mkdir -p $(@D)
+	python3 $< tuning $(TUNING) $@
+
+$(OBJ)/mcu/noise_profile.h: board/csi.py $(TUNING)/IMX219_viss_otf_dpc.xml $(TUNING)/IMX219_viss_nsf4.xml
+	mkdir -p $(@D)
+	python3 $< denoise $(TUNING) $@
+
+test: $(OBJ)/mcu/font.h $(OBJ)/wkup/metrics.h $(OBJ)/mcu/coverage.h $(OBJ)/mcu/filters.h $(OBJ)/mcu/noise_profile.h
 	mkdir -p $(OBJ)/host
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DSOC_J722S -DBUILD_MCU_R5 -isystem $(MCU)/source \
 		-Isrc/shared -Isrc/app -Isrc/mcu tests/control.c src/app/command.c src/mcu/clocks.c -o $(OBJ)/host/control
 	$(OBJ)/host/control
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/shared -Isrc/mcu tests/present.c -o $(OBJ)/host/present
 	$(OBJ)/host/present
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -isystem $(MCU)/source \
+		-Isrc/shared -Isrc/mcu -I$(OBJ)/mcu tests/scaler.c -o $(OBJ)/host/scaler
+	$(OBJ)/host/scaler
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/shared -Isrc/mcu -I$(OBJ)/mcu \
+		tests/meter.c src/shared/frame.c -lm -o $(OBJ)/host/meter
+	$(OBJ)/host/meter
+	$(CC) -std=c11 -fgnu89-inline -O2 -Wall -Wextra -Werror -DSOC_J722S -DBUILD_MCU_R5 \
+		-DMCU_PLUS_SDK -DVPAC3L -DVHWA_M2M_VPAC_INSTANCE=0 -isystem $(MCU)/source -isystem $(VHWA) \
+		-Isrc/shared -Isrc/mcu -I$(OBJ)/mcu tests/viss.c -o $(OBJ)/host/viss
+	$(OBJ)/host/viss
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/shared -Isrc/mcu -Isrc/app -I$(OBJ)/mcu \
-		-I$(OBJ)/wkup tests/plot.c src/mcu/render.c src/app/demo.c src/app/graphics.c src/app/plot.c -lm -o $(OBJ)/host/plot
+		-I$(OBJ)/wkup tests/frames.c src/shared/frame.c src/mcu/render.c src/app/graphics.c \
+		src/app/scenes.c src/app/plot.c src/app/rgb.c src/app/cpu.c -lm -o $(OBJ)/host/frames
+	$(OBJ)/host/frames
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/shared -Isrc/mcu -Isrc/app -I$(OBJ)/mcu \
+		-I$(OBJ)/wkup tests/dashboard.c src/shared/frame.c src/mcu/render.c src/app/graphics.c \
+		src/app/scenes.c src/app/plot.c src/app/rgb.c src/app/cpu.c -lm -o $(OBJ)/host/dashboard
+	$(OBJ)/host/dashboard $(OUT)/work/camera.ppm
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/shared -Isrc/mcu -Isrc/app -I$(OBJ)/mcu \
+		-I$(OBJ)/wkup tests/plot.c src/mcu/render.c src/app/demo.c src/app/graphics.c src/app/plot.c src/shared/frame.c -lm -o $(OBJ)/host/plot
 	$(OBJ)/host/plot $(OUT)/work/plot.ppm
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc/shared -Isrc/mcu -Isrc/app -I$(OBJ)/mcu \
 		-I$(OBJ)/wkup tests/raster.c tests/reference.c src/mcu/render.c src/app/demo.c \
-		src/app/graphics.c src/app/plot.c -lm -o $(OBJ)/host/raster
+		src/app/graphics.c src/app/plot.c src/shared/frame.c -lm -o $(OBJ)/host/raster
 	$(OBJ)/host/raster $(OUT)/work/difference.pgm
 
 $(SERVER_LIB): $(SERVER)/$(SERVER_MK) $(wildcard $(SERVER)/*.c $(SERVER)/j722s/*.c) Makefile
@@ -79,6 +119,8 @@ $(OBJ)/wkup/wkup.out: SOURCE := src/app
 $(OBJ)/wkup/wkup.out: $(wildcard src/app/*) $(SERVER_LIB) $(OBJ)/wkup/metrics.h $(WKUP)/example.syscfg
 $(OBJ)/mcu/mcu.out: EXAMPLE := $(RENDER)
 $(OBJ)/mcu/mcu.out: SOURCE := src/mcu
+$(OBJ)/mcu/mcu.out: EXTRA := $(notdir $(CSI))
+$(OBJ)/mcu/mcu.out: $(CSI) board/csi.py $(VISS_LIB) $(OBJ)/mcu/tuning.h $(OBJ)/mcu/filters.h $(OBJ)/mcu/noise_profile.h
 $(OBJ)/mcu/mcu.out: $(wildcard src/mcu/*) $(OBJ)/mcu/font.h $(OBJ)/mcu/coverage.h $(RENDER)/example.syscfg
 $(OBJ)/wkup/wkup.out $(OBJ)/mcu/mcu.out: $(SHARED) $(RTOS) Makefile
 	mkdir -p $(@D)
@@ -90,16 +132,18 @@ $(OBJ)/wkup/wkup.out $(OBJ)/mcu/mcu.out: $(SHARED) $(RTOS) Makefile
 		$(EXAMPLE)/ti-arm-clang/linker.cmd > $(@D)/linker.cmd
 	grep -q '^__SVC_STACK_SIZE = 4096;' $(@D)/linker.cmd
 	cp $(SOURCE)/*.c src/shared/*.c $(@D)/
+	$(if $(EXTRA),python3 board/csi.py drivers $(DRIVERS) $(@D))
 	sed -e 's|\.\./example\.syscfg|example.syscfg|g' \
 		-e '/^\s*sciclient_get_version\.c /d' -e '/^\s*hello_world\.c /d' \
 		-e 's|$${MCU_PLUS_SDK_PATH}/source/kernel/freertos/lib|../freertos|g' \
 		-e 's|$${MCU_PLUS_SDK_PATH}/source/drivers/device_manager/sciserver/lib|sciserver|g' \
 		$(EXAMPLE)/ti-arm-clang/makefile > $(@D)/firmware.mk
 	$(MAKE) -B -C $(@D) -f firmware.mk DEPS= $(TI_FLAGS) OUTNAME=$(@F) \
-		CFLAGS_release='-O2 $(INCS) -I$(abspath $(SOURCE))' \
-		FILES_release='$(notdir $(filter-out $(SOURCE)/main.c,$(wildcard $(SOURCE)/*.c src/shared/*.c)))' $(@F)
+		CFLAGS_release='-O2 $(INCS) -I$(abspath $(SOURCE)) $(if $(EXTRA),$(CSI_FLAGS))' \
+		LIBS_release='$(if $(EXTRA),$(VISS_LIB))' \
+		FILES_release='$(EXTRA) $(notdir $(filter-out $(SOURCE)/main.c,$(wildcard $(SOURCE)/*.c src/shared/*.c)))' $(@F)
 
-$(OBJ)/sbl/sbl.bin: src/sbl/main.c src/sbl/sbl.syscfg ../../src/console-uart.h src/shared/mailbox.h src/shared/gfx.h src/shared/profile.h \
+$(OBJ)/sbl/sbl.bin: src/sbl/main.c src/sbl/sbl.syscfg $(SHARED) \
 		board/board-ddr.py board/mmc1-card-detect.patch $(DDR) $(DDR_REGS) $(MMC) $(SBL)/example.syscfg Makefile
 	mkdir -p $(@D)
 	cat $(SBL)/example.syscfg src/sbl/sbl.syscfg > $(@D)/example.syscfg
@@ -111,12 +155,13 @@ $(OBJ)/sbl/sbl.bin: src/sbl/main.c src/sbl/sbl.syscfg ../../src/console-uart.h s
 	$(MAKE) -B -C $(@D) -f firmware.mk DEPS= $(TI_FLAGS) CFLAGS_release='-Os $(INCS)' \
 		FILES_release=mmcsd_v0.c OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
 
-$(OBJ)/sbl/tiboot3.bin: $(OBJ)/sbl/sbl.bin $(BOARDCFG)/boardcfg_blob.bin $(BOARDCFG)/boardcfg_sbldata_blob.bin \
+$(OBJ)/sbl/tiboot3.bin: $(OBJ)/sbl/sbl.bin board/csi.py $(BOARDCFG)/boardcfg_blob.bin $(BOARDCFG)/boardcfg_sbldata_blob.bin \
 		$(FW)/sysfw-hs-fs-enc.bin $(FW)/sysfw-hs-fs-enc-cert.bin $(SIGN)/rom_image_gen.py $(KEY)
-	cd $(@D) && python3 $(SIGN)/rom_image_gen.py --swrv 1 --sbl-bin $< --sbl-loadaddr 0x43c40000 \
+	python3 board/csi.py provision $(BOARDCFG) $(@D)
+	cd $(@D) && python3 $(SIGN)/rom_image_gen.py --swrv 1 --sbl-bin camera.bin --sbl-loadaddr 0x43c40000 \
 		--sysfw-bin $(FW)/sysfw-hs-fs-enc.bin --sysfw-inner-cert $(FW)/sysfw-hs-fs-enc-cert.bin --sysfw-loadaddr 0x40000 \
-		--boardcfg-blob $(BOARDCFG)/boardcfg_blob.bin --bcfg-loadaddr 0x67000 --enable-sbldata yes \
-		--boardcfg-sbldata-blob $(BOARDCFG)/boardcfg_sbldata_blob.bin --bcfg-sbldata-loadaddr 0x43c7c800 \
+		--boardcfg-blob boardcfg_blob.bin --bcfg-loadaddr 0x67000 --enable-sbldata yes \
+		--boardcfg-sbldata-blob boardcfg_sbldata_blob.bin --bcfg-sbldata-loadaddr 0x43c7c800 \
 		--key $(KEY) --rom-image $@
 	openssl x509 -inform DER -in $@ -noout
 
@@ -124,8 +169,10 @@ ifneq ($(MAKECMDGOALS),clean)
 include $(MCU)/imports.mak
 endif
 
+$(OBJ)/wkup/wkup.rprc: board/csi.py $(BOARDCFG)/boardcfg_sbldata_blob.bin
 $(OBJ)/%.rprc: $(OBJ)/%.out $(MCU)/imports.mak $(BOOT)/out2rprc/elf2rprc.js Makefile
 	$(NODE) $(BOOT)/out2rprc/elf2rprc.js $< "$(SW_VERSION)" $@
+	$(if $(filter wkup.rprc,$(@F)),python3 board/csi.py provision $(BOARDCFG) $@)
 	test -s $@
 
 $(OBJ)/app: $(OBJ)/wkup/wkup.rprc $(OBJ)/mcu/mcu.rprc board/check-rprc.py Makefile

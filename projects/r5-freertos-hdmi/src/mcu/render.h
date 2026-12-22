@@ -19,6 +19,8 @@ typedef struct {
     uint32_t *background, *offscreen;
     unsigned back;
     bool open;
+    FrameStore *frames;
+    Canvas video;
     FrameSample sample;
     uint32_t (*timer)(void);  /* enabled only for a profiling window */
     RenderStats stats;

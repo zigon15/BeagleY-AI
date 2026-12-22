@@ -163,6 +163,10 @@ def prepare_rtos_sdk() -> None:
     component = Path(release) / "mcu_plus_sdk_j722s_11_02_00_18"
     assets = [Path(release) / "SRVDEPS/include/stb/stb_truetype.h",
               Path(release) / "psdk_rtos/docs/user_guide/_static/fonts/Lato-Regular.ttf"]
+    tuning = Path(release) / "imaging/sensor_drv/src/imx219/dcc_xmls/linear_10b"
+    assets.extend(tuning / file for file in (
+        "IMX219_flxd_cfa.xml", "lut_remap_10bto16b.txt", "lut_remap_16bto10b.txt",
+        "lut_viss_fcc_gamma.txt", "IMX219_viss_otf_dpc.xml", "IMX219_viss_nsf4.xml"))
     missing = [path for path in assets if not (SDK_DIR / path).is_file()]
     if not (SDK_DIR / component / "imports.mak").is_file():
         missing.append(component)

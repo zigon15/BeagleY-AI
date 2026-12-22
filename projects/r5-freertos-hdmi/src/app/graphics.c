@@ -7,6 +7,24 @@ void gfxBegin(Graphics *g, BatchSink submit, void *context)
     g->batch.flags = BEGIN_FRAME;
     g->submit = submit;
     g->context = context;
+    g->frames = NULL;
+    g->overlay = false;
+}
+
+static void releaseImages(Graphics *g)
+{
+    if (!g->frames) return;
+    for (unsigned i = 0; i < g->batch.commands; ++i) {
+        const Command *cmd = &g->batch.cmd[i];
+        if (cmd->op == IMAGE) frameRelease(g->frames,cmd->image.frame,SUBMISSION);
+    }
+    g->frames = NULL;
+}
+
+void gfxAbort(Graphics *g)
+{
+    releaseImages(g);
+    g->submit = NULL;
 }
 
 static bool append(Graphics *g, Command cmd, const Point *points)
@@ -15,8 +33,12 @@ static bool append(Graphics *g, Command cmd, const Point *points)
     if (!g->submit || !gfxValidCanvas(cmd.canvas))
         return false;
     if (b->commands == MAX_COMMANDS || b->points + cmd.count > MAX_POINTS) {
-        if (!g->submit(g->context, b))
+        bool ok = g->submit(g->context, b);
+        releaseImages(g);
+        if (!ok) {
+            g->submit = NULL;
             return false;
+        }
         b->flags = b->commands = b->points = 0;
     }
     cmd.first = b->points;
@@ -24,6 +46,31 @@ static bool append(Graphics *g, Command cmd, const Point *points)
     if (cmd.count)
         memcpy(b->point + b->points, points, cmd.count * sizeof(Point));
     b->points += cmd.count;
+    return true;
+}
+
+bool gfxDrawFrame(Graphics *g, Canvas c, FrameStore *frames, ImageDraw d)
+{
+    const FrameInfo *f = frameInfo(frames,d.frame);
+    if (!f || (g->frames && g->frames != frames) || !d.dest.w || !d.dest.h ||
+        d.crop.x < 0 || d.crop.y < 0 || !d.crop.w || !d.crop.h ||
+        d.crop.x+d.crop.w > f->width || d.crop.y+d.crop.h > f->height ||
+        (d.flags & ~(FLIP_X|FLIP_Y|FIT)) || !frameRetain(frames,d.frame,SUBMISSION))
+        return false;
+    if (!append(g,(Command){.op=IMAGE,.canvas=c,.image=d},NULL)) {
+        frameRelease(frames,d.frame,SUBMISSION);
+        return false;
+    }
+    g->frames = frames;
+    return true;
+}
+
+bool gfxCameraView(Graphics *g, Canvas c)
+{
+    if (g->batch.flags != BEGIN_FRAME || g->batch.commands || c.surface != SCREEN ||
+        c.w < WIDTH/2 || c.h < HEIGHT/2 ||
+        !append(g,(Command){.op=CAMERA_VIEW,.canvas=c},NULL)) return false;
+    g->overlay = true;
     return true;
 }
 
@@ -82,6 +129,6 @@ bool gfxPresent(Graphics *g)
 {
     g->batch.flags |= END_FRAME;
     bool ok = g->submit && g->submit(g->context, &g->batch);
-    g->submit = NULL;
+    gfxAbort(g);
     return ok;
 }

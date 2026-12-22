@@ -18,3 +18,20 @@ reset.pinDir = "OUTPUT";
 reset.defaultValue = "0";
 reset.MCU_GPIO.$assign = "MCU_GPIO0";
 reset.MCU_GPIO.gpioPin.$assign = "MCU_MCAN0_TX";
+
+// Dedicated CSI0 connector. Camera V2 has its own 24 MHz oscillator.
+const csiBus = scripting.addModule("/drivers/i2c/i2c", {}, false).addInstance();
+csiBus.$name = "CAM_I2C";
+csiBus.useMcuDomainPeripherals = false;
+csiBus.useWakeupDomainPeripherals = false;
+csiBus.bitRate = "400KHZ";
+csiBus.I2C.$assign = "I2C2";
+csiBus.I2C.SCL.$assign = "GPMC0_CSn2";
+csiBus.I2C.SDA.$assign = "GPMC0_CSn3";
+const camEnable = scripting.addModule("/drivers/gpio/gpio", {}, false).addInstance();
+camEnable.$name = "CAM_ENABLE";
+camEnable.useMcuDomainPeripherals = true;
+camEnable.pinDir = "OUTPUT";
+camEnable.defaultValue = "0";
+camEnable.MCU_GPIO.$assign = "MCU_GPIO0";
+camEnable.MCU_GPIO.gpioPin.$assign = "MCU_MCAN1_TX";

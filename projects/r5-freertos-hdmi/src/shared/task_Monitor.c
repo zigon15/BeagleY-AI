@@ -22,16 +22,22 @@ static UBaseType_t previousCount;
 static configRUN_TIME_COUNTER_TYPE previousTotal;
 static SemaphoreP_Object request;
 static bool started;
-static volatile TickType_t lastSample;
+static volatile TickType_t lastSample, lastCpu;
 
 #ifdef BUILD_MCU_R5
 #define report (MAILBOX->report)
 #define ready (MAILBOX->reportReady)
 #define CORE "MCU"
+#define CPU_INDEX CPU_MCU
+#define MAIN_TASK "render"
+#define AUX_TASK "camera"
 #else
 static char report[sizeof(MAILBOX->report)];
 static volatile uint32_t ready;
 #define CORE "WKUP"
+#define CPU_INDEX CPU_WKUP
+#define MAIN_TASK "plot"
+#define AUX_TASK "cli"
 #endif
 
 static char stateChar(eTaskState state)
@@ -101,26 +107,71 @@ static void sampleTasks(bool format)
                (unsigned)xPortGetMinimumEverFreeHeapSize(), (unsigned)xPortGetFreeHeapSize(), rows);
 }
 
+/* The two named application tasks live for the entire scheduler session.
+ * Read just their counters and idle time. The monitor itself is running,
+ * so all three counters include their most recent switch-out. */
+static void sampleCpu(void)
+{
+    static TaskHandle_t mainTask, auxTask;
+    static CpuCounters previousCpu;
+    static bool primed;
+    if (MAILBOX->scene != DASHBOARD) {
+        primed = false;
+        return;
+    }
+    if (!mainTask) mainTask = xTaskGetHandle(MAIN_TASK);
+    if (!auxTask) auxTask = xTaskGetHandle(AUX_TASK);
+    if (!mainTask || !auxTask) return;
+    /* A task switch could tear a 64-bit counter on the 32-bit R5F. */
+    taskENTER_CRITICAL();
+    CpuCounters now = {
+        .total=portGET_RUN_TIME_COUNTER_VALUE(),
+        .idle=ulTaskGetIdleRunTimeCounter(),
+        .main=ulTaskGetRunTimeCounter(mainTask),
+        .aux=ulTaskGetRunTimeCounter(auxTask)
+    };
+    taskEXIT_CRITICAL();
+    CpuSample sample;
+    if (primed && cpuDelta(previousCpu,now,&sample))
+        cpuPublish(&MAILBOX->cpu[CPU_INDEX],sample);
+    previousCpu = now;
+    primed = true;
+}
+
 static void taskMonitor(void *args)
 {
     (void)args;
     const TickType_t period = pdMS_TO_TICKS(RTOS_MONITOR_PERIOD_MS);
+    const TickType_t graph = pdMS_TO_TICKS(CPU_PERIOD_MS);
     sampleTasks(false);
-    lastSample = xTaskGetTickCount();
+    lastCpu = lastSample = xTaskGetTickCount();
     for (;;) {
-        /* Maintain a recent CPU baseline silently. A command wakes both
-         * monitors for fresh snapshots even if the renderer is stopped. */
-        SemaphoreP_pend(&request, period);
+        /* A CLI wake must neither shorten a graph interval nor reset its
+         * baseline. Keep the full task/stack scan on its own schedule. */
+        TickType_t now = xTaskGetTickCount();
+        TickType_t age = now-lastCpu;
+        TickType_t fullAge = now-lastSample;
+        if (age < graph && fullAge < period) {
+            TickType_t wait = graph-age;
+            if (period-fullAge < wait) wait = period-fullAge;
+            SemaphoreP_pend(&request,wait);
+        }
+        now = xTaskGetTickCount();
+        if (now-lastCpu >= graph) {
+            lastCpu = now;
+            sampleCpu();
+        }
         uint32_t ticket = MAILBOX->reportRequest;
         barrier();
-        if (ticket != ready) {
-            sampleTasks(true);
-            barrier();
-            ready = ticket;
-        } else {
-            sampleTasks(false);
+        bool requested = ticket != ready;
+        if (requested || now-lastSample >= period) {
+            sampleTasks(requested);
+            lastSample = xTaskGetTickCount();
+            if (requested) {
+                barrier();
+                ready = ticket;
+            }
         }
-        lastSample = xTaskGetTickCount();
     }
 }
 
@@ -144,8 +195,10 @@ void yieldToMonitor(void)
 {
     /* Continuous rendering can keep the low-priority monitor from running
      * indefinitely. Yield a tick only for a due baseline or CLI request. */
+    TickType_t now = xTaskGetTickCount();
     if (MAILBOX->reportRequest != ready ||
-        xTaskGetTickCount() - lastSample >= pdMS_TO_TICKS(RTOS_MONITOR_PERIOD_MS))
+        now-lastSample >= pdMS_TO_TICKS(RTOS_MONITOR_PERIOD_MS) ||
+        (MAILBOX->scene == DASHBOARD && now-lastCpu >= pdMS_TO_TICKS(CPU_PERIOD_MS)))
         vTaskDelay(1);
 }
 #endif

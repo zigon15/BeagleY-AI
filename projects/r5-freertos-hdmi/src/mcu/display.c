@@ -1,5 +1,7 @@
 #include "display.h"
 #include "present.h"
+#include "video.h"
+#include "scaler.h"
 #include "gtc_time.h"
 #include "ipc.h"
 #include <drivers/soc.h>
@@ -12,15 +14,20 @@
 #include <kernel/dpl/SemaphoreP.h>
 
 /* J722S DSS1 DPI0 (zero-based VP0 in the device tree) is VP1 in the
- * register map. One full-size unscaled VID plane feeds OVR1 and VP1. */
+ * register map. In preview mode VID scales NV12 under a 1:1 ARGB VIDL1. */
 static CSL_dss_commonRegs *const dss = (void *)CSL_DSS1_COMMON_BASE;
 static CSL_dss_vidRegs *const vid = (void *)CSL_DSS1_VID_BASE;
+static CSL_dss_vidl1Regs *const lite = (void *)CSL_DSS1_VIDL1_BASE;
 static CSL_dss_ovr1Regs *const overlay = (void *)CSL_DSS1_OVR1_BASE;
 static CSL_dss_vp1Regs *const vp = (void *)CSL_DSS1_VP1_BASE;
 static HwiP_Object irq;
 static SemaphoreP_Object sync;
 static bool irqInstalled;
 static Presentation screen;
+static VideoPlane video;
+static Canvas view[SCANOUT_BUFFERS];
+static bool overlayActive;
+static unsigned videoWidth, videoHeight;
 static uint32_t *address[SCANOUT_BUFFERS];
 static FrameSample timing[SCANOUT_BUFFERS];
 static bool sawLine;
@@ -56,14 +63,69 @@ static void dpiPins(void)
     Pinmux_config(pins, PINMUX_DOMAIN_ID_MAIN);
 }
 
+static void initVideo(void)
+{
+    uint32_t n = lite->BUF_SIZE_STATUS & CSL_DSS_VIDL1_BUF_SIZE_STATUS_BUFSIZE_MASK;
+    lite->BUF_THRESHOLD = ((n-1)<<16) | (n/2);
+    lite->MFLAG_THRESHOLD = ((2*n/3)<<16) | (n/3);
+    lite->PRELOAD = n/2;
+    lite->BA_EXT_0 = lite->BA_EXT_1 = 0;
+    lite->PIXEL_INC = lite->ROW_INC = 1;
+    lite->GLOBAL_ALPHA = 255;
+    lite->PICTURE_SIZE = ((HEIGHT-1)<<16) | (WIDTH-1);
+    vid->BA_UV_EXT_0 = vid->BA_UV_EXT_1 = 0;
+    vid->ROW_INC_UV = 1;
+    videoWidth = videoHeight = 0;
+    videoColorInit(vid);
+}
+
 static void armLatest(void)
 {
-    if (vp->CONTROL & CSL_DSS_VP1_CONTROL_GOBIT_MASK)
-        return;
+    if (video.pending || (vp->CONTROL & CSL_DSS_VP1_CONTROL_GOBIT_MASK)) return;
     unsigned slot = presentArm(&screen);
-    if (slot == NO_BUFFER)
-        return;
-    vid->BA_0 = vid->BA_1 = (uintptr_t)address[slot];
+    bool flip = slot != NO_BUFFER;
+    if (!flip) slot = screen.front;
+    Canvas c = view[slot];
+    if (!c.w && !overlayActive) {
+        if (!flip) return;
+        vid->BA_0 = vid->BA_1 = (uintptr_t)address[slot];
+    } else {
+        if (!videoArm(&video,&MAILBOX->frames,c.w != 0,flip)) return;
+        if (c.w) {
+            lite->BA_0 = lite->BA_1 = (uintptr_t)address[slot];
+            lite->ATTRIBUTES = CSL_DSS_VIDL1_ATTRIBUTES_ENABLE_MASK |
+                CSL_DSS_VIDL1_ATTRIBUTES_PREMULTIPLYALPHA_MASK |
+                (CSL_DSS_VIDL1_ATTRIBUTES_FORMAT_VAL_ARGB32_8888 << CSL_DSS_VIDL1_ATTRIBUTES_FORMAT_SHIFT);
+            overlay->ATTRIBUTES[1] = CSL_DSS_OVR1_ATTRIBUTES_ENABLE_MASK |
+                (CSL_DSS_OVR1_ATTRIBUTES_CHANNELIN_VAL_VIDL1 << CSL_DSS_OVR1_ATTRIBUTES_CHANNELIN_SHIFT);
+            if (video.next.generation) {
+                uint32_t base = (uintptr_t)framePixels(video.next);
+                vid->BA_0 = vid->BA_1 = base;
+                vid->BA_UV_0 = vid->BA_UV_1 = base + WIDTH*HEIGHT;
+                if (videoWidth != (unsigned)c.w || videoHeight != (unsigned)c.h) {
+                    videoWidth = c.w;
+                    videoHeight = c.h;
+                    videoSize(vid,videoWidth,videoHeight);
+                }
+                overlay->ATTRIBUTES[0] = CSL_DSS_OVR1_ATTRIBUTES_ENABLE_MASK |
+                    ((uint32_t)c.x << CSL_DSS_OVR1_ATTRIBUTES_POSX_SHIFT) |
+                    ((uint32_t)c.y << CSL_DSS_OVR1_ATTRIBUTES_POSY_SHIFT);
+            } else {
+                videoWidth = videoHeight = 0;
+                overlay->ATTRIBUTES[0] = vid->ATTRIBUTES = 0;
+            }
+        } else {
+            videoWidth = videoHeight = 0;
+            lite->ATTRIBUTES = overlay->ATTRIBUTES[1] = 0;
+            vid->SIZE = vid->PICTURE_SIZE;
+            vid->BA_0 = vid->BA_1 = (uintptr_t)address[slot];
+            vid->ATTRIBUTES = CSL_DSS_VID_ATTRIBUTES_ENABLE_MASK |
+                (CSL_DSS_VID_ATTRIBUTES_FORMAT_VAL_XRGB32_8888 << CSL_DSS_VID_ATTRIBUTES_FORMAT_SHIFT);
+            overlay->ATTRIBUTES[0] = CSL_DSS_OVR1_ATTRIBUTES_ENABLE_MASK;
+        }
+        overlayActive = c.w != 0;
+    }
+    barrier();
     vp->CONTROL |= CSL_DSS_VP1_CONTROL_GOBIT_MASK;
 }
 
@@ -72,18 +134,28 @@ static void vsync(void *arg)
     (void)arg;
     uint32_t status = dss->VP_IRQSTATUS_0;
     uint32_t pipe = dss->VID_IRQSTATUS_0;
+    uint32_t pipeLite = dss->VID_IRQSTATUS_1;
     dss->VP_IRQSTATUS_0 = status;
     dss->VID_IRQSTATUS_0 = pipe;
+    dss->VID_IRQSTATUS_1 = pipeLite;
     dss->DISPC_IRQSTATUS = dss->DISPC_IRQSTATUS;
     (void)dss->DISPC_IRQSTATUS;
-    if (pipe & CSL_DSS_COMMON_VID_IRQSTATUS_0_VIDBUFFERUNDERFLOW_IRQ_MASK)
+    if ((pipe | pipeLite) & CSL_DSS_COMMON_VID_IRQSTATUS_0_VIDBUFFERUNDERFLOW_IRQ_MASK)
         ++MAILBOX->underflows;
     if (status & CSL_DSS_COMMON_VP_IRQSTATUS_0_VPVSYNC_IRQ_MASK) {
         lastVsync = gtcLow();
         ++MAILBOX->vsyncs;
         /* A pending GO still owns both addresses. Only the display IRQ
          * retires the old front buffer, even if the render task is busy. */
-        if (presentVsync(&screen, (vp->CONTROL & CSL_DSS_VP1_CONTROL_GOBIT_MASK) != 0)) {
+        bool busy = (vp->CONTROL & CSL_DSS_VP1_CONTROL_GOBIT_MASK) != 0;
+        if (videoVsync(&video,&MAILBOX->frames,busy)) {
+            const FrameInfo *f = frameInfo(&MAILBOX->frames,video.front);
+            if (f && f->id) {
+                ++MAILBOX->camera.shown;
+                MAILBOX->camera.latencyUs = gtcToUsec(lastVsync-f->timestamp,gtcFrequency());
+            }
+        }
+        if (presentVsync(&screen,busy)) {
             ++MAILBOX->presented;
             resolve(screen.front,lastVsync,true);
             /* A repeated refresh never releases a producer credit. IPC
@@ -94,10 +166,21 @@ static void vsync(void *arg)
         } else if (screen.live) {
             ++MAILBOX->repeated;
         }
+        /* Snapshot the confirmed plane before programming a new shadow
+         * address. Never wait for UART or touch pixel memory in the ISR. */
+        VideoReport *r = &MAILBOX->video;
+        uint32_t ticket = r->request;
+        if (!busy && ticket != r->done) {
+            videoReadback(vid,r);
+            r->vsync = MAILBOX->vsyncs;
+            r->generation = video.front.generation;
+            barrier();
+            r->done = ticket;
+        }
         /* Arm the next FIFO address as soon as the previous one retires.
          * Mailbox normally waits for the late line IRQ; fall back to
          * VSync if the programmed line interrupt is absent. */
-        if (MAILBOX->mode == PRESENT_FIFO || !sawLine)
+        if ((MAILBOX->mode == PRESENT_FIFO && screen.ready != NO_BUFFER) || !sawLine)
             armLatest();
         sawLine = false;
         SemaphoreP_post(&sync);
@@ -126,6 +209,11 @@ static bool startScanout(uint32_t *pixels)
         return false;
     dss->DSS_CBA_CFG = (dss->DSS_CBA_CFG & ~0x3fu) | 1;
     dss->DISPC_GLOBAL_MFLAG_ATTRIBUTE = 2;
+    /* Only a completed reset guarantees that abandoned DMA reads ended. */
+    videoReset(&video,&MAILBOX->frames);
+    overlayActive = false;
+    for (unsigned i = 0; i < SCANOUT_BUFFERS; ++i) view[i] = (Canvas){0};
+    initVideo();
     vid->BUF_THRESHOLD = ((fifo-1) << 16) | (fifo/2);
     vid->MFLAG_THRESHOLD = ((2*fifo/3) << 16) | (fifo/3);
     vid->PRELOAD = fifo/2;
@@ -228,6 +316,7 @@ bool displayQueue(Renderer *r)
         enum QueueResult result = presentQueue(&screen, MAILBOX->mode);
         if (result != QUEUE_FULL) {
             r->sample.ready = gtcLow();
+            view[r->back] = r->video;
             ++MAILBOX->rendered;
             if (result == REPLACED) {
                 ++MAILBOX->discarded;

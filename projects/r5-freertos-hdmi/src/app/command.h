@@ -8,12 +8,18 @@ typedef struct {
     char bytes[LINE_BYTES], draft[LINE_BYTES], history[HISTORY][LINE_BYTES];
     unsigned used, cursor, draftCursor, next, count, depth;
     unsigned escape, parameter;
+    unsigned value;
     bool overflow, cr;
 } CommandLine;
 
 enum Input {
     IGNORE, ECHO, ERASE, REDRAW, EMPTY, TOO_LONG, UNKNOWN, HELP, STATUS, CLOCKS,
-    MONITOR, RETRY, RESET_BOOT, PROFILE, MODE_MAILBOX, MODE_FIFO, STATS_CMD, BENCH_CMD
+    MONITOR, RETRY, RESET_BOOT, PROFILE, MODE_MAILBOX, MODE_FIFO, STATS_CMD, BENCH_CMD,
+    CAM_PROBE, CAM_START, CAM_STOP, CAM_TEST, CAM_PATTERN, CAM_EXPOSURE, CAM_GAIN,
+    CAM_RAW, CAM_GRAY, CAM_RGB, CAM_AUTO, CAM_WB, CAM_SATURATION, CAM_CONTRAST,
+    CAM_GAMMA, CAM_CCM, CAM_METER, CAM_RESPONSE, CAM_DPC, CAM_NOISE,
+    CAM_DSS, CAM_STATUS, CAM_MODES, CAM_BENCH,
+    DEMO_PLOTS, DEMO_IMAGES, DEMO_CAMERA, DEMO_PREVIEW
 };
 
 enum Input commandInput(CommandLine *line, uint8_t ch);

@@ -6,7 +6,7 @@
 /* GTC ticks on both R5Fs. Subtract low words modulo 2^32 for short
  * intervals, accumulate in 64 bits and convert only when reporting. */
 enum Stage {
-    SIGNAL, PLOT, SUBMIT, RING_WAIT, QUEUE_WAIT, RESTORE, STROKES, GLYPHS, RECTANGLES,
+    SIGNAL, RGB_CONVERT, RGB_BINS, PLOT, SUBMIT, RING_WAIT, QUEUE_WAIT, RESTORE, STROKES, GLYPHS, RECTANGLES,
     CLEAN, RENDER_TIME, BUFFER_WAIT, READY_WAIT, TOTAL_TIME, STAGE_COUNT
 };
 enum { PROFILE_FRAMES = 120, WARMUP_FRAMES = 6 };
@@ -26,7 +26,7 @@ typedef struct {
 } FrameSample;
 
 typedef struct {
-    uint32_t ticket, count, shown, dropped;
+    uint32_t ticket, count, shown, dropped, rgbCount;
     uint32_t firstShown, lastShown, vsyncs, repeats, underflows;
     uint64_t totals[COUNTER_COUNT];
     uint32_t ticks[STAGE_COUNT][PROFILE_FRAMES];
@@ -44,14 +44,19 @@ static inline bool profileRender(Profile *p, const FrameSample *s, const RenderS
         return false;
     if (p->ticket != s->ticket) {
         p->ticket = s->ticket;
-        p->count = p->shown = p->dropped = 0;
+        p->count = p->shown = p->dropped = p->rgbCount = 0;
         p->firstShown = p->lastShown = 0;
         for (unsigned i = 0; i < COUNTER_COUNT; ++i) p->totals[i] = 0;
     }
     if (p->count == PROFILE_FRAMES)
         return false;
-    for (unsigned i = 0; i < READY_WAIT; ++i)
-        p->ticks[i][p->count] = s->ticks[i];
+    /* A second refresh of the same camera frame has no RGB work. Keep
+     * per-capture percentiles separate from per-render measurements. */
+    for (unsigned i = 0; i < READY_WAIT; ++i) {
+        unsigned index = i == RGB_CONVERT || i == RGB_BINS ? p->rgbCount : p->count;
+        p->ticks[i][index] = s->ticks[i];
+    }
+    if (s->ticks[RGB_CONVERT] || s->ticks[RGB_BINS]) ++p->rgbCount;
     if (stats)
         for (unsigned i = 0; i < COUNTER_COUNT; ++i)
             p->totals[i] += stats->value[i];
@@ -85,6 +90,7 @@ static inline unsigned profileFps10(const Profile *p, uint32_t hz)
 static inline TimeRange profileRange(const Profile *p, enum Stage stage)
 {
     unsigned count = stage < READY_WAIT ? p->count : p->shown;
+    if (stage == RGB_CONVERT || stage == RGB_BINS) count = p->rgbCount;
     if (!count) return (TimeRange){0};
     uint32_t sorted[PROFILE_FRAMES];
     uint64_t sum = 0;

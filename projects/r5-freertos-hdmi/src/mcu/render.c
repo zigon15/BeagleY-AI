@@ -9,18 +9,32 @@ typedef struct {
     Canvas clip;
     uint32_t *pixels, *dirty;
     uint32_t *counts;
+    bool alpha;
 } Brush;
 
-static bool valid(const Batch *f)
+static bool valid(const Renderer *r, const Batch *f)
 {
     if (f->commands > MAX_COMMANDS || f->points > MAX_POINTS ||
         (f->flags & ~(BEGIN_FRAME | END_FRAME)))
         return false;
     for (unsigned i = 0; i < f->commands; ++i) {
         const Command *cmd = &f->cmd[i];
-        if (cmd->first + cmd->count > f->points || cmd->op > BLIT || !gfxValidCanvas(cmd->canvas))
+        if (cmd->first + cmd->count > f->points || cmd->op > CAMERA_VIEW || !gfxValidCanvas(cmd->canvas))
             return false;
-        if (cmd->op >= CLEAR) {
+        if (cmd->op == CAMERA_VIEW) {
+            if (cmd->count || i || !(f->flags & BEGIN_FRAME) || cmd->canvas.surface != SCREEN ||
+                cmd->canvas.w < WIDTH/2 || cmd->canvas.h < HEIGHT/2)
+                return false;
+        } else if (cmd->op == IMAGE) {
+            const ImageDraw *d = &cmd->image;
+            const FrameInfo *info = frameInfo(r->frames,d->frame);
+            if (!info || !r->frames->bank[d->frame.bank].slots[d->frame.slot].refs[SUBMISSION] ||
+                cmd->count || !d->dest.w || !d->dest.h ||
+                !d->crop.w || !d->crop.h || d->crop.x < 0 || d->crop.y < 0 ||
+                d->crop.x+d->crop.w > info->width || d->crop.y+d->crop.h > info->height ||
+                (d->flags & ~(FLIP_X|FLIP_Y|FIT)))
+                return false;
+        } else if (cmd->op >= CLEAR) {
             if (cmd->count || (cmd->op != CLEAR && cmd->canvas.surface != SCREEN) ||
                 (cmd->op == BLIT && (cmd->source.surface != OFFSCREEN || !gfxValidCanvas(cmd->source))))
                 return false;
@@ -59,7 +73,10 @@ static inline void shade(Brush *t, unsigned n, uint32_t rgb, unsigned alpha)
         uint32_t old = t->pixels[n], rb = 0xff00ff, g = 0x00ff00;
         unsigned inv = 256 - alpha;
         rgb = ((((old & rb)*inv + (rgb & rb)*alpha) >> 8) & rb) |
-              ((((old & g)*inv + (rgb & g)*alpha) >> 8) & g);
+               ((((old & g)*inv + (rgb & g)*alpha) >> 8) & g);
+        if (t->alpha) rgb |= (alpha+(((old>>24)*inv)>>8))<<24;
+    } else if (t->alpha) {
+        rgb |= 0xff000000u;
     }
     t->pixels[n] = rgb;
 }
@@ -77,6 +94,7 @@ static inline void pixel(Brush *t, int x, int y, uint32_t rgb, unsigned alpha)
 }
 
 #include "strokes.h"
+#include "images.h"
 
 static void label(Brush *t, Point at, const Command *c)
 {
@@ -146,10 +164,11 @@ void renderInit(Renderer *r, Surface front, Surface back, Surface third,
 
 bool renderBatch(Renderer *r, const Batch *f)
 {
-    if (!!(f->flags & BEGIN_FRAME) == r->open || !valid(f))
+    if (!!(f->flags & BEGIN_FRAME) == r->open || !valid(r,f))
         return false;
     Target *back = &r->buffers[r->back];
     if (!r->open) {
+        r->video = (Canvas){0};
         uint32_t start = r->timer ? r->timer() : 0;
         if (r->sample.diagnostics)
             memset(&r->stats,0,sizeof(r->stats));
@@ -158,13 +177,20 @@ bool renderBatch(Renderer *r, const Batch *f)
             r->sample.ticks[RESTORE] += r->timer() - start;
     }
     for (unsigned i = 0; i < f->commands; ++i) {
-        const Command cmd = f->cmd[i];
+        Command cmd = f->cmd[i];
+        if (cmd.op == CAMERA_VIEW) {
+            r->video = cmd.canvas;
+            continue;
+        }
         bool screen = cmd.canvas.surface == SCREEN;
         Brush t = {cmd.canvas, screen ? back->pixels : r->offscreen, screen ? back->dirty : NULL,
-                   r->sample.diagnostics ? r->stats.value : NULL};
+                   r->sample.diagnostics ? r->stats.value : NULL, screen && r->video.w};
+        if (t.alpha && cmd.op < CLEAR) cmd.rgb |= 0xff000000u;
         const Point *p = f->point+cmd.first;
         uint32_t start = r->timer ? r->timer() : 0;
-        if (cmd.op >= CLEAR)
+        if (cmd.op == IMAGE)
+            drawImage(&t,&cmd.image,r->frames);
+        else if (cmd.op >= CLEAR)
             rectangle(r, &t, &cmd);
         else if (cmd.op == TEXT)
             label(&t, *p, &cmd);

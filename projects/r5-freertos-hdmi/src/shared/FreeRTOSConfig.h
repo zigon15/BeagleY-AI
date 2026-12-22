@@ -6,3 +6,4 @@
 #define configRUN_TIME_COUNTER_TYPE uint64_t
 #define portGET_RUN_TIME_COUNTER_VALUE() ClockP_getTimeUsec()
 #define INCLUDE_xTaskDelayUntil 1
+#define INCLUDE_xTaskGetHandle 1

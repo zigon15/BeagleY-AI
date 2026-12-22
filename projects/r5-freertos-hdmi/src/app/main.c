@@ -12,6 +12,7 @@
 #include "ipc.h"
 #include <string.h>
 #include "demo.h"
+#include "scenes.h"
 #include "rtosprint.h"
 
 static StaticTask_t task;
@@ -22,6 +23,23 @@ static uint8_t highStack[4096] __attribute__((aligned(32)));
 static uint8_t lowStack[4096] __attribute__((aligned(32)));
 static uint64_t previous;
 static Graphics graphics;
+/* The WKUP producer owns SUBMISSION counts. Hand each asynchronous image
+ * loan back only after the MCU consumed that batch or discarded it on retry. */
+static struct {
+    uint32_t sequence;
+    unsigned count;
+    FrameHandle handles[MAX_COMMANDS];
+} loans[BATCH_SLOTS];
+
+static void collect(void)
+{
+    for (unsigned i = 0; i < BATCH_SLOTS; ++i) {
+        if (!loans[i].count || !sequenceReached(MAILBOX->consumed,loans[i].sequence)) continue;
+        barrier();
+        while (loans[i].count)
+            frameRelease(&MAILBOX->frames,loans[i].handles[--loans[i].count],SUBMISSION);
+    }
+}
 
 static bool submitBatch(void *context, const Batch *b)
 {
@@ -32,6 +50,21 @@ static bool submitBatch(void *context, const Batch *b)
         return false;
     uint32_t copying = gtcLow();
     unsigned slot = (next-1) % BATCH_SLOTS;
+    collect();
+    if (graphics.frames) {
+        if (graphics.frames != &MAILBOX->frames) return false;
+        for (unsigned i = 0; i < b->commands; ++i) {
+            if (b->cmd[i].op != IMAGE) continue;
+            FrameHandle h = b->cmd[i].image.frame;
+            if (!frameRetain(graphics.frames,h,SUBMISSION)) {
+                while (loans[slot].count)
+                    frameRelease(graphics.frames,loans[slot].handles[--loans[slot].count],SUBMISSION);
+                return false;
+            }
+            loans[slot].handles[loans[slot].count++] = h;
+        }
+        loans[slot].sequence = next;
+    }
     Batch *dst = payloadSlot(slot);
     dst->commands = b->commands;
     dst->points = b->points;
@@ -43,6 +76,7 @@ static bool submitBatch(void *context, const Batch *b)
         /* Plotting may have flushed several batches already. Exclude
          * submission and ring stalls from the transform/downsample time. */
         sample->ticks[PLOT] = before - sample->start - sample->ticks[SIGNAL]
+            - sample->ticks[RGB_CONVERT] - sample->ticks[RGB_BINS]
             - sample->ticks[RING_WAIT] - sample->ticks[SUBMIT];
         sample->ticks[RING_WAIT] += copying - before;
         sample->ticks[SUBMIT] += gtcLow() - copying;
@@ -211,6 +245,9 @@ static void plotTask(void *arg)
         }
         uint64_t start = ClockP_getTimeUsec();
         if (running && demoInit(gfxCanvas(0, 0, WIDTH, HEIGHT))) {
+            uint32_t hz = gtcFrequency();
+            collect();
+            unsigned lastScene = UINT32_MAX;
             plotStatus = PLOTTING;
             /* Each new display session starts with no outstanding frames.
              * Commands can span multiple batches; only END_FRAME counts. */
@@ -232,12 +269,22 @@ static void plotTask(void *arg)
                 if (ticket) ++index;
                 FrameSample sample = {.ticket=measure ? ticket : 0,
                     .diagnostics=measure && MAILBOX->measurement == COUNTERS, .start=gtcLow()};
-                if (!demoGenerate(ms))
+                unsigned scene = MAILBOX->scene;
+                bool changed = scene != lastScene;
+                if (scene == PLOTS && changed && lastScene != UINT32_MAX &&
+                    !demoInit(gfxCanvas(0,0,WIDTH,HEIGHT))) break;
+                if (scene == PLOTS && !demoGenerate(ms))
                     break;
                 sample.ticks[SIGNAL] = gtcLow() - sample.start;
                 gfxBegin(&graphics, submitBatch, &sample);
-                if (!demoDraw(&graphics) || !gfxPresent(&graphics))
+                bool drawn = scene == PLOTS ? demoDraw(&graphics) :
+                    drawScene(&graphics,MAILBOX,scene,changed,ms,
+                              (SceneClock){hz,gtcLow,measure ? &sample : NULL});
+                if (!drawn || !gfxPresent(&graphics)) {
+                    gfxAbort(&graphics);
                     break;
+                }
+                lastScene = scene;
                 ++submittedFrames;
                 /* FIFO samples on the confirmed VSync for the preceding
                  * frame. Mailbox can replace a ready frame before VSync. */

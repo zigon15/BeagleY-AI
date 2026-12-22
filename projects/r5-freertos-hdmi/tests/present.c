@@ -160,6 +160,8 @@ static void statistics(void)
     RenderStats counters = {.value={[DIRTY_SPANS]=13}};
     for (unsigned i = 0; i < PROFILE_FRAMES; ++i) {
         s.ticks[STROKES] = i;
+        s.ticks[RGB_CONVERT] = i%2 ? 0 : i+1;
+        s.ticks[RGB_BINS] = i%2 ? 0 : 7;
         assert(profileRender(&p,&s,&counters));
         assert(profileResolve(&p,&s,5,i%2 == 0) == (i+1 == PROFILE_FRAMES));
     }
@@ -167,11 +169,14 @@ static void statistics(void)
     assert(draw.min == 0 && draw.max == 119 && draw.average == 59);
     assert(draw.p95 == 113 && draw.p99 == 118 && p.shown == 60 && p.dropped == 60);
     assert(p.totals[DIRTY_SPANS] == 1560);
+    assert(p.rgbCount == 60 && profileRange(&p,RGB_CONVERT).average == 60);
+    assert(profileRange(&p,RGB_BINS).min == 7);
     assert(profileRange(&p,TOTAL_TIME).min == 29 && profileRange(&p,READY_WAIT).max == 9);
     assert(!profileRender(&p,&s,NULL) && !profileResolve(&p,&s,10,true));
     s.ticket = 2;
     assert(profileRender(&p,&s,NULL) && p.count == 1 && profileRange(&p,STROKES).min == 119);
     assert(!p.shown && !p.dropped && !p.totals[DIRTY_SPANS]);
+    assert(!p.rgbCount && !profileRange(&p,RGB_BINS).max);
     assert(!profileResolve(&p,&s,UINT32_MAX-9,true) && !profileFps10(&p,60000));
     assert(profileRender(&p,&s,NULL) && !profileResolve(&p,&s,990,true));
     assert(profileFps10(&p,60000) == 600);

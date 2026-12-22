@@ -9,11 +9,18 @@ typedef struct {
     bool manual, log, ready;
 } Axis;
 
+enum PlotStyle { PLOT_LINE, PLOT_BARS, PLOT_STEP };
+
 typedef struct {
     const float *x, *y;
     size_t count;
     uint32_t rgb;
     const char *name;
+    enum PlotStyle style;
+    const uint32_t *bins;
+    uint32_t *workspace;
+    size_t binCount;
+    float low, high;
 } Series;
 
 typedef struct Axes Axes;
@@ -45,6 +52,16 @@ Axes *plotTwinY(Figure *fig, Axes *primary);
 bool plotLine(Axes *ax, const float *x, const float *y, size_t count, uint32_t rgb,
               const char *name);   /* x == NULL uses sample indices */
 bool plotSetData(Axes *ax, unsigned index, const float *x, const float *y, size_t count);
+/* Equal-width bins cover [low, high], including high in the last bin.
+ * All arrays are borrowed. For raw samples supply a separate writable
+ * binCount-element workspace per series. It is rebuilt on each render;
+ * plotSetData with x == NULL can replace the samples. Precomputed counts
+ * can instead be updated in place. Histograms default to filled bars. */
+bool plotHistogram(Axes *ax, const float *samples, size_t count, uint32_t *workspace,
+                   size_t binCount, float low, float high, uint32_t rgb, const char *name);
+bool plotHistogramBins(Axes *ax, const uint32_t *bins, size_t binCount, float low, float high,
+                       uint32_t rgb, const char *name);
+bool plotHistogramStyle(Axes *ax, unsigned index, enum PlotStyle style);
 void plotTitle(Axes *ax, const char *title);
 void plotXLabel(Axes *ax, const char *label);
 void plotYLabel(Axes *ax, const char *label);

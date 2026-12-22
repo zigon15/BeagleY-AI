@@ -2,9 +2,17 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "frame.h"
 
 enum { WIDTH = 1920, HEIGHT = 1080, MAX_COMMANDS = 96, MAX_POINTS = 4096, TEXT_BYTES = 48 };
-enum { LINE, POLYLINE, TEXT, CLEAR, CACHE, BLIT };
+enum { LINE, POLYLINE, TEXT, CLEAR, CACHE, BLIT, IMAGE, CAMERA_VIEW };
+enum { FLIP_X = 1, FLIP_Y = 2, FIT = 4 };
+typedef struct { int16_t x, y; uint16_t w, h; } ImageRect;
+typedef struct {
+    FrameHandle frame;
+    ImageRect crop, dest;
+    uint8_t flags, opacity;
+} ImageDraw;
 enum { LEFT, CENTER, RIGHT, VERTICAL };
 enum { FONT14, FONT18, FONT22, FONT26, FONT32, FONT40, FONT52, FONT_COUNT };
 enum { SCREEN, OFFSCREEN };
@@ -63,6 +71,7 @@ typedef struct {
     union {
         char text[TEXT_BYTES];
         Canvas source;
+        ImageDraw image;
     };
 } Command;
 

@@ -243,6 +243,69 @@ static void separateFigures(void)
     }
 }
 
+static void histograms(void)
+{
+    reset();
+    Figure fig = plotFigure(gfxCanvas(20,10,81,51));
+    Axes *a = plotSubplot(&fig,1,1,1);
+    float samples[] = {-2,-1,0,0.99f,1,1.5f,2,3,4,5,NAN,INFINITY};
+    uint32_t bins[4], second[4] = {0,0,0,0};
+    assert(!plotHistogramBins(a,second,0,0,4,1,NULL));
+    assert(!plotHistogramBins(a,second,4,4,4,1,NULL));
+    assert(!plotHistogramBins(a,second,4,NAN,4,1,NULL));
+    assert(!plotHistogram(a,NULL,1,bins,4,0,4,1,NULL));
+    assert(plotHistogram(a,samples,12,bins,4,0,4,0xff0000,"Raw"));
+    assert(!plotXLog(a,true));
+    assert(plotHistogramBins(a,second,4,0,4,0x00ff00,"Counts"));
+    assert(!plotSetData(a,1,NULL,samples,3) && !plotSetData(a,0,samples,samples,3));
+    assert(!plotHistogramStyle(a,0,PLOT_LINE) && !plotHistogramStyle(a,2,PLOT_BARS));
+    assert(plotHistogramStyle(a,1,PLOT_STEP));
+    plotHysteresis(a,true);
+    begin();
+    assert(plotRender(&graphics,&fig));
+    finish();
+    assert(!memcmp(bins,(uint32_t[]){2,2,1,2},sizeof(bins)));
+    assert(a->x.min == 0 && a->x.max == 4 && a->y.min == 0 && a->y.max == 2);
+    assert(image[10*WIDTH+20] == 0xff0000 && image[10*WIDTH+100] == 0xff0000);
+    assert(!image[10*WIDTH+70] && image[35*WIDTH+70] == 0xff0000);
+    assert(!image[20*WIDTH+19] && !image[20*WIDTH+101]);
+    second[2] = 5;
+    assert(plotSetData(a,0,NULL,NULL,0));
+    begin();
+    assert(plotRender(&graphics,&fig));
+    finish();
+    assert(caches == 1 && a->y.max == 5 && !bins[0] && !bins[3]);
+    assert(image[10*WIDTH+70] == 0x00ff00 && !image[30*WIDTH+70]);
+    second[2] = 4;
+    begin();
+    assert(plotRender(&graphics,&fig));
+    finish();
+    assert(!caches && a->y.max == 5 && !image[10*WIDTH+70]);
+    assert(image[20*WIDTH+70] == 0x00ff00);
+    /* Manual axes must still re-bin incoming data and clip both ends. */
+    assert(plotXLim(a,1,3) && plotYLim(a,0,1));
+    assert(plotSetData(a,0,NULL,samples+4,1));
+    second[2] = 0;
+    begin();
+    assert(plotRender(&graphics,&fig));
+    finish();
+    assert(bins[1] == 1 && image[10*WIDTH+30] == 0xff0000);
+    assert(!image[10*WIDTH+19] && !image[10*WIDTH+101]);
+
+    static uint32_t many[4097];
+    for (unsigned i = 0; i < 4097; ++i) many[i] = i%2 ? 10 : 100;
+    fig = plotFigure(gfxOffscreen(17,3,300,130));
+    a = plotSubplot(&fig,1,1,1);
+    assert(plotXLog(a,true) && plotYLog(a,true));
+    assert(!plotHistogramBins(a,bins,4,0,4,1,NULL));
+    assert(plotHistogramBins(a,many,4097,1,1000,0xb4cc55,"Many"));
+    assert(plotHistogramStyle(a,0,PLOT_STEP));
+    begin();
+    assert(plotRender(&graphics,&fig));
+    finish();
+    assert(a->x.min > 0 && a->y.min > 0 && a->y.max >= 100 && batches >= 2);
+}
+
 static void invalid(void)
 {
     reset();
@@ -270,7 +333,8 @@ int main(int argc, char **argv)
     layout();
     dense();
     separateFigures();
+    histograms();
     invalid();
-    puts("@INFO Plot tests passed: 121 animation frames, clipping, layout, scaling, batching and validation\r");
+    puts("@INFO Plot tests passed: 121 animation frames, histograms, clipping, layout, scaling, batching and validation\r");
     return 0;
 }

@@ -10,6 +10,8 @@ typedef struct {
     Batch batch;
     BatchSink submit;
     void *context;
+    FrameStore *frames;
+    bool overlay;
 } Graphics;
 
 void gfxBegin(Graphics *g, BatchSink submit, void *context);
@@ -22,4 +24,9 @@ bool gfxText(Graphics *g, Canvas canvas, Point at, const char *text,
 /* Save the current contents of a screen rectangle as its static background. */
 bool gfxCache(Graphics *g, Canvas canvas);
 bool gfxBlit(Graphics *g, Canvas destination, Canvas source);
+/* The sink must retain any images it reads asynchronously before returning.
+ * The caller can release its original reference immediately after drawing. */
+bool gfxDrawFrame(Graphics *g, Canvas canvas, FrameStore *frames, ImageDraw draw);
+bool gfxCameraView(Graphics *g, Canvas viewport);
+void gfxAbort(Graphics *g);
 bool gfxPresent(Graphics *g);

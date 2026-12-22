@@ -16,8 +16,9 @@ static inline void classify(Renderer *r, unsigned start, unsigned width)
                 break;
             }
         }
-        /* Preserve even noncanonical XRGB data with bit 31 set via copy. */
-        r->color[s] = color & MIXED_SPAN ? MIXED_SPAN : color;
+        /* Opaque camera-overlay panels have bit 31 set. Only the exact
+         * sentinel value needs the copy path, even for a uniform span. */
+        r->color[s] = color;
     }
 }
 

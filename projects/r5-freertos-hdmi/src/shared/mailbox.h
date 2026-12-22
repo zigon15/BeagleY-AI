@@ -2,6 +2,8 @@
 
 #include "gfx.h"
 #include "profile.h"
+#include "camera_controls.h"
+#include "cpu_load.h"
 
 /* SBL clears the mailbox before releasing MCU. Both R5F applications map
  * this 64 KiB range as normal non-cacheable memory. */
@@ -26,6 +28,37 @@ typedef struct {
     bool pixelRead, resetRead;
 } ClockReport;
 
+enum VissStage { VISS_SUBMIT = 24, VISS_WAIT, VISS_DEQUEUE, VISS_EVENT };
+typedef struct {
+    uint32_t stage, elapsedUs, cfaMode, cfaRegister, dpc, control;
+    uint32_t rawStatus, noiseStatus, topStatus, lseError, lseIdle;
+} VissFailure;
+
+typedef struct {
+    volatile uint32_t request, done, action, state, sensor, captured, errors, skipped;
+    volatile uint32_t shown, latencyUs, fps10, stage, code, value, ispUs;
+    volatile uint32_t drops, overflows, crc, ecc, ispErrors;
+    volatile uint32_t yBitsBefore, yBitsAfter, colorConfig;
+    volatile CameraSettings settings;
+    volatile CameraReading reading;
+    volatile uint32_t samples, meterErrors, bars;
+    volatile uint32_t fitPhase, fitMs, fitFrames;
+    volatile uint32_t dpcActive, dpcCount, noiseLevel;
+    /* Alternate sums so WKUP can sample a complete count/time pair. */
+    volatile uint32_t ispFrames, ispTotalUs[2];
+    /* A failed job retains its DMA loans until reset. Keep the evidence
+     * across stop(), which clears the active filter state. */
+    VissFailure failure;
+} CameraReport;
+enum CameraState { CAMERA_IDLE, CAMERA_PROBED, CAMERA_STARTING, CAMERA_LIVE, CAMERA_PATTERN, CAMERA_FAILED };
+enum Scene { PLOTS, IMAGES, PREVIEW, DASHBOARD, RAW_VIEW, RGB_BARS };
+
+typedef struct {
+    volatile uint32_t request, done;
+    uint32_t attributes, base, uv, size, fir[4], center[2], side[2], csc[8];
+    uint32_t vsync, generation;
+} VideoReport;
+
 typedef struct {
     volatile uint32_t services, state, submitted, consumed, startedBatch;
     volatile uint32_t mode, rendered, presented, discarded, repeated;
@@ -41,6 +74,11 @@ typedef struct {
     FrameSample sample[BATCH_SLOTS];
     volatile uint32_t reportRequest, reportReady;
     char report[1280];
+    FrameStore frames;
+    CameraReport camera;
+    volatile uint32_t scene;
+    VideoReport video;
+    CpuFeed cpu[CPU_CORES];
 } Mailbox;
 
 _Static_assert(sizeof(Mailbox) <= 65536, "IPC MPU region overflow");

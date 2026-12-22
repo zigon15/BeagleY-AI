@@ -1,5 +1,81 @@
 #include <string.h>
 #include "command.h"
+#include "camera_controls.h"
+
+static bool number(const char **p, unsigned min, unsigned max, unsigned *out)
+{
+    const char *s = *p;
+    unsigned value = 0;
+    while (*s >= '0' && *s <= '9') {
+        value = value*10+(*s++-'0');
+        if (value > max) return false;
+    }
+    if (s == *p || value < min) return false;
+    *p = s;
+    *out = value;
+    return true;
+}
+
+static enum Input setting(CommandLine *line, const char *s)
+{
+    static const struct {
+        const char *key;
+        enum Input cmd;
+        unsigned min, max;
+    } options[] = {
+        {"exposure ",CAM_EXPOSURE,EXPOSURE_MIN,EXPOSURE_MAX},
+        {"gain ",CAM_GAIN,1,GAIN_MAX},
+        {"saturation ",CAM_SATURATION,0,SATURATION_MAX},
+        {"contrast ",CAM_CONTRAST,CONTRAST_MIN,CONTRAST_MAX},
+        {"gamma ",CAM_GAMMA,GAMMA_MIN,GAMMA_MAX}
+    };
+    line->value = 0;
+    if (!strcmp(s,"auto fast") || !strcmp(s,"auto normal")) {
+        line->value = s[5] == 'f' ? RESPONSE_FAST : RESPONSE_NORMAL;
+        return CAM_RESPONSE;
+    }
+    if (!strncmp(s,"noise ",6)) {
+        s += 6;
+        if (!strcmp(s,"off")) line->value = NOISE_OFF;
+        else if (!strcmp(s,"auto")) line->value = NOISE_AUTO;
+        else if (!strcmp(s,"low")) line->value = NOISE_LOW;
+        else if (!strcmp(s,"medium")) line->value = NOISE_MEDIUM;
+        else if (!strcmp(s,"high")) line->value = NOISE_HIGH;
+        else return UNKNOWN;
+        return CAM_NOISE;
+    }
+    if (!strncmp(s,"auto ",5) || !strncmp(s,"ccm ",4) || !strncmp(s,"dpc ",4)) {
+        bool all = s[0] == 'a';
+        enum Input cmd = all ? CAM_AUTO : s[0] == 'd' ? CAM_DPC : CAM_CCM;
+        s += all ? 5 : 4;
+        if (!strcmp(s,"on")) line->value = 1;
+        else if (strcmp(s,"off")) return UNKNOWN;
+        return cmd;
+    }
+    if (!strcmp(s,"meter h3a") || !strcmp(s,"meter raw")) {
+        line->value = s[6] == 'h';
+        return CAM_METER;
+    }
+    if (!strncmp(s,"wb ",3)) {
+        unsigned r,g,b;
+        s += 3;
+        if (!strcmp(s,"auto")) return CAM_WB;
+        if (!number(&s,WB_MIN,WB_MAX,&r) || *s++ != ' ' ||
+            !number(&s,WB_MIN,WB_MAX,&g) || *s++ != ' ' ||
+            !number(&s,WB_MIN,WB_MAX,&b) || *s) return UNKNOWN;
+        line->value = packWhite(r,g,b);
+        return CAM_WB;
+    }
+    for (unsigned i = 0; i < sizeof(options)/sizeof(*options); ++i) {
+        size_t n = strlen(options[i].key);
+        if (strncmp(s,options[i].key,n)) continue;
+        s += n;
+        enum Input cmd = options[i].cmd;
+        if ((cmd == CAM_EXPOSURE || cmd == CAM_GAIN) && !strcmp(s,"auto")) return cmd;
+        return number(&s,options[i].min,options[i].max,&line->value) && !*s ? cmd : UNKNOWN;
+    }
+    return UNKNOWN;
+}
 
 static enum Input parse(CommandLine *line)
 {
@@ -26,6 +102,26 @@ static enum Input parse(CommandLine *line)
     if (!strcmp(s,"bench") || !strcmp(s,"bench cached")) return BENCH_CMD;
     if (!strcmp(s,"mode mailbox")) return MODE_MAILBOX;
     if (!strcmp(s,"mode fifo")) return MODE_FIFO;
+    if (!strcmp(s,"demo plots")) return DEMO_PLOTS;
+    if (!strcmp(s,"demo images")) return DEMO_IMAGES;
+    if (!strcmp(s,"demo camera") || !strcmp(s,"demo dashboard")) return DEMO_CAMERA;
+    if (!strcmp(s,"demo preview")) return DEMO_PREVIEW;
+    if (!strncmp(s,"camera ",7)) {
+        s += 7;
+        if (!strcmp(s,"probe")) return CAM_PROBE;
+        if (!strcmp(s,"start")) return CAM_START;
+        if (!strcmp(s,"stop")) return CAM_STOP;
+        if (!strcmp(s,"test")) return CAM_TEST;
+        if (!strcmp(s,"pattern")) return CAM_PATTERN;
+        if (!strcmp(s,"gray")) return CAM_GRAY;
+        if (!strcmp(s,"rgb")) return CAM_RGB;
+        if (!strcmp(s,"dss")) return CAM_DSS;
+        if (!strcmp(s,"raw")) return CAM_RAW;
+        if (!strcmp(s,"status") || !strcmp(s,"stats")) return CAM_STATUS;
+        if (!strcmp(s,"modes")) return CAM_MODES;
+        if (!strcmp(s,"bench")) return CAM_BENCH;
+        return setting(line,s);
+    }
     return UNKNOWN;
 }
 

@@ -10,7 +10,7 @@
 #else
 #define PEER CSL_CORE_ID_MCU_R5FSS0_0
 #endif
-enum { FRAME_CLIENT = 4, FRAME_WAKE = 1, MONITOR_WAKE = 2 };
+enum { FRAME_CLIENT = 4, FRAME_WAKE = 1, MONITOR_WAKE = 2, CAMERA_WAKE = 3 };
 static SemaphoreP_Object doorbell;
 
 static void wake(uint16_t core, uint16_t client, uint32_t value, void *args)
@@ -21,8 +21,18 @@ static void wake(uint16_t core, uint16_t client, uint32_t value, void *args)
         return;
     if (value == MONITOR_WAKE)
         monitorWake();
+#ifdef BUILD_MCU_R5
+    else if (value == CAMERA_WAKE)
+        cameraWake();
+#endif
     else
         SemaphoreP_post(&doorbell);
+}
+
+void notifyCamera(void)
+{
+    __asm__ volatile ("dsb sy" ::: "memory");
+    (void)IpcNotify_sendMsg(PEER,FRAME_CLIENT,CAMERA_WAKE,0);
 }
 
 bool listenForFrames(void)
