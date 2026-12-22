@@ -71,7 +71,8 @@ def watch_build(name, project, key, args):
                 raise ValueError(f"No compatible build for {name}")
             desc, parts = deploy.snapshot(name, source)
 
-        candidate = deploy.Responder(key, desc, parts, args.force, args.window, args.block_size)
+        candidate = deploy.Responder(key, desc, parts, args.force, args.window, args.block_size,
+                                     getattr(args, "inflight_kib", 0))
         if current is None:
             current = candidate
         elif candidate.build != current.build:
@@ -121,9 +122,11 @@ Linux grows its compact ext4 seed on boot using systemd-growfs-root.
 On power-up, press Enter to boot locally, n to update now, or wait 3s for the network.
 Press d then 1 for profiled authenticated RX, or 6 for the same test with
 cycle profiling off. Compare --block-size 1024, 1280 and 1344 with --stats.
-The default is 128 x 1024 bytes per buffer; larger payloads use up to 64
-packets. The updated Boot Manager supports 1344 bytes and 24 in flight.
-Protocol v4 uses 64-bit byte offsets and authenticates each window before SD writes.
+Press c for the net> console. Use bench for read-only RX or benchloop to
+cycle the sample through reserved SD scratch and verify the final contents.
+The Boot Manager defaults to 32 x 1344 bytes and 12 windows in flight.
+The v5 credit extension groups windows; v4 selective requests repair missing packets.
+Both use 64-bit byte offsets and authenticate each window before SD writes.
 Reflash older Boot Manager cards once. All installations verify full files from SD.
 Compare --pace-us 100, 50, 25 and 0 with --stats. Leave the server running for
 three runs of each setting to see median elapsed time including confirmation.
@@ -135,10 +138,14 @@ Only bundles with a matching layout tag and verified SHA-256 entries are served.
                         help="minimum gap between data packets in microseconds (default: 0; old server: 100)")
     parser.add_argument("--no-batch", action="store_true",
                         help="disable Linux UDP segmentation (also disabled by nonzero pacing)")
+    parser.add_argument("--batch", type=int, choices=range(1, 33), default=32, metavar="1..32",
+                        help="maximum datagrams per UDP segmentation batch")
+    parser.add_argument("--rate-mbps", type=int, default=0, help="payload rate limit, Mbps (0: unlimited)")
+    parser.add_argument("--inflight-kib", type=int, default=0, help="v5 receive credit ceiling in KiB (whole windows)")
     parser.add_argument("--window", type=int, choices=deploy.WINDOWS, default=deploy.DEFAULT_WINDOW,
                         help="maximum packets per firmware buffer (default: %(default)s; negotiated with the board)")
-    parser.add_argument("--block-size", type=int, choices=deploy.PAYLOADS, default=1024,
-                        help="payload bytes (default: 1024)")
+    parser.add_argument("--block-size", type=int, choices=deploy.PAYLOADS, default=1344,
+                        help="payload bytes (default: 1344; use 1024 for older cards)")
     parser.add_argument("--stats", action="store_true", help="report request timing, pacing and retransmissions")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--force", action="store_true", help="rewrite even unchanged artifacts on the card")
@@ -146,6 +153,10 @@ Only bundles with a matching layout tag and verified SHA-256 entries are served.
     args = parser.parse_args()
     if not 0 <= args.pace_us <= 1000:
         parser.error("--pace-us must be between 0 and 1000")
+    if not 0 <= args.rate_mbps <= 1000 or args.rate_mbps and args.pace_us:
+        parser.error("--rate-mbps must be 0..1000 and cannot be combined with --pace-us")
+    if not 0 <= args.inflight_kib <= 16384:
+        parser.error("--inflight-kib must be 0..16384")
 
     options = deploy.bundles(ROOT)
     keyfile = ROOT / "build/netboot/work/netboot.key"
@@ -171,7 +182,8 @@ Only bundles with a matching layout tag and verified SHA-256 entries are served.
     key = deploy.read_key(keyfile)
     network = local_network(deploy.SERVER)
     with watch_build(name, project, key, args) as latest:
-        deploy.serve(name, latest, network, pace_us=args.pace_us, stats=args.stats, batch=not args.no_batch)
+        deploy.serve(name, latest, network, pace_us=args.pace_us, stats=args.stats, batch=not args.no_batch,
+                     batch_size=args.batch, rate_mbps=args.rate_mbps)
 
 
 if __name__ == "__main__":

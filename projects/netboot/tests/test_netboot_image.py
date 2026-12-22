@@ -102,6 +102,32 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual((updated.force, updated.window, updated.block_size), (1, 16, 1280))
                 self.assertEqual(fat("mcopy", self.cache / "boot.img", "::app", "-"), b"updated firmware")
 
+    def test_server_uses_existing_card_key(self):
+        self.make_sd()
+        keyfile = self.root / "build/netboot/work/netboot.key"
+        keyfile.parent.mkdir(parents=True)
+        keyfile.write_bytes(bytes(range(32)))
+        with (patch.object(netboot, "ROOT", self.root),
+              patch.object(netboot.sys, "argv", ["netboot.py", "sample"]),
+              patch.object(netboot, "local_network", return_value=None),
+              patch.object(deploy, "serve") as serve,
+              patch.object(netboot, "watch_build") as watch):
+            netboot.main()
+            self.assertEqual(watch.call_args.args[2], bytes(range(32)))
+            self.assertEqual(watch.call_args.args[3].block_size, 1344)
+            serve.assert_called_once()
+
+    def test_server_requires_card_key_before_serving(self):
+        self.make_sd()
+        with (patch.object(netboot, "ROOT", self.root),
+              patch.object(netboot.sys, "argv", ["netboot.py", "sample"]),
+              patch.object(netboot.sys, "stderr", io.StringIO()) as errors,
+              patch.object(deploy, "serve") as serve):
+            with self.assertRaises(SystemExit):
+                netboot.main()
+            self.assertIn("Build the WKUP card first", errors.getvalue())
+            serve.assert_not_called()
+
     def test_rtos_cache_and_deterministic_fat(self):
         self.make_sd()
         desc, parts = self.prepare()

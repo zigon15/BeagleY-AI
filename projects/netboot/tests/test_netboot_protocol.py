@@ -171,6 +171,38 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(packets[1][0][-1], limit - start)
         self.assertIn("Benchmark complete", text)
 
+    def test_stream_requires_negotiation_and_bounded_aligned_credit(self):
+        self.data = b"\x30\x82" + bytes(900000)
+        self.parts = (self.data, b"", b"", b"", b"")
+        self.desc = deploy.manifest("stream", {"tiboot3.bin": self.data})
+        mode = (64 << 8) | deploy.STREAM | deploy.BENCHMARK | (64 << 16)
+        grant = deploy.GRANT + 1
+        requests = [self.request(0, 64 << 8), self.request(grant, 1, version=5),
+                    self.request(0, mode), self.request(grant, 4, version=5),
+                    self.request(grant, 1, offset=1344, version=5),
+                    self.request(grant, 3, version=4), self.request(grant, 3, version=5),
+                    self.request(1, 1 << 31), self.request(deploy.BENCH_DONE)]
+        packets, text = self.serve(requests, block_size=1344, inflight_kib=126)
+        self.assertEqual(len(packets), 2 + 96 + 1 + 1)
+        self.assertEqual(b''.join(p for h,p in packets[2:98]), self.data[:96*1344])
+        self.assertIn("v5, 32 x 1344", text)
+        self.assertEqual(packets[98], packets[33])
+
+    def test_scratch_benchmark_stops_at_last_complete_window(self):
+        root = bytes(2 << 20)
+        self.parts = (self.data, b"", b"", b"", root)
+        self.desc = deploy.manifest("example", {"tiboot3.bin": self.data, "rootfs.ext4": root})
+        chunk = 32 * 1344
+        limit = (1 << 20) // chunk * chunk
+        mode = 64 << 8 | deploy.SCRATCH
+        requests = [self.request(0, mode), self.request(0, mode | deploy.BENCHMARK | deploy.PLAIN_RX),
+                    self.request(0, mode | deploy.BENCHMARK), self.request(5, 0xffffffff, limit - chunk),
+                    self.request(5, 1, limit), self.request(deploy.DONE), self.request(deploy.BENCH_DONE)]
+        packets, text = self.serve(requests, block_size=1344)
+        self.assertEqual([h[2] for h, _ in packets], [0] + [5] * 32 + [deploy.BENCH_DONE])
+        self.assertEqual(packets[1][0][-1], chunk)
+        self.assertIn("SD scratch", text)
+
     def test_no_legacy_manifest_or_packet_fallback(self):
         requests = [self.request(0, 128 << 8, version=v) for v in (1, 2, 3)]
         requests += [self.request(0), self.request(0, 128 << 8)]

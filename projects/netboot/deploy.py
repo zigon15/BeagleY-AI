@@ -53,6 +53,11 @@ LARGE_BLOCK = 2
 BENCHMARK = 4
 MAX_BLOCK = 8
 PLAIN_RX = 16
+SCRATCH = 32
+STREAM = 64
+LOOP = 128
+GRANT = 256
+MAX_CREDIT_PACKETS = 384
 
 
 def read_key(path):
@@ -68,7 +73,8 @@ def header(key):
     print(f"#define SERVER_IP {int(ipaddress.IPv4Address(SERVER))}U")
     print(f"#define SERVER_PORT {PORT}U")
     print("#define SLOT_BOUNDS {" + ",".join(f"{{{start},{end or 0}}}" for _, start, end in SLOTS) + "}")
-    print("#define PAIRING_KEY {" + ",".join(map(str, key)) + "}")
+    if key is not None:
+        print("#define PAIRING_KEY {" + ",".join(map(str, key)) + "}")
 
 
 def manifest(name, parts):
@@ -273,13 +279,14 @@ def read_bundle(name, folder):
 class Responder:
     """One immutable build, authenticated in chunks before each SD write."""
 
-    def __init__(self, key, desc, parts, force, window=DEFAULT_WINDOW, block_size=BLOCK):
+    def __init__(self, key, desc, parts, force, window=DEFAULT_WINDOW, block_size=BLOCK, inflight_kib=0):
         if window not in WINDOWS or block_size not in PAYLOADS:
             raise ValueError("Unsupported transfer geometry")
         self.mac = hmac.new(key, digestmod="sha256")
         self.desc, self.build = desc, desc[-32:]
         self.parts = tuple(memoryview(part) for part in parts)
         self.force, self.window, self.block_size = int(force), window, block_size
+        self.inflight_kib = inflight_kib
 
     def sign(self, data):
         mac = self.mac.copy()
@@ -293,17 +300,26 @@ class Responder:
         if not hmac.compare_digest(packet[-32:], self.sign(body)):
             return None
         magic, session, op, build, offset, mask = HEADER.unpack(body)
-        if magic != REQUEST:
+        grant = GRANT < op <= GRANT + len(self.parts)
+        if magic != (b"BYQ5" if grant else REQUEST):
             return None
         if op == 0:
             capacity = (mask >> 8) & 255  # KiB per receive buffer
-            if (offset or any(build) or mask & ~(0xff00 | BENCHMARK | PLAIN_RX) or capacity not in WINDOWS
-                    or (mask & PLAIN_RX and not mask & BENCHMARK)):
+            mode = mask & (0xff ^ STREAM)
+            sample = mask >> 16
+            if (offset or any(build) or capacity not in WINDOWS
+                    or (sample and (mode not in (BENCHMARK, BENCHMARK | PLAIN_RX, BENCHMARK | SCRATCH | LOOP)
+                                    or sample not in (64, 256, 1024)))
+                    or mode not in (0, BENCHMARK, BENCHMARK | PLAIN_RX, BENCHMARK | SCRATCH,
+                                    BENCHMARK | SCRATCH | LOOP)):
                 return None
             window = min(self.window, capacity if self.block_size == BLOCK else capacity // 2)
             if window not in WINDOWS:
                 return None
-            flags = self.force | (window << 8) | (mask & (BENCHMARK | PLAIN_RX))
+            flags = self.force | (window << 8) | mode | (sample << 16) | (mask & STREAM)
+            if flags & STREAM and self.inflight_kib:
+                cap = max(1, min(31, self.inflight_kib * 1024 // (window * self.block_size)))
+                flags |= cap << 27
             if self.block_size == 1280:
                 flags |= LARGE_BLOCK
             elif self.block_size == 1344:
@@ -312,7 +328,10 @@ class Responder:
         if build != self.build:
             return None
         block = self.block_size
-        if 1 <= op <= len(self.parts):
+        if grant:
+            if not 1 <= mask <= 64 or offset % block or offset >= len(self.parts[op - GRANT - 1]):
+                return None
+        elif 1 <= op <= len(self.parts):
             # A logical window may span several 32-bit selective requests.
             if offset % block or not 0 < mask < 1 << min(self.window, 32):
                 return None
@@ -325,6 +344,18 @@ class Responder:
     def packets(self, request, transfer=None):
         session, op, offset, mask = request
         block = self.block_size
+        if op & GRANT:
+            slot = op - GRANT
+            size = len(self.parts[slot - 1])
+            if not transfer or transfer.block != block or not transfer.accepts(request, size):
+                return
+            # Reuse the exact v4 payload/proof encoder, including final tails.
+            stop = min(transfer.total(size), offset + mask * transfer.window * block)
+            step = min(transfer.window, 32)
+            for pos in range(offset, stop, step * block):
+                n = min(step, (stop - pos + block - 1) // block)
+                yield from self.packets((session, slot, pos, (1 << n) - 1), transfer)
+            return
         if op == 0 or op > len(self.parts):
             packet = HEADER.pack(REPLY, session, op, self.build, 0, mask)
             if not op:
@@ -382,14 +413,24 @@ class TransferProgress:
         self.batches = self.batched_packets = self.sending = 0
 
     def total(self, size):
+        mib = (self.flags >> 16) & 0x7ff or 8
+        if self.flags & SCRATCH:
+            chunk = self.window * self.block
+            limit = min(size, (mib if self.flags & LOOP else 1) << 20)
+            return size if size <= 1 << 20 else limit // chunk * chunk
         # Match the board's read-only sample, rounded down to a whole datagram.
-        return min(size, (8 << 20) // self.block * self.block) if self.benchmark else size
+        return min(size, (mib << 20) // self.block * self.block) if self.benchmark else size
 
     def accepts(self, request, size):
-        session, _, offset, mask = request
+        session, op, offset, mask = request
         block = self.block
         last = offset + (mask.bit_length() - 1) * block
         chunk = self.window * block
+        if op & GRANT:
+            cap = self.flags >> 27 or 64
+            return (self.session == session and bool(self.flags & STREAM) and
+                    0 < mask <= cap and mask * self.window <= MAX_CREDIT_PACKETS and
+                    offset % chunk == 0 and offset + (mask - 1) * chunk < self.total(size))
         return (self.session == session and mask.bit_length() <= self.window and
                 last < self.total(size) and offset // chunk == last // chunk)
 
@@ -402,10 +443,17 @@ class TransferProgress:
             self.gaps.append(gap)
         self.last_request = now
         self.requests += 1
+        grant = op & GRANT
+        op &= ~GRANT
         self.file_times.setdefault(op, [now, now])
         if op in self.files:
             seen = self.files[op][1]
-            if all(seen[offset // self.block + i] for i in range(mask.bit_length()) if mask & (1 << i)):
+            if grant:
+                first = offset // self.block
+                repeated = all(seen[first:first + mask * self.window])
+            else:
+                repeated = all(seen[offset // self.block + i] for i in range(mask.bit_length()) if mask & (1 << i))
+            if repeated:
                 self.duplicate_requests += 1
 
     def record(self, client, op, pos, total, now):
@@ -465,7 +513,7 @@ class TransferProgress:
         return text
 
 
-def packet_groups(packets, block, batch):
+def packet_groups(packets, block, batch, batch_size=32):
     """Group full-size data frames from one selective request (at most 32).
 
     Send the proof immediately. It has an extra 64 bytes and cannot share
@@ -475,6 +523,9 @@ def packet_groups(packets, block, batch):
     for pos, packet in packets:
         if batch and len(packet) == HEADER.size + block:
             group.append((pos, packet))
+            if len(group) == batch_size:
+                yield group
+                group = []
         else:
             if group:
                 yield group
@@ -508,7 +559,7 @@ def send_group(sock, peer, group, progress):
     return True
 
 
-def serve(name, latest, network, *, pace_us=0, stats=False, batch=True):
+def serve(name, latest, network, *, pace_us=0, stats=False, batch=True, batch_size=32, rate_mbps=0):
     """Pin each session to the immutable responder that supplied its manifest."""
     # Firmware builds also run this module with plain Python for header/provision.
     from tqdm import tqdm
@@ -549,24 +600,25 @@ def serve(name, latest, network, *, pace_us=0, stats=False, batch=True):
                         progress = TransferProgress(session, mask)
                         progress.last_request = received
                         active[peer] = server, progress
-                        tqdm.write(f"{client}: requested manifest (v4, "
+                        tqdm.write(f"{client}: requested manifest (v{5 if mask & STREAM else 4}, "
                                     f"{progress.window} x {progress.block} bytes)")
                 elif progress is None or progress.session != session:
                     continue
-                elif op <= len(server.parts):
+                elif op & GRANT or op <= len(server.parts):
+                    op &= ~GRANT
                     size = len(server.parts[op - 1])
                     if not progress.accepts(parsed, size):
                         continue
                     total = progress.total(size)
-                    progress.requested(op, offset, mask, received)
+                    progress.requested(parsed[1], offset, mask, received)
                 elif op != FAILED and (op == BENCH_DONE) != progress.benchmark:
                     continue
                 ready = clock()
-                for group in packet_groups(server.packets(parsed, progress), progress.block, batch):
+                for group in packet_groups(server.packets(parsed, progress), progress.block, batch, batch_size):
                     progress.preparation += clock() - ready
-                    if pace_us and 1 <= op <= len(server.parts) and progress.last_send is not None:
+                    if (pace_us or rate_mbps) and 1 <= op <= len(server.parts) and progress.last_send is not None:
                         start = clock()
-                        deadline = progress.last_send + pace_us * 1000
+                        deadline = progress.last_send + (progress.delay if rate_mbps else pace_us * 1000)
                         # Sleeping for tens of microseconds overshoots significantly on Linux.
                         if deadline - start > 200_000:
                             time.sleep((deadline - start - 100_000) / 1e9)
@@ -589,7 +641,11 @@ def serve(name, latest, network, *, pace_us=0, stats=False, batch=True):
                                 tqdm.write(progress.summary(finished, True))
                         elif progress.sent:
                             label = "Benchmark complete" if op == BENCH_DONE else "Installation confirmed"
-                            if op == BENCH_DONE:
+                            if progress.flags & LOOP:
+                                label += " (SD scratch loop)"
+                            elif progress.flags & SCRATCH:
+                                label += " (SD scratch)"
+                            elif op == BENCH_DONE:
                                 label += " (plain RX)" if progress.flags & PLAIN_RX else " (profiled RX)"
                             result = progress.summary(finished, stats)
                             if stats:
@@ -605,6 +661,8 @@ def serve(name, latest, network, *, pace_us=0, stats=False, batch=True):
                         if not active:
                             tqdm.write("Waiting for next request...")
                     elif op:
+                        if rate_mbps:
+                            progress.delay = len(group) * progress.block * 8000 // rate_mbps
                         for pos, _ in group:
                             progress.record(client, op, pos, total, finished)
                     ready = clock()
@@ -616,5 +674,7 @@ def serve(name, latest, network, *, pace_us=0, stats=False, batch=True):
 if __name__ == "__main__":
     if sys.argv[1] == "header":
         header(read_key(Path(sys.argv[2])))
+    elif sys.argv[1] == "layout":
+        header(None)
     elif sys.argv[1] == "provision":
         provision(*map(Path, sys.argv[2:]))
