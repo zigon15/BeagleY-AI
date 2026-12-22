@@ -42,7 +42,7 @@ void consoleTxRefill(uint32_t base)
 
 void consolePutChar(char ch)
 {
-    UART_Config *uart = gUartHandle[CONFIG_HEADER_UART];
+    UART_Config *uart = gUartHandle[CONFIG_CONSOLE_UART];
     if (!uart)
         return;
     uint32_t base = uart->attrs->baseAddr;
@@ -84,7 +84,7 @@ uint32_t consoleBlockedUs(void)
 
 void consoleFlush(void)
 {
-    UART_Config *uart = gUartHandle[CONFIG_HEADER_UART];
+    UART_Config *uart = gUartHandle[CONFIG_CONSOLE_UART];
     if (!uart)
         return;
     /* Drain software before waiting for the FIFO and last stop bit. */

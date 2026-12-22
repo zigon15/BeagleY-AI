@@ -6,7 +6,7 @@
 #include <kernel/dpl/CacheP.h>
 #include <kernel/dpl/ClockP.h>
 #include "console.h"
-#include "header-uart.h"
+#include "console-uart.h"
 #include "gtc_time.h"
 #include "mailbox.h"
 #include "sd_boot.h"
@@ -50,9 +50,9 @@ static void require(int success, const char *stage)
 int32_t Sbl_initDDR(DDR_Params *params)
 {
     timing.uartStartUs = ClockP_getTimeUsec();
-    configureHeaderUart();
+    configureConsoleUart();
     Drivers_uartOpen();
-    if (!gUartHandle[CONFIG_HEADER_UART])
+    if (!gUartHandle[CONFIG_CONSOLE_UART])
         for (;;) {}
     consoleInit();
     timing.uartReadyUs = ClockP_getTimeUsec();

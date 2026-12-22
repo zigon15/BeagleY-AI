@@ -65,7 +65,7 @@ read -r config_digest _ < <(sha256sum "$kernel/config")
     echo "Linux config SHA-256: $config_digest"
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
     if [[ "$PAYLOAD_CC" != "${CROSS_COMPILE}gcc" ]]; then "$PAYLOAD_CC" --version | sed -n '1p'; fi
-    echo "BeagleY-AI U-Boot: 919ec3c + MAIN_UART1; TF-A 2.12; OP-TEE 4.5"
+    echo "BeagleY-AI U-Boot: 919ec3c + MAIN_UART0; TF-A 2.12; OP-TEE 4.5"
     (cd "$tmp/sd" && sha256sum sd.img)
 } > "$tmp/sd/build-info.txt"
 

@@ -1,0 +1,24 @@
+--- a/include/configs/beagley_ai.h
++++ b/include/configs/beagley_ai.h
+@@ -9 +9,2 @@
+-#define __CONFIG_BEAGLEY_AI_H
++#define __CONFIG_BEAGLEY_AI_H
++#define CFG_SYS_BAUDRATE_TABLE { 9600, 19200, 38400, 57600, 115200, 1000000 }
+--- a/arch/arm/dts/k3-am67a-beagley-ai-u-boot.dtsi
++++ b/arch/arm/dts/k3-am67a-beagley-ai-u-boot.dtsi
+@@ -9 +9,2 @@
+-#include "k3-binman.dtsi"
++#include "k3-binman.dtsi"
++#include "console.dtsi"
+@@ -13 +13,0 @@
+-		stdout-path = "serial2:115200n8";
+--- a/board/beagle/beagley-ai/beagley-ai.env
++++ b/board/beagle/beagley-ai/beagley-ai.env
+@@ -10 +10 @@
+-console=ttyS2,115200n8
++console=ttyS2,1000000n8
+@@ -17,3 +17,3 @@
+ boot_targets=mmc1
+-bootmeths=script extlinux efi pxe
++bootmeths=script extlinux efi
+ boot=mmc

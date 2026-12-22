@@ -92,7 +92,7 @@ static void taskUart(void *args)
 
 int task_Uart_Start(void)
 {
-    UART_Handle uart = gUartHandle[CONFIG_HEADER_UART];
+    UART_Handle uart = gUartHandle[CONFIG_CONSOLE_UART];
     if (!uart || SemaphoreP_constructBinary(&rxDone, 0) != SystemP_SUCCESS)
         return 1;
     if (xTaskCreate(taskUart, "uart", configMINIMAL_STACK_SIZE, uart, RTOS_PRIO_UART, NULL) != pdPASS) {

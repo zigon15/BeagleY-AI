@@ -1,12 +1,12 @@
-// MAIN_UART1: HAT physical pin 8 TX, pin 10 RX.
-debug_log.uartLog.$name = "CONFIG_HEADER_UART";
+// MAIN_UART0 on the BeagleY-AI 3-pin JST debug connector.
+debug_log.uartLog.$name = "CONFIG_CONSOLE_UART";
 debug_log.uartLog.intrEnable = "ENABLE";
 debug_log.uartLog.txTrigLvl = "32";
 debug_log.uartLog.useWakeupDomainPeripherals = false;
 debug_log.uartLog.useMcuDomainPeripherals = false;
-debug_log.uartLog.UART.$assign = "USART1";
-debug_log.uartLog.UART.RXD.$assign = "MCASP0_AFSR";
-debug_log.uartLog.UART.TXD.$assign = "MCASP0_ACLKR";
+debug_log.uartLog.UART.$assign = "USART0";
+debug_log.uartLog.UART.RXD.$assign = "UART0_RXD";
+debug_log.uartLog.UART.TXD.$assign = "UART0_TXD";
 
 // BeagleY-AI: Kingston 4 GiB LPDDR4, not the EVM memory configuration.
 ddr1.ddrConfigIncludeFileName = "../board-ddr.h";

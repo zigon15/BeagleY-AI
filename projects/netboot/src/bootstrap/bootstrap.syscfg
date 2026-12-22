@@ -38,17 +38,17 @@ dma.size = 12;
 dma.attributes = "NonCached";
 dma.allowExecute = false;
 
-// MAIN_UART1 on header pins 8 (TX) and 10 (RX).
+// MAIN_UART0 on the BeagleY-AI 3-pin JST debug connector.
 const log = scripting.addModule("/kernel/dpl/debug_log");
 log.enableCssLog = false;
 log.enableUartLog = true;
-log.uartLog.$name = "CONFIG_HEADER_UART";
+log.uartLog.$name = "CONFIG_CONSOLE_UART";
 log.uartLog.intrEnable = "DISABLE";
 log.uartLog.useWakeupDomainPeripherals = false;
 log.uartLog.useMcuDomainPeripherals = false;
-log.uartLog.UART.$assign = "USART1";
-log.uartLog.UART.RXD.$assign = "MCASP0_AFSR";
-log.uartLog.UART.TXD.$assign = "MCASP0_ACLKR";
+log.uartLog.UART.$assign = "USART0";
+log.uartLog.UART.RXD.$assign = "UART0_RXD";
+log.uartLog.UART.TXD.$assign = "UART0_TXD";
 
 const sd = scripting.addModule("/drivers/mmcsd/mmcsd", {}, false).addInstance();
 sd.$name = "CONFIG_SD";

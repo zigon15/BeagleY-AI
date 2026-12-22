@@ -61,7 +61,8 @@ class ImageTests(unittest.TestCase):
                             f"offset={self.root_offset}", self.sd, "4096"], check=True)
             fat("mmd", self.fat, "::extlinux")
             config = (b"label example\n  linux /Image\n  fdt /board.dtb\n"
-                      b"  append console=ttyS1 root=PARTUUID=01234567-02 rootwait rw\n")
+                      b"  append earlycon=ns16550a,mmio32,0x02800000 console=ttyS2,1000000n8 "
+                      b"root=PARTUUID=01234567-02 rootwait rw\n")
             for name, data in [("tispl.bin", b"spl"), ("u-boot.img", b"uboot"), ("Image", b"kernel"),
                                ("board.dtb", b"tree"), ("extlinux/extlinux.conf", config)]:
                 fat("mcopy", self.fat, "-", "::" + name, data=data)
@@ -149,7 +150,8 @@ class ImageTests(unittest.TestCase):
         self.assertIn(b"systemd.wants=systemd-growfs-root.service", cfg)
         env = fat("mcopy", volume, "::uEnv.txt", "-")
         self.assertIn(b"custom=on\n", env)
-        self.assertIn(b"bootargs=console=ttyS1 root=PARTUUID=bee16704-02", env)
+        self.assertIn(b"bootargs=earlycon=ns16550a,mmio32,0x02800000 console=ttyS2,1000000n8 "
+                      b"root=PARTUUID=bee16704-02", env)
         self.assertIn(b"uenvcmd=fatload mmc 1:1 ${kernel_addr_r} /Image && "
                       b"fatload mmc 1:1 ${fdt_addr_r} /board.dtb && booti ${kernel_addr_r} - ${fdt_addr_r}", env)
         self.assertEqual(self.prepare(), (desc, parts))
@@ -159,16 +161,25 @@ class ImageTests(unittest.TestCase):
             self.prepare()
         self.assertEqual(deploy.snapshot("sample", self.cache), (desc, parts))
 
+    def test_linux_projects_keep_jst_console_on_netboot(self):
+        for project in ("base-linux", "r5-hello"):
+            with self.subTest(project=project):
+                config = (deploy.HERE.parent / project / "boot/extlinux/extlinux.conf").read_bytes()
+                env = deploy.linux_env(b"", deploy.linux_config(config))
+                args = env.splitlines()[0].removeprefix(b"bootargs=").split()
+                self.assertIn(b"earlycon=ns16550a,mmio32,0x02800000", args)
+                self.assertIn(b"console=ttyS2,1000000n8", args)
+
     def test_linux_direct_boot_selects_default_and_preserves_other_variables(self):
         config = deploy.linux_config(
             b"DEFAULT main\r\nLABEL old\r\n  LINUX /old\r\n  FDT /old.dtb\r\n"
             b"  APPEND root=PARTUUID=01234567-02 ro\r\n"
             b"LABEL main\r\n  KERNEL /linux/Image\r\n  FDT /dt/board.dtb\r\n"
-            b"  APPEND console=ttyS1 root=PARTUUID=01234567-02 rw\r\n")
+            b"  APPEND console=ttyS2,1000000n8 root=PARTUUID=01234567-02 rw\r\n")
         env = deploy.linux_env(b"custom=on\nbootargs=stale\nuenvcmd=old\n", config)
         self.assertEqual(env.splitlines(), [
             b"custom=on",
-            b"bootargs=console=ttyS1 root=PARTUUID=bee16704-02 rw systemd.wants=systemd-growfs-root.service",
+            b"bootargs=console=ttyS2,1000000n8 root=PARTUUID=bee16704-02 rw systemd.wants=systemd-growfs-root.service",
             b"uenvcmd=fatload mmc 1:1 ${kernel_addr_r} /linux/Image && "
             b"fatload mmc 1:1 ${fdt_addr_r} /dt/board.dtb && booti ${kernel_addr_r} - ${fdt_addr_r}",
         ])

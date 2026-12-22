@@ -45,7 +45,7 @@ def benchmark(fd, log, runs):
         header, hardware = boot.split(b"@INFO Hardware configuration:", 1)
         boot = header + capture(fd, log, b"-COMPLETE\r\n\r\n", hardware)
         for marker in (b"----- STARTUP r5-freertos-dsp -----", b"@INFO PASS:", b"MCU R5F: OFF",
-                       b"tickless WFI", b"tickless IDLE", b"UART1: 1000000 8N1"):
+                       b"tickless WFI", b"tickless IDLE", b"UART0: 1000000 8N1"):
             if marker not in boot:
                 raise RuntimeError(f"missing {marker!r}")
         match = re.search(rb"Project boot to C75 result: (\d+\.\d+) ms", boot)

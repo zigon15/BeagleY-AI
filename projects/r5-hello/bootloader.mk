@@ -18,16 +18,16 @@ BOOT_PATH := $(BOOT_DEPS)/venv/bin:$(PATH)
 _image: $(SPL_R5) $(SPL_A53) $(UBOOT)
 export SPL_R5 SPL_A53 UBOOT
 
-$(UBOOT_SRC)/.prepared: $(UBOOT_ARCHIVE) src/boot/header-uart.patch src/linux/header-uart.dtsi bootloader.mk
+$(UBOOT_SRC)/.prepared: $(UBOOT_ARCHIVE) ../../src/linux/beagley-boot.patch ../../src/linux/console.dtsi bootloader.mk
 	mkdir -p "$(UBOOT_SRC)"
 	tar -xzmf "$(UBOOT_ARCHIVE)" --strip-components=1 -C "$(UBOOT_SRC)"
-	patch -s --fuzz=0 -d "$(UBOOT_SRC)" -p1 < src/boot/header-uart.patch
-	cp src/linux/header-uart.dtsi "$(UBOOT_SRC)/arch/arm/dts/"
+	patch -s --fuzz=0 -d "$(UBOOT_SRC)" -p1 < ../../src/linux/beagley-boot.patch
+	cp ../../src/linux/console.dtsi "$(UBOOT_SRC)/arch/arm/dts/"
 	touch "$@"
 
 $(BL31): bootloader.mk
 	$(MAKE) -B -C "$(SDK)/board-support/trusted-firmware-a-2.12+git" BUILD_BASE="$(BOOT_OBJ)/atf" \
-		CROSS_COMPILE="$(CROSS_COMPILE)" PLAT=k3 TARGET_BOARD=lite SPD=opteed K3_USART=1 K3_USART_BAUD=1000000 bl31
+		CROSS_COMPILE="$(CROSS_COMPILE)" PLAT=k3 TARGET_BOARD=lite SPD=opteed K3_USART=0 K3_USART_BAUD=1000000 bl31
 
 $(TEE): bootloader.mk
 	# K3 hard-codes the baud rate in a header. Patch a private copy only.
@@ -37,7 +37,7 @@ $(TEE): bootloader.mk
 	grep -qx '#define CONSOLE_BAUDRATE 1000000' "$(TEE_SRC)/core/arch/arm/plat-k3/platform_config.h"
 	PYTHONDONTWRITEBYTECODE=1 PATH="$(BOOT_PATH)" $(MAKE) -C "$(TEE_SRC)" O="$(BOOT_OBJ)/optee" \
 		CROSS_COMPILE="$(R5_PREFIX)" CROSS_COMPILE64="$(CROSS_COMPILE)" PLATFORM=k3-am62x \
-		CFLAGS64="--sysroot=$(ROOTS)/aarch64-oe-linux" CFG_ARM64_core=y CFG_WITH_SOFTWARE_PRNG=y CFG_CONSOLE_UART=1 "$@"
+		CFLAGS64="--sysroot=$(ROOTS)/aarch64-oe-linux" CFG_ARM64_core=y CFG_WITH_SOFTWARE_PRNG=y CFG_CONSOLE_UART=0 "$@"
 	test -s "$@" && touch "$@"
 
 $(SPL_R5): $(UBOOT_SRC)/.prepared $(SYSFW)

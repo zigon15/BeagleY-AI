@@ -40,7 +40,7 @@ DSP_ELF := $(OBJ)/dsp/dsp.out
 SBL_BIN := $(OBJ)/sbl/sbl.bin
 SD_MHZ ?= auto
 APP_SHARED := src/shared/mailbox.h src/shared/gtc_time.h src/shared/dsp_notify.h src/shared/tickless.c
-R5_SHARED := src/shared/mailbox.h src/shared/gtc_time.h src/shared/console.c src/shared/console.h ../../src/header-uart.h
+R5_SHARED := src/shared/mailbox.h src/shared/gtc_time.h src/shared/console.c src/shared/console.h ../../src/console-uart.h
 # Only redirect SysConfig's putchar_ hook. DebugP still serializes complete reports.
 CONSOLE_FLAGS := --eval='ti_dpl_config.obj: firmware.mk' \
 	--eval='ti_dpl_config.obj: private DEFINES += -DDebugP_uartLogWriterPutChar=consolePutChar'

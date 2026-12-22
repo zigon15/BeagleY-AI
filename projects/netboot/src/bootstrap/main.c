@@ -3,7 +3,7 @@
 #include <string.h>
 #include "ti_drivers_config.h"
 #include "ti_drivers_open_close.h"
-#include "header-uart.h"
+#include "console-uart.h"
 #include <drivers/bootloader.h>
 #include <kernel/dpl/CacheP.h>
 #include <kernel/dpl/ClockP.h>
@@ -30,7 +30,7 @@ static void require(int success, const char *what)
 {
     if (!success) {
         DebugP_log("FAIL: %s. Power cycle to retry.\r\n", what);
-        UART_flushTxFifo(gUartHandle[CONFIG_HEADER_UART]);
+        UART_flushTxFifo(gUartHandle[CONFIG_CONSOLE_UART]);
         for (;;) {
             __asm__ volatile ("wfi");
         }
@@ -112,7 +112,7 @@ void progress_write(const char *text)
     UART_Transaction_init(&tx);
     tx.buf = (void *)text;
     tx.count = strlen(text);
-    (void)UART_write(gUartHandle[CONFIG_HEADER_UART], &tx);
+    (void)UART_write(gUartHandle[CONFIG_CONSOLE_UART], &tx);
 }
 
 void report_lease(uint32_t ip)
@@ -132,7 +132,7 @@ _Static_assert(CSL_MCU_MSRAM_256K1_RAM_BASE == 0x79140000U &&
 void HwiP_user_data_abort_handler_c(DFSR dfsr, ADFSR adfsr, uint32_t addr, uint32_t lr, uint32_t spsr)
 {
     if (addr - CSL_MCU_MSRAM_256K1_RAM_BASE < CSL_MCU_MSRAM_256K1_RAM_SIZE) {
-        uint32_t uart = gUartConfig[CONFIG_HEADER_UART].attrs->baseAddr;
+        uint32_t uart = gUartConfig[CONFIG_CONSOLE_UART].attrs->baseAddr;
         for (const char *s = "\r\nFAIL: MCU SRAM bank 1 access fault\r\n"; *s; ++s) {
             while (!(UART_readLineStatus(uart) & UART_LSR_TX_FIFO_E_MASK)) {}
             UART_putChar(uart, *s);
@@ -368,15 +368,15 @@ static void diagnostics(UART_Handle uart)
 
 int main(void)
 {
-    /* Neither error can be logged before the system firmware enables UART1. */
+    /* Neither error can be logged before the system firmware enables MAIN_UART0. */
     if (Bootloader_socWaitForFWBoot() != SystemP_SUCCESS ||
         Bootloader_socOpenFirewalls() != SystemP_SUCCESS) {
         for (;;) {}
     }
     System_init();
-    configureHeaderUart();
+    configureConsoleUart();
     Drivers_uartOpen();
-    UART_Handle uart = gUartHandle[CONFIG_HEADER_UART];
+    UART_Handle uart = gUartHandle[CONFIG_CONSOLE_UART];
     if (uart == NULL) {
         for (;;) {}
     }

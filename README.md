@@ -3,6 +3,7 @@
 These projects explore how the BeagleY-AI's TI AM67A divides work between
 the Cortex-A53 application processors, Cortex-R5F real-time cores and C75
 digital signal processors. Each project produces its own bootable SD card image.
+All projects share a 1 Mbaud console on the board's 3-pin JST debug connector (MAIN_UART0).
 
 | Project | What it explores |
 | --- | --- |

@@ -8,7 +8,7 @@
 #include "boot_profile.h"
 #include "application.h"
 #include "console.h"
-#include "header-uart.h"
+#include "console-uart.h"
 #include "gtc_time.h"
 #include <drivers/device_manager/sciserver_tirtos.h>
 #include <drivers/device_manager/sciclient.h>
@@ -37,7 +37,7 @@ static void startApplication(void *args)
     Pinmux_init();
     Drivers_uartInit();
     Board_init();
-    configureHeaderUart();
+    configureConsoleUart();
     Drivers_open();
     consoleInit();
     wkup.uartReady = gtcCount();

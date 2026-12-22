@@ -1,5 +1,5 @@
 #include "hardware.h"
-#include "header-uart.h"
+#include "console-uart.h"
 #include "mailbox.h"
 #include "rtosprint.h"
 #include <drivers/device_manager/sciclient.h>
@@ -58,7 +58,7 @@ void reportHardware(uint32_t ticklessHz)
                "-{I} C75SS1: %s | A53 cluster: %s | GPU: %s\r\n"
                "-{I} DDR: %u Hz | GTC: %u Hz\r\n"
                "-{%c} SD at boot: %s, %u MHz, %u-bit, DMA %s | MMC1 now: %s\r\n"
-               "-{I} UART1: %u 8N1, no flow control, 1024-byte TX ring\r\n"
+               "-{I} UART0: %u 8N1, no flow control, 1024-byte TX ring\r\n"
                "-COMPLETE\r\n\r\n",
                r5, ticklessHz ? "tickless WFI" : "clock check failed",
                enabled(caches & CacheP_TYPE_L1P), enabled(caches & CacheP_TYPE_L1D), enabled(MpuP_isEnable()),
@@ -73,5 +73,5 @@ void reportHardware(uint32_t ticklessHz)
                strcmp(sd, "OFF") ? 'W' : 'I',
                b.sdMHz == 200 ? "SDR104" : b.sdMHz == 100 ? "SDR50" : b.sdMHz == 50 ? "High Speed" : "Default",
                (unsigned)b.sdMHz, (unsigned)b.sdWidth, enabled(b.sdDma), sd,
-               (unsigned)HEADER_UART_BAUD);
+               (unsigned)CONSOLE_UART_BAUD);
 }

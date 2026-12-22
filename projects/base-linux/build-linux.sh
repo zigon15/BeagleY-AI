@@ -28,7 +28,7 @@ mkdir "$new"
 export GIT_OPTIONAL_LOCKS=0
 (
     echo "SDK: $(basename "$SDK")"
-    sha256sum build-linux.sh src/linux/defconfig src/linux/header-uart.dtsi \
+    sha256sum build-linux.sh src/linux/defconfig "$board/console.dtsi" \
         "$board/tps65219-irq.patch" "$board/unused-serdes.dtsi"
     "${CROSS_COMPILE}gcc" --version | sed -n '1p'
     cd "$KERNEL"
@@ -81,7 +81,7 @@ tar --numeric-owner --owner=0 --group=0 -cf "$new/modules.tar" -C "$modules" .
 install -m 0644 "$obj/arch/arm64/boot/Image" "$new/"
 # Compile the SDK board tree with the same console description used by SPL
 # and U-Boot. Keep the SDK source untouched.
-printf '#include "%s.dts"\n#include "header-uart.dtsi"\n#include "unused-serdes.dtsi"\n' "${DTB%.dtb}" |
+printf '#include "%s.dts"\n#include "console.dtsi"\n#include "unused-serdes.dtsi"\n' "${DTB%.dtb}" |
     cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I src/linux -I "$board" \
         -I "$KERNEL/arch/arm64/boot/dts/ti" -I "$KERNEL/include" - |
     dtc -q -I dts -O dtb -o "$new/$DTB"

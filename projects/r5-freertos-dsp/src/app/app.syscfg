@@ -1,6 +1,6 @@
-// MAIN_UART1: HAT physical pin 8 TX, pin 10 RX.
+// MAIN_UART0 on the BeagleY-AI 3-pin JST debug connector.
 debug_log.enableCssLog = false;
-debug_log.uartLog.$name = "CONFIG_HEADER_UART";
+debug_log.uartLog.$name = "CONFIG_CONSOLE_UART";
 debug_log.uartLog.intrEnable = "ENABLE";
 debug_log.uartLog.txTrigLvl = "32";
 debug_log.uartLog.rxTrigLvl = "1";
@@ -8,9 +8,9 @@ debug_log.uartLog.readMode = "CALLBACK";
 debug_log.uartLog.readCallbackFxn = "task_Uart_RxDone";
 debug_log.uartLog.useMcuDomainPeripherals = false;
 debug_log.uartLog.useWakeupDomainPeripherals = false;
-debug_log.uartLog.UART.$assign = "USART1";
-debug_log.uartLog.UART.RXD.$assign = "MCASP0_AFSR";
-debug_log.uartLog.UART.TXD.$assign = "MCASP0_ACLKR";
+debug_log.uartLog.UART.$assign = "USART0";
+debug_log.uartLog.UART.RXD.$assign = "UART0_RXD";
+debug_log.uartLog.UART.TXD.$assign = "UART0_TXD";
 const sharedPage = mpu_armv7.addInstance();
 sharedPage.$name = "SHARED_DDR";
 sharedPage.baseAddr = 0xb0000000;
