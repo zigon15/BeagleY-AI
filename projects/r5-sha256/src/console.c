@@ -1,6 +1,6 @@
 #include <string.h>
 #include <mbedtls/sha256.h>
-#include "packet.h"
+#include "lab.h"
 
 static const unsigned sizes[] = {1, 8, 16, 32, 42, 64, 84, 128};
 static const char end[] = "-COMPLETE\r\n\r\n";
@@ -238,7 +238,7 @@ static bool checkMessage(unsigned bytes, const char *known, bool comparison, Lay
     if (!software(bytes, ref) || (known && !match(ref, known)))
         return false;
     hex(expected, ref);
-    bool ok = comparison ? startComparison(layout, mcu) && finishPacket(got) : hardware(bytes, got);
+    bool ok = comparison ? startComparison(layout, mcu ? rxBank.split.sc : NULL) && finishPacket(got) : hardware(bytes, got);
     if (!ok) {
         compareRejected(expected);
         return false;
@@ -564,7 +564,7 @@ static bool benchmark(bool runSw, bool runHw)
 
 static bool stream(void)
 {
-    print("-{I} MCU+ fragmented SHA-256, PRIV=0 PRIVID=0, explicit RX flow 43\r\n");
+    print("-{I} MCU+ %s fragmented SHA-256, PRIV=0 PRIVID=0, explicit RX flow 43\r\n", streamName(streamMode));
     /* Submit each fragment and compute its software reference concurrently.
      * Only the final packet may supply the digest of the entire stream. */
     const uint32_t fragments[] = {1024, 42*1024, 84*1024, CAPACITY, 513};
@@ -579,7 +579,7 @@ static bool stream(void)
     for (unsigned i = 0; i < sizeof(fragments)/sizeof(*fragments); ++i) {
         uint32_t n = fragments[i];
         fill(i + 1);
-        if (!(i ? continueHash(n) : startHash(total, n)))
+        if (!(i ? continueHash(n) : startStream(total, n, streamMode)))
             return false;
         int rc = mbedtls_sha256_update_ret(&ctx, input, n);
         if (!finishPacket(digest)) {
@@ -627,7 +627,7 @@ static bool large(void)
             print("-{W} Stream cancelled; use reset before further tests\r\n");
             return true;
         }
-        if (!(at ? continueHash(CAPACITY) : startHash(total, CAPACITY)) || !finishPacket(digest)) {
+        if (!(at ? continueHash(CAPACITY) : startStream(total, CAPACITY, streamMode)) || !finishPacket(digest)) {
             compareRejected(expected);
             print("-{E} Failed at byte %llu\r\n", (unsigned long long)at);
             return false;
@@ -681,6 +681,7 @@ void executeCommand(const char *s)
               "-{I} test     Known vectors and length boundaries\r\n"
               "-{I} sw / hw  Benchmark mbedTLS or SA3UL\r\n");
         print("-{I} bench    Compare both engines\r\n"
+              "-{I} fragments  Compare fragment descriptors against mbedTLS\r\n"
               "-{I} stream   Fragmented SHA-256 with concurrent reference\r\n"
               "-{I} large    Stream beyond 4 GiB\r\n"
               "-{I} stress   Repeat until Ctrl+C\r\n"
@@ -705,7 +706,8 @@ void executeCommand(const char *s)
     bool detail = !strcmp(s, "dump"), diagnostic = !strcmp(s, "diagnose");
     bool info = detail || !strcmp(s, "status"), setup = !strcmp(s, "probe");
     if (!info && !setup && !sw && !accel && !both && !small && !comparison && !diagnostic && strcmp(s, "test") &&
-        strcmp(s, "stream") && strcmp(s, "large") && strcmp(s, "stress") && strcmp(s, "mcu")) {
+        strcmp(s, "stream") && strcmp(s, "large") && strcmp(s, "stress") && strcmp(s, "mcu") &&
+        strcmp(s, "fragments")) {
         print("@WARN Unknown command; type help\r\n");
         return;
     }
@@ -736,6 +738,8 @@ void executeCommand(const char *s)
         ok = vectors();
     } else if (!strcmp(s, "mcu")) {
         ok = mcuVectors();
+    } else if (!strcmp(s, "fragments")) {
+        ok = fragmentTests();
     } else if (!strcmp(s, "stream")) {
         ok = stream();
     } else if (!strcmp(s, "large")) {

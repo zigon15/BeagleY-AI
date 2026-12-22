@@ -1,39 +1,20 @@
 #pragma once
 
-#include <stdbool.h>
-#include <stdint.h>
+#include "packet.h"
 
-enum { CAPACITY = 128 * 1024, DIGEST = 32 };
-
-/* Both buffers remain owned by DMA between start and completion. A failed
- * transfer quarantines them until a reset if there may be outstanding I/O. */
+/* Placement tests reserve the RX tail for contexts until reset. */
+typedef union {
+    uint64_t ecc[CAPACITY / sizeof(uint64_t)];
+    struct {
+        uint8_t payload[SHORT_RX];
+        Context sc[MCU_CONTEXTS];
+    } split;
+} RxBank;
+_Static_assert(sizeof(RxBank) == CAPACITY && offsetof(RxBank, split.sc) % 128 == 0,
+               "MCU contexts cannot share cache lines with RX");
+extern RxBank rxBank;
 extern uint8_t *const input;
 extern uint8_t *const output;
-typedef enum {
-    REG_UNREAD, REG_OK, REG_ABORT, REG_ALL_ONES, REG_RESERVED
-} ReadState;
-typedef struct {
-    uint32_t value, fault;
-    ReadState state;
-} RegisterRead;
-
-typedef struct {
-    const char *stage;
-    int32_t rc;
-    uint32_t engines, tx, rx;
-    RegisterRead txCred, rxCred, cacheCtrl, cacheMiss, cacheId;
-    uint32_t attributes;
-    unsigned assigned, queried;
-    uint64_t packets, bytes, digests, reuses, rejected;
-    int32_t defaultRxRc;
-    bool ready, retry, quarantined, mcuReserved;
-} Accelerator;
-extern Accelerator hw;
-bool probe(void);
-bool startHash(uint64_t total, uint32_t bytes);
-bool continueHash(uint32_t bytes);
-bool finishPacket(uint8_t digest[DIGEST]);
-void stopAccelerator(void);
 
 uint64_t nowUs(void);
 bool cancelled(void);
@@ -41,6 +22,8 @@ void print(const char *format, ...);
 void resetToManager(void);
 void consoleInput(uint8_t ch);
 void executeCommand(const char *command);
+bool fragmentTests(void);
+extern StreamMode streamMode;
 
 static inline bool managerPins(uint32_t pins, uint32_t *next)
 {

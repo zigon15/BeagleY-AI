@@ -2,7 +2,7 @@
 
 #include <stddef.h>
 #include <string.h>
-#include "lab.h"
+#include "sa3ul.h"
 
 /* J722S MAIN PKTDMA nonsecure SAUL TX1, RX2/3. Both egress threads
  * use the flow specified in the TX descriptor. See TI mcupsdk-core-k3
@@ -82,23 +82,28 @@ static inline void configureContext(Context *sc, uint64_t total, uint32_t attrib
 }
 
 static inline void preparePacket(Packet *tx, Packet *rx, Context *sc, unsigned id,
-                                 uint64_t total, uint32_t bytes, bool final, unsigned options)
+                                 uint64_t total, uint32_t bytes, bool final, unsigned options,
+                                 StreamMode mode, bool first)
 {
     const uint32_t host = 1U << 30, extended = 1U << 29;
     const uint32_t command = 1U << 24, destination = 1U << 30;
-    const uint32_t fragment = (1U << 31) | (1U << 19);
+    /* TI sets both FRAGMENT and BYP_CMD_LBL_LEN on non-final packets.
+     * Isolate the fragment indication and the choice of length source.
+     * No variant changes packet security or relaxes completion checks. */
+    const uint32_t fragment = (mode == STREAM_CONTEXT_LENGTH ? 0 : 1U << 19) |
+                              (mode == STREAM_FRAGMENT ? 0 : 1U << 31);
     const uint32_t teardown = (1U << 16) | (options & EVICT_ONLY ? 0 : 1U << 17);
-    bool large = total > UINT16_MAX;
+    bool large = total > UINT16_MAX && (first || mode != STREAM_FIRST_LENGTH);
     memset(tx, 0, sizeof(*tx));
     memset(rx, 0, sizeof(*rx));
     tx->info = host | extended | ((large ? 5U : 3U) << 22) | bytes;
     tx->flow = options & DEFAULT_ROUTE ? DEFAULT_FLOW : RX_FLOW;
     tx->ret = TX_RING;
-    tx->address = tx->original = (uintptr_t)input;
+    tx->address = tx->original = (uintptr_t)hw.source;
     tx->length = tx->capacity = bytes;
     tx->control = command | destination | (AUTH_P1 << 25) | id | (final ? teardown : fragment);
     tx->context = (uint32_t)(uintptr_t)sc;
-    tx->status = DIGEST << 24;
+    tx->status = !final && mode == STREAM_NO_TRAILER ? 0 : DIGEST << 24;
     tx->ps[0] = options & DEFAULT_DEST ? 0xffff0000U : RX_RING << 16;
     tx->ps[1] = (EGRESS << 24) | ((large ? 16U : 8U) << 16) |
                 (bytes > UINT16_MAX ? UINT16_MAX : bytes);
@@ -109,7 +114,7 @@ static inline void preparePacket(Packet *tx, Packet *rx, Context *sc, unsigned i
         tx->ps[4] = (uint32_t)(total * 8);
     }
     rx->info = host;
-    rx->address = rx->original = (uintptr_t)output;
+    rx->address = rx->original = (uintptr_t)hw.destination;
     rx->length = rx->capacity = bytes;
 }
 
@@ -130,41 +135,34 @@ static inline bool readTrailer(const Packet *rx, uint8_t *digest)
     return true;
 }
 
-enum { COUNT = 8, CONTEXTS = 16, MCU_CONTEXTS = 8 };
+#ifdef SA3UL_BOOT
+enum { COUNT = 8, CONTEXTS = 8, DMA_SPACE = 4096 };
+#else
+enum { COUNT = 8, CONTEXTS = 16, DMA_SPACE = 8192 };
+#endif
 typedef struct {
     uint64_t send[COUNT], receive[COUNT];
     Packet tx, rx;
     Context sc[CONTEXTS];
     uint64_t bulkReceive[COUNT];
 } DmaRegion;
-_Static_assert(sizeof(DmaRegion) <= 8192 && offsetof(DmaRegion, sc) % 128 == 0 &&
+_Static_assert(sizeof(DmaRegion) <= DMA_SPACE && offsetof(DmaRegion, sc) % 128 == 0 &&
                sizeof(Context) == 384, "uncached aligned SA3UL storage");
 extern DmaRegion dma;
 
-/* Only the placement experiment uses the tail of bank 1. Once active, keep
- * every slot isolated from RX until reset, including after a rejection. */
-enum { SHORT_RX = CAPACITY - MCU_CONTEXTS * sizeof(Context) };
-typedef union {
-    uint64_t ecc[CAPACITY / sizeof(uint64_t)];
-    struct {
-        uint8_t payload[SHORT_RX];
-        Context sc[MCU_CONTEXTS];
-    } split;
-} RxBank;
-_Static_assert(sizeof(RxBank) == CAPACITY && offsetof(RxBank, split.sc) % 128 == 0,
-               "MCU contexts cannot share cache lines with RX");
-extern RxBank rxBank;
+enum { MCU_CONTEXTS = 8, SHORT_RX = CAPACITY - MCU_CONTEXTS * sizeof(Context) };
 
 typedef struct {
     Packet tx, rx;
     Context initial, returned;
     Layout layout;
+    StreamMode mode;
     unsigned options, ringIndex;
-    bool mcu, submitted, completed, final, single, reusable;
+    bool mcu, submitted, completed, first, final, single, reusable;
 } PacketTrace;
 extern PacketTrace trace;
 
-bool startComparison(Layout layout, bool mcu);
+bool startComparison(Layout layout, Context *mcu);
 bool startDiagnostic(Layout layout, unsigned options, unsigned id);
 unsigned availableContexts(void);
 void syncContext(Context *sc, bool before);

@@ -7,7 +7,15 @@
 #include <kernel/nortos/dpl/common/printf.h>
 #include "ti_drivers_config.h"
 #include "console-uart.h"
-#include "packet.h"
+#include <kernel/dpl/HwiP.h>
+#include "lab.h"
+
+void HwiP_user_data_abort_handler_c(DFSR dfsr, ADFSR adfsr, uint32_t addr, uint32_t lr, uint32_t spsr)
+{
+    if (shaProbeAbort(addr, dfsr.status, dfsr.rw, spsr))
+        return;
+    for (;;) {}
+}
 
 extern MpuP_Config gMpuConfig;
 static UART_Handle uart;
@@ -98,6 +106,8 @@ int main(void)
     } else {
         print("@WARN SRAM uncached; no spare MPU region\r\n");
     }
+    if (!bindBuffers(input, output))
+        return 1;
     print("@INFO Type help for commands. Ctrl+C stops a test.\r\nsha256> ");
     for (;;) {
         uint8_t ch;

@@ -4,9 +4,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <mbedtls/sha256.h>
-#include "packet.h"
+#include "lab.h"
 
-static uint8_t source[CAPACITY];
+static uint8_t source[CAPACITY] __attribute__((aligned(128)));
 RxBank rxBank __attribute__((aligned(128)));
 uint8_t *const input = source, *const output = (uint8_t *)&rxBank;
 DmaRegion dma __attribute__((aligned(128)));
@@ -23,7 +23,7 @@ static unsigned placements, submissions, completions;
 static bool rejectOcm, inaccessible;
 static unsigned diagCount, diagIds[CONTEXTS], diagOptions[CONTEXTS];
 static bool recording, damagePayload, badRoute;
-static bool replay, resolvedFlow, wrongExplicitFlow, mutateContext;
+static bool replay, resolvedFlow, wrongExplicitFlow, mutateContext, rejectFragments;
 static unsigned pinned, longMessages, fragments;
 
 void print(const char *fmt, ...)
@@ -145,14 +145,17 @@ void dmaSubmit(unsigned index, uint32_t bytes)
     assert(tx.flow == (trace.options & DEFAULT_ROUTE ? 0x3fff : 43) && tx.ret == 91);
     assert(tx.ps[0] == (trace.options & DEFAULT_DEST ? 0xffff0000U : 0x008e0000U));
     uint32_t control = trace.options & EVICT_ONLY ? 0x49010000U : 0x49030000U;
-    assert(tx.control == ((bytes == left ? control : 0xc9080000U) | id));
+    unsigned fragment = trace.mode == STREAM_FRAGMENT ? 0x49080000U :
+                        trace.mode == STREAM_CONTEXT_LENGTH ? 0xc9000000U : 0xc9080000U;
+    assert(tx.control == ((bytes == left ? control : fragment) | id));
+    assert(tx.status == (trace.mode == STREAM_NO_TRAILER && bytes < left ? 0 : 0x20000000U));
     assert(tx.length == bytes && rx.capacity == bytes);
-    if (total > UINT16_MAX) {
+    if (total > UINT16_MAX && (trace.mode != STREAM_FIRST_LENGTH || left == total)) {
         assert(tx.ps[2] == 0x90000);
         assert(((uint64_t)tx.ps[3] << 32 | tx.ps[4]) == total * 8);
         assert((tx.ps[1] & 65535) == (bytes > 65535 ? 65535 : bytes));
     } else {
-        assert(tx.ps[1] == (0x14080000U | bytes));
+        assert(tx.ps[1] == (0x14080000U | (bytes > 65535 ? 65535 : bytes)));
     }
     pending = bytes;
 }
@@ -177,6 +180,8 @@ bool dmaCollect(unsigned index, uint32_t bytes)
     uint32_t flags = rejectOcm && !trace.mcu ? 0xff000000U : errorFlags;
     if (replay && !(trace.options & LINUX_ATTRIBUTES))
         flags = 0xff000000U;
+    if (rejectFragments && left && trace.mode != STREAM_FRAGMENT)
+        flags = 0x33000000U;
     unsigned flow = wrongExplicitFlow ? DEFAULT_FLOW : RX_FLOW;
     if ((trace.options & DEFAULT_ROUTE) && !badRoute)
         flow = resolvedFlow ? BULK_FLOW : DEFAULT_FLOW;
@@ -436,6 +441,22 @@ static void testQuarantine(const char *mode)
 
 int main(int argc, char **argv)
 {
+    assert(bindBuffers(input, output));
+    if (argc == 2 && !strcmp(argv[1], "fragment-failure")) {
+        errorFlags = 0x33000000U;
+        command("fragments\r", "fragments failed");
+        assert(strstr(logbuf, "0/2 packets  E/P=3/3"));
+        assert(!strstr(logbuf, "Selected") && !strstr(logbuf, "PASS"));
+        assert(hw.rejected == 3 * STREAM_COUNT && !hw.quarantined);
+        return 0;
+    }
+    if (argc == 2 && (!strcmp(argv[1], "fragments") || !strcmp(argv[1], "fragment-reject"))) {
+        rejectFragments = !strcmp(argv[1], "fragment-reject");
+        command("fragments\r", rejectFragments ? "Selected fragment-only" : "Selected TI");
+        if (rejectFragments) assert(strstr(logbuf, "E/P=3/3"));
+        command("stream\r", "Five fragments");
+        return 0;
+    }
     if (argc == 2) {
         if (!strcmp(argv[1], "reuse"))
             testReuse();

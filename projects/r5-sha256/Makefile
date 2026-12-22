@@ -13,7 +13,8 @@ FW := $(MCU)/source/drivers/sciclient/soc/j722s
 CFG := $(MCU)/source/drivers/sciclient/sciclient_default_boardcfg/j722s
 CRYPTO := $(MCU)/source/networking/mbedtls_library/mbedtls
 SHA := $(CRYPTO)/library/sha256.c $(CRYPTO)/library/platform_util.c
-INC := -I$(CRYPTO)/include -I$(CRYPTO)/library
+SA := $(ROOT)/src/sa3ul
+INC := -I$(CRYPTO)/include -I$(CRYPTO)/library -I$(SA)
 export PATH := $(PATH):$(TOOLS)/mtools/usr/bin
 
 .PHONY: sd _image test clean
@@ -24,9 +25,9 @@ _image: $(OBJ)/tiboot3.bin pack-sd.sh
 	bash pack-sd.sh "$(OUT)" "$(OBJ)" "$(ARM)"
 	cd $(ROOT) && python3 -B -c 'from projects.netboot import deploy; from pathlib import Path; deploy.snapshot("r5-sha256", Path("$(OUT)/sd/sd.img"))'
 
-$(OBJ)/sbl.bin: $(wildcard src/*) ../../src/console-uart.h Makefile $(SBL)/makefile $(SBL)/linker.cmd $(SHA)
+$(OBJ)/sbl.bin: $(wildcard src/* $(SA)/*) ../../src/console-uart.h ../../src/r5-line.inc Makefile $(SBL)/makefile $(SBL)/linker.cmd $(SHA)
 	mkdir -p $(@D)
-	cp src/*.[ch] ../../src/console-uart.h $(SHA) $(@D)/
+	cp src/*.[ch] $(SA)/*.[ch] ../../src/console-uart.h ../../src/r5-line.inc $(SHA) $(@D)/
 	cp src/sha.syscfg $(@D)/example.syscfg
 	tr -d '\r' < $(SBL)/linker.cmd > $(@D)/linker.cmd
 	patch -s --fuzz=0 $(@D)/linker.cmd < src/sram.patch
@@ -35,7 +36,7 @@ $(OBJ)/sbl.bin: $(wildcard src/*) ../../src/console-uart.h Makefile $(SBL)/makef
 		SYSCFG_PATH=$(TOOLS)/sysconfig_1.26.2 CGT_TI_ARM_CLANG_PATH=$(ARM) PROFILE=release \
 		--eval='sha256.obj: private CFLAGS += -O3' \
 		DEFINES_release='-DMBEDTLS_CONFIG_FILE=\"sha_config.h\"' INCLUDE_release='-I. $(INC)' \
-		FILES_release='console.c line.c sa3ul.c pktdma.c sha256.c platform_util.c' OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
+		FILES_release='console.c line.c fragments.c sa3ul.c pktdma.c sha256.c platform_util.c' OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
 
 $(OBJ)/tiboot3.bin: $(OBJ)/sbl.bin board/pktdma.py $(CFG)/boardcfg_blob.bin $(CFG)/boardcfg_sbldata_blob.bin \
 		$(SIGN)/rom_image_gen.py $(SIGN)/app_degenerateKey.pem $(FW)/sysfw-hs-fs-enc.bin $(FW)/sysfw-hs-fs-enc-cert.bin
@@ -49,8 +50,8 @@ $(OBJ)/tiboot3.bin: $(OBJ)/sbl.bin board/pktdma.py $(CFG)/boardcfg_blob.bin $(CF
 
 test:
 	mkdir -p $(HOST)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc $(INC) '-DMBEDTLS_CONFIG_FILE="sha_config.h"' \
-		tests/test.c src/console.c src/line.c src/sa3ul.c $(SHA) -o $(HOST)/test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc -I../../src $(INC) '-DMBEDTLS_CONFIG_FILE="sha_config.h"' \
+		tests/test.c src/console.c src/line.c src/fragments.c $(SA)/sa3ul.c $(SHA) -o $(HOST)/test
 	$(HOST)/test
 	$(HOST)/test busy
 	$(HOST)/test short
@@ -75,6 +76,9 @@ test:
 	$(HOST)/test explicit
 	$(HOST)/test drain
 	$(HOST)/test editor
+	$(HOST)/test fragments
+	$(HOST)/test fragment-reject
+	$(HOST)/test fragment-failure
 
 clean:
 	flock "$(CURDIR)" rm -rf -- "$(OUT)"

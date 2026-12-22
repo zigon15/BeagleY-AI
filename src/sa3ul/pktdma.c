@@ -8,6 +8,9 @@
 #include <kernel/dpl/ClockP.h>
 #include <kernel/dpl/HwiP.h>
 #include "packet.h"
+#ifdef NETBOOT_RTOS
+#include "pipeline.h"
+#endif
 
 #define REG(base, off) (*(volatile uint32_t *)((uintptr_t)(base) + (off)))
 #define DMA TISCI_DEV_DMASS0_PKTDMA_0
@@ -35,14 +38,14 @@ static uint32_t started;
 static volatile uint32_t probing;
 static volatile bool denied;
 static volatile uint32_t faultStatus;
-void HwiP_user_data_abort_handler_c(DFSR dfsr, ADFSR adfsr, uint32_t addr, uint32_t lr, uint32_t spsr)
+bool shaProbeAbort(uint32_t addr, uint32_t status, uint32_t write, uint32_t spsr)
 {
-    if (probing && addr == probing && !dfsr.rw && (spsr & 0x20)) {
-        faultStatus = dfsr.status;
+    if (probing && addr == probing && !write && (spsr & 0x20)) {
+        faultStatus = status;
         denied = true;
-        return;
+        return true;
     }
-    for (;;) {}
+    return false;
 }
 
 static RegisterRead readRegister(uint32_t address, bool credential)
@@ -230,13 +233,21 @@ bool dmaOpen(void)
         hw.stage = "PKTDMA in transition or reset";
         return false;
     }
-    memset(&dma, 0, sizeof(dma));
-    if (!ring(TX_RING, dma.send) || !ring(RX_RING, dma.receive) || !channels() || !readCredentials())
+    /* No context memory is touched until an ID is allocated. Retired and
+     * immutable slots may survive a clean ring close/open. */
+    memset(dma.send, 0, sizeof(dma.send));
+    memset(dma.receive, 0, sizeof(dma.receive));
+    memset(dma.bulkReceive, 0, sizeof(dma.bulkReceive));
+    if (!ring(TX_RING, dma.send) || !ring(RX_RING, dma.receive) || !channels())
+        return false;
+    hw.defaultRxRc = -1;
+#ifndef SA3UL_BOOT
+    /* Production uses explicit flow 43, without diagnostic CRED reads. */
+    if (!readCredentials())
         return false;
     /* For 1 KiB packets Linux uses the second nonsecure egress channel's
      * default flow (J722S k3-psil-am62p.c). Keep ring 142 for explicit flow. */
     checkAssignments();
-    hw.defaultRxRc = -1;
     const unsigned bulkResources = (1U << 2) | (1U << 5) | (1U << 7); /* CH23, ring 143, flow 44 */
     if ((hw.assigned & bulkResources) == bulkResources) {
         if (ring(BULK_RING, dma.bulkReceive) && configureFlow(BULK_FLOW))
@@ -245,6 +256,7 @@ bool dmaOpen(void)
             hw.defaultRxRc = hw.rc;
         hw.rc = 0;
     }
+#endif
     nextRx[0] = nextRx[1] = 0;
     static const char *const stages[] = {"pair TX1", "pair RX2", "pair RX3"};
     for (; paired < 3; ++paired) {
@@ -278,8 +290,12 @@ void dmaSubmit(unsigned index, uint32_t bytes)
 {
     bool bulk = trace.options & DEFAULT_ROUTE;
     uint64_t *receive = bulk ? dma.bulkReceive : dma.receive;
-    CacheP_wb(input, bytes, CacheP_TYPE_ALLD);
-    CacheP_wbInv(output, bytes, CacheP_TYPE_ALLD);
+    if (hw.source != hw.destination)
+        CacheP_wb(hw.source, bytes, CacheP_TYPE_ALLD);
+#ifdef NETBOOT_RTOS
+    if (hw.destination != hashOutput())
+#endif
+        CacheP_wbInv(hw.destination, bytes, CacheP_TYPE_ALLD);
     receive[nextRx[bulk]] = (uintptr_t)&dma.rx;
     dma.send[index] = (uintptr_t)&dma.tx;
     started = ClockP_getTicks();
@@ -315,6 +331,10 @@ bool dmaCollect(unsigned index, uint32_t bytes)
         hw.rx = REG(rx, 0x18) & 0xffff;
         if (hw.tx && hw.rx)
             break;
+#ifdef NETBOOT_RTOS
+        if (!hw.rx)
+            pipeline_sha_wait();
+#endif
         if (ClockP_getTicks() - started >= DMA_TIMEOUT_MS) {
             hw.stage = "DMA completion timeout";
             return false;
@@ -330,6 +350,10 @@ bool dmaCollect(unsigned index, uint32_t bytes)
     REG(tx, 0x10) = 0xff;
     REG(rx, 0x10) = 0xff;
     nextRx[bulk] = (nextRx[bulk] + 1) % COUNT;
-    CacheP_inv(output, bytes, CacheP_TYPE_ALLD);
+#ifdef NETBOOT_RTOS
+    if (hw.destination != hashOutput())
+#endif
+        CacheP_inv(hw.destination, bytes, CacheP_TYPE_ALLD);
+    __asm__ volatile ("dsb sy" ::: "memory");
     return true;
 }

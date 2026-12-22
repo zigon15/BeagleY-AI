@@ -10,6 +10,36 @@ static unsigned indexInRing, contextId, retired;
 static unsigned linuxMask;
 static Context *active;
 static bool pending;
+static Context *placement;
+
+bool bindBuffers(uint8_t *source, uint8_t *destination)
+{
+    if (pending || hw.quarantined || !source || !destination ||
+        (((uintptr_t)source | (uintptr_t)destination) & 127U))
+        return false;
+    hw.source = source;
+    hw.destination = destination;
+    return true;
+}
+
+/* The next Ethernet session reopens the DMA rings. Keep rejected IDs
+ * retired and preserve the immutable Linux context across sessions. */
+void closeAccelerator(void)
+{
+    if (pending || remaining)
+        hw.quarantined = true;
+    stopAccelerator();
+}
+
+void abandonStream(void)
+{
+    /* A synchronous SD read may fail after an earlier fragment. Only
+     * discard a stream after the current DMA has been collected. */
+    if (remaining && !pending) {
+        retired |= 1U << (contextId - 0x80U);
+        remaining = 0;
+    }
+}
 
 /* Never recycle a rejected ID, even in a different memory bank. */
 unsigned availableContexts(void)
@@ -57,12 +87,15 @@ bool continueHash(uint32_t bytes)
         hw.stage = "invalid packet length or state";
         return false;
     }
+    bool first = length == remaining;
     remaining -= bytes;
-    preparePacket(&dma.tx, &dma.rx, active, contextId, length, bytes, !remaining, trace.options);
+    preparePacket(&dma.tx, &dma.rx, active, contextId, length, bytes, !remaining, trace.options,
+                  trace.mode, first);
     trace.ringIndex = indexInRing;
     trace.tx = dma.tx;
     trace.submitted = true;
     trace.completed = false;
+    trace.first = first;
     trace.final = !remaining;
     trace.single = bytes == length;
     pending = true;
@@ -72,9 +105,10 @@ bool continueHash(uint32_t bytes)
 }
 
 static bool begin(uint64_t total, uint32_t bytes, Layout layout, bool mcu,
-                  unsigned options, unsigned candidates, bool reusable)
+                  unsigned options, unsigned candidates, bool reusable, StreamMode mode)
 {
-    if (!hw.ready || hw.retry || pending || remaining || !total || total > UINT64_MAX / 8)
+    if (!hw.ready || hw.retry || pending || remaining || !total || total > UINT64_MAX / 8 ||
+        !hw.source || !hw.destination)
         return false;
     trace.submitted = trace.completed = false;
     bool reuse = reusable && linuxMask;
@@ -95,13 +129,14 @@ static bool begin(uint64_t total, uint32_t bytes, Layout layout, bool mcu,
     /* IDs retired on error are never eligible, including across layouts. */
     unsigned slot = __builtin_ctz(candidates);
     contextId = 0x80U + slot;
-    active = mcu ? &rxBank.split.sc[slot - (CONTEXTS - MCU_CONTEXTS)] : &dma.sc[slot];
+    active = mcu ? &placement[slot - (CONTEXTS - MCU_CONTEXTS)] : &dma.sc[slot];
     /* am64_match_data for ti,am62-sa3ul uses nonsecure PRIV=0, PRIVID=0.
      * Only the diagnostic control cases use the old inferred attributes. */
     uint32_t attributes = options & LINUX_ATTRIBUTES ? 0 : hw.attributes;
     if (!reuse)
         configureContext(active, total, attributes, contextId, layout);
     trace.layout = layout;
+    trace.mode = mode;
     trace.options = options;
     trace.mcu = mcu;
     trace.reusable = reusable;
@@ -124,15 +159,32 @@ bool startHash(uint64_t total, uint32_t bytes)
     /* Linux supplies a 16-bit command length. Keep explicit flow 43 for
      * both short and long packets. MCU+ carries the full stream bit count. */
     if (total == bytes && total <= UINT16_MAX)
-        return begin(total, bytes, LINUX_SHA, false, LINUX_SINGLE, availableContexts(), true);
-    return begin(total, bytes, MCU_PLUS, false, LINUX_ATTRIBUTES, availableContexts(), false);
+        return begin(total, bytes, LINUX_SHA, false, LINUX_SINGLE, availableContexts(), true, STREAM_TI);
+    return begin(total, bytes, MCU_PLUS, false, LINUX_ATTRIBUTES, availableContexts(), false, STREAM_TI);
 }
 
-bool startComparison(Layout layout, bool mcu)
+const char *streamName(StreamMode mode)
+{
+    static const char *const names[] = {
+        "TI", "fragment-only", "context-length", "final-trailer", "first-length"
+    };
+    return (unsigned)mode < STREAM_COUNT ? names[mode] : "off";
+}
+
+bool startStream(uint64_t total, uint32_t bytes, StreamMode mode)
+{
+    if ((unsigned)mode >= STREAM_COUNT || bytes >= total || !bytes || bytes > CAPACITY ||
+        bytes % 64 || (hw.mcuReserved && bytes > SHORT_RX))
+        return false;
+    return begin(total, bytes, MCU_PLUS, false, LINUX_ATTRIBUTES, availableContexts(), false, mode);
+}
+
+bool startComparison(Layout layout, Context *mcu)
 {
     /* The Linux layout relies on a 16-bit single-packet command length.
      * Never select it for long messages or the streaming path. */
-    return begin(1024, 1024, layout, mcu, LINUX_ATTRIBUTES, availableContexts(), false);
+    placement = mcu;
+    return begin(1024, 1024, layout, mcu != NULL, LINUX_ATTRIBUTES, availableContexts(), false, STREAM_TI);
 }
 
 bool startDiagnostic(Layout layout, unsigned options, unsigned id)
@@ -140,7 +192,7 @@ bool startDiagnostic(Layout layout, unsigned options, unsigned id)
     if (id >= CONTEXTS || (options & DEFAULT_ROUTE && hw.defaultRxRc) ||
         (options & LINUX_ATTRIBUTES && hw.txCred.state == REG_OK))
         return false;
-    return begin(1024, 1024, layout, false, options, 1U << id, false);
+    return begin(1024, 1024, layout, false, options, 1U << id, false, STREAM_TI);
 }
 
 bool finishPacket(uint8_t digest[DIGEST])
@@ -163,7 +215,7 @@ bool finishPacket(uint8_t digest[DIGEST])
     unsigned flow = flowId(rx);
     bool validFlow = trace.options & DEFAULT_ROUTE ?
                      (flow == DEFAULT_FLOW || flow == BULK_FLOW) : flow == RX_FLOW;
-    if (rx->address != (uintptr_t)output || rx->original != (uintptr_t)output ||
+    if (rx->address != (uintptr_t)hw.destination || rx->original != (uintptr_t)hw.destination ||
         (rx->info >> 30) != 1 || packetBytes(rx) != trace.tx.length || !validFlow)
         return quarantine("unexpected RX buffer, type, length or flow");
     if (packetError(rx) || psFlags(rx)) {
