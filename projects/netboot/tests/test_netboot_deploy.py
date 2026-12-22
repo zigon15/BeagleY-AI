@@ -23,7 +23,7 @@ from pathlib import Path
 import flash
 from projects.netboot import deploy, image
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = deploy.HERE.parents[1]
 BUILD = ROOT / "build/netboot"
 IMAGE = BUILD / "sd/sd.img"
 SRC = deploy.HERE / "src/bootstrap"

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 
-BUILD = Path(__file__).resolve().parents[1] / "build/debian-linux"
+BUILD = Path(__file__).resolve().parents[3] / "build/debian-linux"
 ROOT = BUILD / "deploy/rootfs.ext4"
 MCOPY = shutil.which("mcopy") or BUILD.parents[1] / "sdk/mtools/usr/bin/mcopy"
 

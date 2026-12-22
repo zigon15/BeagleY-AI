@@ -18,6 +18,7 @@ Give each setup stage its own named function in `setup.py`.
 
 - Each project owns its `Makefile`, executable `build.py` and packaging scripts. Always repackage SD. Linux projects own `src/linux/defconfig` and build against read-only SDK sources. `--skip-linux` may reuse only a verified kernel build from that project. `r5-freertos-dsp` supports only SD. `clean.sh` invokes `make clean`. Keep SD packaging in `pack-sd.sh`. Share downloaded dependencies through `sdk/`; do not use a root Makefile or a shared base disk image.
 - Keep source, linker scripts, and SysConfig inputs in `src/`. For `r5-freertos-dsp`, use `src/{sbl,app,dsp,shared}/` and put board-specific generators and patches in `board/`.
+- Keep all tests, fixtures and host test harnesses in `projects/<name>/tests/`. Put integration tests and tests of shared tools in the project whose behavior they verify. Do not create a repository-root `tests/` directory.
 - `overlay/` mirrors Linux `/`: `overlay/etc/example.conf` installs as `/etc/example.conf`. `boot/` mirrors the FAT partition root: `boot/extlinux/extlinux.conf` installs as `/extlinux/extlinux.conf` there. Omit `overlay/` for RTOS-only projects and `boot/` when all boot files are generated.
 
 ## Build layout: `build/<name>/`

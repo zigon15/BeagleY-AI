@@ -9,9 +9,10 @@ from pathlib import Path
 from projects.netboot import image
 
 
-ROOT = Path(__file__).resolve().parents[1]
+PROJECT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT.parents[1]
 WKUP = ROOT / "build/r5-freertos-dsp/work/obj/wkup"
-SRC = ROOT / "projects/r5-freertos-dsp/src"
+SRC = PROJECT / "src"
 
 
 @unittest.skipUnless((WKUP / "generated/ti_drivers_open_close.h").is_file(), "build r5-freertos-dsp first")
