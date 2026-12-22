@@ -56,9 +56,9 @@ typedef struct {
 static Ring tx, rx;
 static bool powered, dma_powered, tx_paired, rx_paired, tx_failed;
 
-uint32_t microseconds(void)
+uint64_t microseconds(void)
 {
-    return (uint32_t)ClockP_getTimeUsec();
+    return ClockP_getTimeUsec();
 }
 
 uint32_t milliseconds(void)

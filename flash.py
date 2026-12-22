@@ -99,7 +99,7 @@ def write_netboot(source: BinaryIO, target: BinaryIO, capacity: int, *, log=prin
     # Verify the sizing capability and the actual MBR before writing anything.
     info = Path(source.name).with_name("build-info.txt").read_text().splitlines()
     source.seek(0)
-    if ("Netboot sizing: P2 at card end" not in info or
+    if ("Netboot sizing: P2 at card end" not in info or "Netboot protocol: 4" not in info or
             os.fstat(source.fileno()).st_size != end * SECTOR or
             hashlib.file_digest(source, "sha256").hexdigest() + "  sd.img" not in info):
         raise RuntimeError("Rebuild the netboot template with ./projects/netboot/build.py sd.")

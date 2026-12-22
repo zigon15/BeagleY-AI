@@ -11,3 +11,7 @@ an installation complete.
 
 The Boot Manager and a local recovery image occupy separate regions of the
 card, so replacing a project preserves both recovery paths.
+
+Protocol v4 uses 64-bit byte offsets and lengths for every artifact. The
+updater checks the root filesystem against the card's actual partition
+before writing, while the recovery image stays compact.

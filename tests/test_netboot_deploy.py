@@ -81,7 +81,7 @@ void update_log(const char *s) { capture("Update: "); capture(s); capture("\r\n"
 void report_lease(uint32_t ip) {}
 uint32_t now;
 uint32_t milliseconds(void) { return now++; }
-uint32_t microseconds(void) { return now * 1000U; }
+uint64_t microseconds(void) { return (uint64_t)now * 1000U; }
 unsigned bad_ram;
 void sram_sync(void *p, uint32_t n) { if (bad_ram) ((uint8_t *)p)[n-1] ^= 1; }
 bool ethernet_open(uint8_t mac[6]) { memcpy(mac,"\2\3\4\5\6\10",6); return true; }
@@ -111,6 +111,8 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
 """)
         cls.lib = ct.CDLL(str(lib))
         cls.lib.layout_ok.argtypes = (ct.c_uint32,)
+        cls.lib.manifest_valid.argtypes = (ct.c_char_p,)
+        cls.lib.manifest_valid.restype = ct.c_bool
         cls.lib.card_write_allowed.argtypes = (ct.c_uint32, ct.c_uint32)
         for name in ("network_update", "network_benchmark", "test_transfer_buffers", "boot_verified",
                      "restore_local", "layout_ok", "cached", "card_write_allowed"):
@@ -135,8 +137,6 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         self.force = False
         self.window = deploy.DEFAULT_WINDOW
         self.payload = 1024
-        self.legacy = False
-        self.packet_auth = False
         self.transfer = None
         self.mutate = None
         self.drop_positions = set()
@@ -214,15 +214,9 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
                 magic, session, op, identifier, pos, mask = deploy.HEADER.unpack_from(body)
                 self.versions.append(magic)
                 self.requests.append((op, pos, mask))
-                if self.legacy:
-                    # Old hosts ignore the capability offer and reply with a force bit only.
-                    self.assertEqual(magic, b"BYQ1")
-                    if not op:
-                        req = deploy.HEADER.pack(magic, session, op, identifier, pos, 0)
-                        body = req + hmac.digest(self.key, req, "sha256")
+                self.assertEqual(magic, b"BYQ4")
                 replies = list(deploy.replies(body, self.key, self.desc, self.parts, self.force,
-                                              self.window, self.payload, transfer=self.transfer,
-                                              packet_auth=self.packet_auth))
+                                              self.window, self.payload, transfer=self.transfer))
                 if not op and replies:
                     self.transfer = deploy.TransferProgress(session, deploy.HEADER.unpack_from(replies[0])[-1])
                 if op == 1 and self.drop:
@@ -230,7 +224,7 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
                     self.drop = False
                 for data in reversed(replies):
                     if not op and self.invalid_flags is not None:
-                        header = deploy.HEADER.pack(b"BYR1", session, 0, self.desc[-32:], 0, self.invalid_flags)
+                        header = deploy.HEADER.pack(b"BYR4", session, 0, self.desc[-32:], 0, self.invalid_flags)
                         data = header + self.desc + hmac.digest(self.key, header + self.desc, "sha256")
                     if 1 <= op <= 5:
                         address = deploy.HEADER.unpack_from(data)[4]
@@ -245,7 +239,8 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
                                 pkt = header + body_data
                                 self.frames.append(datagram(dst, src, pkt + hmac.digest(self.key, pkt, "sha256")))
                             self.malformed = False
-                            data = data[:-1] + bytes([data[-1] ^ 1])
+                            tag = deploy.HEADER.size + 32
+                            data = data[:tag] + bytes([data[tag] ^ 1]) + data[tag + 1:]
                         if self.silence:
                             continue
                         if address in self.drop_positions:
@@ -271,7 +266,7 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         return ok
 
     def cache(self):
-        desc = ct.create_string_buffer(256)
+        desc = ct.create_string_buffer(deploy.MANIFEST_SIZE)
         return desc.raw if self.lib.cached(desc) else None
 
     @property
@@ -346,6 +341,13 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
             self.assertFalse(self.lib.card_write_allowed(blocks - 1, 2))
             self.assertFalse(self.lib.card_write_allowed(blocks, 1))
             self.assertFalse(self.lib.card_write_allowed(blocks - 1, 0xffffffff))
+            # The root can cross 4 GiB and fill P2, never the sector after it.
+            desc = self.cache()
+            capacity = (blocks - LAYOUT["ROOT_LBA"]) * 512
+            for length, valid in [((1 << 32) + 512, True), (capacity, True), (capacity + 1, False)]:
+                body = bytearray(desc[:-32])
+                struct.pack_into("<Q", body, 48 + 4 * 40, length)
+                self.assertEqual(self.lib.manifest_valid(bytes(body) + hashlib.sha256(body).digest()), valid)
             updater = slice(p3 * 512, LAYOUT["PROJECT_LBA"] * 512)
             protected = self.card[updater]
             _, original = deploy.snapshot("netboot", self.options["netboot"][1])
@@ -432,11 +434,12 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         before = self.cache()
         desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
         self.force = True
-        # Correctly hashed and authenticated, including a V1 manifest with a valid loader.
-        for offset, value in [(40, 0xbee16703), (44 + 3 * 36, (64 << 20) + 1),
-                              (44 + 4 * 36, (256 << 20) + 1)]:
+        # A valid digest must not allow writes outside the actual card.
+        for offset, value in [(40, 0xbee16703), (48 + 3 * 40, (64 << 20) + 1),
+                              (48 + 4 * 40, (256 << 20) + 1), (48 + 4 * 40, (1 << 32) + 512),
+                              (48 + 4 * 40, (1 << 64) - 1)]:
             body = bytearray(desc[:-32])
-            struct.pack_into("<I", body, offset, value)
+            struct.pack_into("<Q", body, offset, value)
             self.desc = bytes(body) + hashlib.sha256(body).digest()
             self.requests.clear()
             self.assertFalse(self.network())
@@ -488,15 +491,15 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         self.assertTrue(self.writes)
         self.assertEqual(self.console.count("Transfer complete"), 1)
 
-    def test_v1_server_fallback_and_single_use_handoff(self):
-        self.legacy = True
+    def test_small_window_and_single_use_handoff(self):
+        self.window = 8
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
         self.assertTrue(self.network())
-        self.assertEqual(set(self.versions), {b"BYQ1"})
+        self.assertEqual(set(self.versions), {b"BYQ4"})
         self.assertIn("8 x 1024", self.console)
         self.assertTrue(all(n <= 16 for _, n in self.writes))
         self.reads.clear()
-        result = ct.create_string_buffer(256)
+        result = ct.create_string_buffer(deploy.MANIFEST_SIZE)
         self.assertTrue(self.lib.boot_verified(result))
         self.assertEqual(result.raw, self.desc)
         self.assertEqual(self.reads, [(128, 1), (256, 1)])
@@ -528,10 +531,8 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
                 self.assertEqual(self.card[raw:raw + len(self.parts[0])], self.parts[0])
 
     def test_malformed_negotiation_and_authenticated_partial_replies(self):
-        self.packet_auth = True  # exercise the v2 per-packet authentication path
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
-        for flags in (deploy.CAPS | 12 << 8, deploy.CAPS | 129 << 8, deploy.CAPS | 128 << 8 | 2,
-                      deploy.CAPS | 16 << 8 | deploy.BENCHMARK, 0xffffffff):
+        for flags in (12 << 8, 129 << 8, 128 << 8 | 2, 16 << 8 | deploy.BENCHMARK, 0xffffffff, 0, 1):
             self.invalid_flags = flags
             self.assertFalse(self.network())
             self.assertEqual(self.writes, [])
@@ -539,12 +540,12 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         self.malformed = True
         self.polls.value = 0  # PIO: no background work
         self.assertTrue(self.network())
-        self.assertEqual(set(self.versions), {b"BYQ1", b"BYQ2"})
+        self.assertEqual(set(self.versions), {b"BYQ4"})
         self.assertIn((1, 0, 1), self.requests)
         self.assertIn("rejected 1", self.console)
         self.assertEqual(self.cache(), self.desc)
 
-    def test_v3_selectively_retries_missing_and_forged_proofs(self):
+    def test_selectively_retries_missing_and_forged_proofs(self):
         self.window = 16
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
         self.drop_positions = {0}
@@ -563,14 +564,14 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
 
         self.mutate = corrupt_proof
         self.assertTrue(self.network())
-        self.assertEqual(set(self.versions), {b"BYQ1", b"BYQ3"})
+        self.assertEqual(set(self.versions), {b"BYQ4"})
         self.assertFalse(bad)
         for pos in (0, 16384, 32768, 49152):
             self.assertIn((1, pos, 1), self.requests)
         self.assertIn("digest mismatches 0", self.console)
         self.assertEqual(self.cache(), self.desc)
 
-    def test_v3_proof_cannot_be_moved_between_identical_chunks(self):
+    def test_proof_cannot_be_moved_between_identical_chunks(self):
         # Two identical chunks have the same hash. Reusing the first proof
         # with the second packet's header must still fail authentication.
         _, firmware = deploy.snapshot("netboot", self.options["netboot"][1])
@@ -597,7 +598,7 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         self.assertEqual(self.writes, [(128, 1), (256, 1), (LAYOUT["PROJECT_LBA"], 32)])
         self.assertIsNone(self.cache())
 
-    def test_v3_corrupt_payload_restarts_only_the_affected_chunk(self):
+    def test_corrupt_payload_restarts_only_the_affected_chunk(self):
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
         self.polls.value = 64
         self.payload = 1280
@@ -620,7 +621,7 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         self.assertEqual(len(self.writes), 4 + (len(self.parts[0]) + chunk - 1) // chunk)
         self.assertEqual(self.cache(), self.desc)
 
-    def test_v3_prefetched_corrupt_chunk_never_reaches_sd(self):
+    def test_prefetched_corrupt_chunk_never_reaches_sd(self):
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
         self.polls.value = 256
         second = 128 << 10
@@ -640,7 +641,7 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         self.assertTrue(self.lib.restore_local())
         self.assertEqual(self.cache(), self.desc)
 
-    def test_v3_benchmark_rejects_bad_payload_without_writes(self):
+    def test_benchmark_rejects_bad_payload_without_writes(self):
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
         self.mutate = lambda op, pos, data: data[:-1] + bytes([data[-1] ^ 1])
         self.assertFalse(self.lib.network_benchmark())
@@ -911,12 +912,14 @@ bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
         self.card[454] ^= 1
         self.assertFalse(self.lib.layout_ok(len(self.card) // 512))
         self.card[454] ^= 1
+        self.assertIsNone(self.cache())
+        self.assertTrue(self.lib.layout_ok(len(self.card) // 512))
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
         self.bad_tag = True
         self.assertFalse(self.network())
         self.assertEqual(self.writes, [])
         self.assertIsNotNone(self.cache())
-        self.assertFalse(list(deploy.replies(bytes(84), self.key, self.desc, self.parts, False)))
+        self.assertFalse(list(deploy.replies(bytes(deploy.HEADER.size + 32), self.key, self.desc, self.parts, False)))
 
     def test_only_changed_slots_and_readback(self):
         self.window = 8  # exercise the 8 KiB progress threshold with an 8500-byte image

@@ -71,8 +71,7 @@ def watch_build(name, project, key, args):
                 raise ValueError(f"No compatible build for {name}")
             desc, parts = deploy.snapshot(name, source)
 
-        candidate = deploy.Responder(key, desc, parts, args.force, args.window, args.block_size,
-                                     packet_auth=args.packet_auth)
+        candidate = deploy.Responder(key, desc, parts, args.force, args.window, args.block_size)
         if current is None:
             current = candidate
         elif candidate.build != current.build:
@@ -123,8 +122,8 @@ On power-up, press Enter to boot locally, n to update now, or wait 3s for the ne
 Press d then 1 for authenticated receive only. The Boot Manager uses two
 128 KiB buffers on every start. The default window is 128 x 1024 bytes;
 older cards can negotiate smaller windows. Bursts are limited to 16 packets.
-Protocol v3 authenticates one SHA-256 digest per window before SD writes.
-Older cards keep packet HMAC. All installations verify full files from SD.
+Protocol v4 uses 64-bit byte offsets and authenticates each window before SD writes.
+Reflash older Boot Manager cards once. All installations verify full files from SD.
 Compare --pace-us 100, 50, 25 and 0 with --stats. Leave the server running for
 three runs of each setting to see median elapsed time including confirmation.
 Only bundles with a matching layout tag and verified SHA-256 entries are served.""",
@@ -136,9 +135,7 @@ Only bundles with a matching layout tag and verified SHA-256 entries are served.
     parser.add_argument("--window", type=int, choices=deploy.WINDOWS, default=deploy.DEFAULT_WINDOW,
                         help="maximum packets per firmware buffer (default: %(default)s; negotiated with the board)")
     parser.add_argument("--block-size", type=int, choices=deploy.PAYLOADS, default=1024,
-                        help="payload bytes for protocol v2/v3 (default: 1024)")
-    parser.add_argument("--packet-auth", action="store_true",
-                        help="use per-packet HMAC instead of v3 chunk authentication for comparison")
+                        help="payload bytes (default: 1024)")
     parser.add_argument("--stats", action="store_true", help="report request timing, pacing and retransmissions")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--force", action="store_true", help="rewrite even unchanged artifacts on the card")

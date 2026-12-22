@@ -1,4 +1,5 @@
 #include <kernel/nortos/dpl/common/printf.h>
+#include <inttypes.h>
 #include "ethernet.h"
 #include "progress.h"
 
@@ -6,25 +7,24 @@ enum { KIB = 1024, MIB = KIB * 1024, BAR_WIDTH = 10 };
 Metrics perf;
 static Metrics last;
 
-/* Widen before scaling: a single rootfs can be 256 MiB. */
-static unsigned tenths(uint32_t bytes, unsigned unit)
+static unsigned tenths(uint64_t bytes, unsigned unit)
 {
-    return (unsigned)(((uint64_t)bytes * 10 + unit / 2) / unit);
+    return (unsigned)((bytes * 10 + unit / 2) / unit);
 }
 
-static void speed(char *out, size_t length, uint32_t bytes, uint32_t ms)
+static void speed(char *out, size_t length, uint64_t bytes, uint64_t ms)
 {
     if (!ms) {
         snprintf(out, length, "n/a (<1 ms)");
         return;
     }
-    unsigned unit = (uint64_t)bytes * 1000 >= (uint64_t)ms * MIB ? MIB : KIB;
-    uint64_t divisor = (uint64_t)ms * unit;
-    unsigned rate = (unsigned)(((uint64_t)bytes * 100000 + divisor / 2) / divisor);
+    unsigned unit = bytes * 1000 >= ms * MIB ? MIB : KIB;
+    uint64_t divisor = ms * unit;
+    unsigned rate = (unsigned)((bytes * 100000 + divisor / 2) / divisor);
     snprintf(out, length, "%u.%02u %s/s", rate / 100, rate % 100, unit == MIB ? "MiB" : "KiB");
 }
 
-static void redraw(const TransferProgress *p, uint32_t done)
+static void redraw(const TransferProgress *p, uint64_t done)
 {
     char line[96], bar[BAR_WIDTH + 1] = {0};
     for (unsigned i = 0; i < BAR_WIDTH; ++i)
@@ -37,7 +37,7 @@ static void redraw(const TransferProgress *p, uint32_t done)
     progress_write(line);
 }
 
-void progress_begin(TransferProgress *p, const char *project, const char *file, uint32_t size)
+void progress_begin(TransferProgress *p, const char *project, const char *file, uint64_t size)
 {
     if (!p->bytes) {
         char line[64];
@@ -51,7 +51,7 @@ void progress_begin(TransferProgress *p, const char *project, const char *file, 
     p->started = milliseconds();
 }
 
-void progress_written(TransferProgress *p, uint32_t done)
+void progress_written(TransferProgress *p, uint64_t done)
 {
     if (done < p->size) {
         /* Only divide and redraw when a new block fills. A single SD write
@@ -95,21 +95,22 @@ void progress_summary(const TransferProgress *p)
     progress_write(line);
 }
 
-void report_geometry(unsigned protocol, unsigned packets, unsigned block)
+void report_geometry(unsigned packets, unsigned block)
 {
     char line[100];
-    snprintf(line, sizeof(line), "Transfer: %u x %u bytes per window, double buffered (v%u, %s)\r\n",
-             packets, block, protocol, protocol == 3 ? "chunk SHA-256 + HMAC" : "packet HMAC");
+    snprintf(line, sizeof(line), "Transfer: %u x %u bytes per window, double buffered (v4, chunk SHA-256 + HMAC)\r\n",
+             packets, block);
     progress_write(line);
 }
 
-void report_rate(const char *label, uint32_t bytes, uint32_t usec)
+void report_rate(const char *label, uint64_t bytes, uint64_t usec)
 {
     if (!bytes)
         return;
     char line[96], rate[24];
     speed(rate, sizeof(rate), bytes, usec / 1000);
-    snprintf(line, sizeof(line), "  %-17s %u.%03u ms   %s\r\n", label, usec / 1000, usec % 1000, rate);
+    snprintf(line, sizeof(line), "  %-17s %" PRIu64 ".%03u ms   %s\r\n",
+             label, usec / 1000, (unsigned)(usec % 1000), rate);
     progress_write(line);
 }
 
@@ -123,10 +124,13 @@ void report_metrics(void)
 {
     char line[192];
     progress_write("Performance (overlapping stage times, microseconds)\r\n");
-    snprintf(line, sizeof(line), "  RX wait %u  UDP %u  HMAC %u  copy %u  SHA-256 %u\r\n"
-             "  SD write %u  SD read %u  retry %u  DMA overlap %u\r\n",
-             last.wait, last.udp, last.hmac, last.copy, last.hash, last.write, last.read,
-             last.retry, last.overlap);
+    snprintf(line, sizeof(line), "  RX wait %" PRIu64 "  UDP %" PRIu64 "  HMAC %" PRIu64
+             "  copy %" PRIu64 "  SHA-256 %" PRIu64 "\r\n",
+             last.wait, last.udp, last.hmac, last.copy, last.hash);
+    progress_write(line);
+    snprintf(line, sizeof(line), "  SD write %" PRIu64 "  SD read %" PRIu64
+             "  retry %" PRIu64 "  DMA overlap %" PRIu64 "\r\n",
+             last.write, last.read, last.retry, last.overlap);
     progress_write(line);
     snprintf(line, sizeof(line), "  Packets %u  duplicates %u  rejected %u  retries %u (%u packets)\r\n",
              last.packets, last.duplicates, last.rejected, last.retries, last.missing);
@@ -138,7 +142,7 @@ void report_metrics(void)
     }
     if (last.overlap) {
         snprintf(line, sizeof(line), "  During SD I/O: %u packets received, %u KiB hashed\r\n",
-                 last.overlap_packets, last.overlap_hash / KIB);
+                 last.overlap_packets, (unsigned)(last.overlap_hash / KIB));
         progress_write(line);
     }
     report_rate("SD writes", last.written, last.write);

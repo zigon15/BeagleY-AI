@@ -30,8 +30,9 @@ Every Boot Manager start validates two fixed 128 KiB MCU SRAM buffers.
 An SRAM test failure halts the manager before any SD writes.
 MMC1 tries 50 MHz after comparing reads at 25 MHz, with PIO fallback.
 Use ./netboot.py base-linux --stats with 1 to measure RX.
-Protocol v3 checks an authenticated SHA-256 per chunk before writing and
-the whole file on readback. V1/V2 hosts retain per-packet HMAC.
+Protocol v4 uses 64-bit byte offsets and sizes for all artifacts. Each
+chunk is authenticated before writing and the whole file on readback.
+Older cards require a one-time reflash with the new Boot Manager.
 Returning from Recovery Firmware can reuse the previous Linux filesystems.
 Use --force to reinstall the original filesystem seed and discard runtime changes.
 Run ./netboot.py netboot for Test Firmware or netboot-alt for Recovery Firmware.

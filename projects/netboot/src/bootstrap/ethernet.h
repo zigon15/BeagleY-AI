@@ -6,8 +6,8 @@
 
 #define FRAME_SIZE 1536
 #define RX_COUNT 18U
-#define RX_PAD 2U  /* Align IPv4 and the authenticated payload in the DMA buffer. */
-uint32_t microseconds(void);
+#define RX_PAD 6U  /* Align IPv4 and the payload after the 56-byte v4 header. */
+uint64_t microseconds(void);
 bool ethernet_open(uint8_t mac[6]);
 void ethernet_close(void);
 /* TX is synchronous and uses the caller's dedicated, aligned frame in place.

@@ -7,7 +7,7 @@
 
 enum { IP = 14, UDP = 34, DATA = 42, CLIENT = 49170, BLOCK = 1024 };
 enum { MANIFEST = 0, DONE = SLOTS + 1, FAILED, BENCH_DONE };
-enum { CAPS = 0x4e420000, LARGE_BLOCK = 2, BENCHMARK = 4, CHUNK_AUTH = 8, CREDIT = 16 };
+enum { LARGE_BLOCK = 2, BENCHMARK = 4, CREDIT = 16 };
 _Static_assert(CREDIT + 1 < RX_COUNT, "allow for a borrowed frame and background traffic");
 static uint8_t tx[FRAME_SIZE] __attribute__((aligned(128)));
 static const uint8_t *rx;
@@ -15,9 +15,9 @@ static uint8_t mac[6], server_mac[6];
 static const uint8_t broadcast[6] = {255,255,255,255,255,255};
 static uint32_t address, session;
 static Manifest target;
-static unsigned protocol;
 static bool online;
-static uint32_t payload, chunk, file_size;
+static uint32_t payload, chunk;
+static uint64_t file_size;
 
 static uint16_t get16(const uint8_t *p)
 {
@@ -261,8 +261,7 @@ static bool resolve(void)
     return false;
 }
 
-/* HMAC protects requests, the manifest, and either v3 chunk proofs or
- * individual legacy replies. Cache only the keyed prefixes. */
+/* HMAC protects requests, the manifest and chunk proofs. */
 static mbedtls_sha256_context inner_key, outer_key;
 
 static void prepare_keys(void)
@@ -281,7 +280,7 @@ static void prepare_keys(void)
 
 static void sign_packet(const uint8_t *data, unsigned length, uint8_t tag[32])
 {
-    uint32_t t = microseconds();
+    uint64_t t = microseconds();
     mbedtls_sha256_context ctx;
     mbedtls_sha256_clone(&ctx, &inner_key);
     mbedtls_sha256_update_ret(&ctx, data, length);
@@ -297,7 +296,7 @@ void hash_benchmark(bool hmac)
     uint8_t *data = transfer_buffer(0), tag[32];
     memset(data, 0x5a, BLOCK);
     prepare_keys();
-    uint32_t start = microseconds();
+    uint64_t start = microseconds();
     for (unsigned i = 0; i < 1024; ++i) {
         if (hmac)
             sign_packet(data, BLOCK, tag);
@@ -308,13 +307,14 @@ void hash_benchmark(bool hmac)
     report_rate(hmac ? "HMAC-SHA256" : "SHA-256", 1024 * BLOCK, microseconds() - start);
 }
 
-typedef struct {
+typedef struct __attribute__((packed)) {
     char magic[4];
     uint32_t session, op;
     uint8_t id[32];
-    uint32_t offset, mask;
+    uint64_t offset;
+    uint32_t mask;
 } Header;
-_Static_assert(sizeof(Header) == 52 && TRANSFER_CAPACITY == 128 * BLOCK &&
+_Static_assert(sizeof(Header) == 56 && TRANSFER_CAPACITY == 128 * BLOCK &&
                RX_PAD + DATA + sizeof(Header) + 1280 + 64 <= FRAME_SIZE &&
                (RX_PAD + DATA + sizeof(Header)) % 8 == 0,
                "UDP range format");
@@ -340,13 +340,10 @@ static void copy_payload(uint8_t *restrict dest, const uint8_t *restrict src, un
         memcpy(dest, src, n);
 }
 
-static bool request(unsigned op, uint32_t offset, unsigned mask)
+static bool request(unsigned op, uint64_t offset, unsigned mask)
 {
-    Header h = {.magic = "BYQ1", .session = session, .op = op, .offset = offset, .mask = mask};
-    h.magic[3] = '0' + protocol;
-    if (op == MANIFEST)
-        memcpy(h.id, "BYQ3", 4); /* old servers ignore this unused build ID */
-    else
+    Header h = {.magic = "BYQ4", .session = session, .op = op, .offset = offset, .mask = mask};
+    if (op != MANIFEST)
         memcpy(h.id, target.id, 32);
     memcpy(tx + DATA, &h, sizeof(h));
     sign_packet(tx + DATA, sizeof(h), tx + DATA + sizeof(h));
@@ -366,7 +363,7 @@ static bool authenticated(const uint8_t *body, unsigned bytes)
 
 static unsigned reply(unsigned op, Header *h)
 {
-    uint32_t t = microseconds();
+    uint64_t t = microseconds();
     unsigned len = receive(false);
     if (len)
         perf.udp += microseconds() - t;
@@ -374,12 +371,11 @@ static unsigned reply(unsigned op, Header *h)
         return 0;
     const uint8_t *body = rx + DATA;
     memcpy(h, body, sizeof(*h));
-    if (memcmp(h->magic, "BYR", 3) || h->magic[3] != '0' + protocol || h->session != session || h->op != op ||
+    if (memcmp(h->magic, "BYR4", 4) || h->session != session || h->op != op ||
         (op && memcmp(h->id, target.id, 32)))
         return 0;
-    /* V3 payload is tentative until fetch() verifies the entire chunk.
-     * No packet field can turn off authentication on a legacy session. */
-    if (protocol == 3 && op >= 1 && op <= SLOTS)
+    /* Payload is tentative until fetch() verifies the entire chunk. */
+    if (op >= 1 && op <= SLOTS)
         return len - sizeof(*h);
     if (len < sizeof(*h) + 32 || !authenticated(body, len - 32))
         return 0;
@@ -391,7 +387,8 @@ static unsigned reply(unsigned op, Header *h)
  * a small DMA ring. Refill credits before the last request has drained. */
 static struct {
     uint8_t *dest;
-    uint32_t op, offset, bytes, packets, issued, outstanding, need[4], last;
+    uint64_t offset;
+    uint32_t op, bytes, packets, issued, outstanding, need[4], last;
     mbedtls_sha256_context hash;
     uint32_t hashed;
     uint8_t digest[32];
@@ -417,7 +414,7 @@ static void issue(void)
     window.outstanding += n;
 }
 
-static void begin_window(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t bytes)
+static void begin_window(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
 {
     memset(&window, 0, sizeof(window));
     window.dest = dest;
@@ -425,8 +422,7 @@ static void begin_window(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t
     window.offset = offset;
     window.bytes = bytes;
     window.packets = (bytes + payload - 1) / payload;
-    if (protocol == 3)
-        mbedtls_sha256_starts_ret(&window.hash, 0);
+    mbedtls_sha256_starts_ret(&window.hash, 0);
     issue();
     window.last = milliseconds();
 }
@@ -435,10 +431,13 @@ static void poll_packet(void)
 {
     Header h;
     unsigned n = reply(window.op, &h);
-    if (!n || h.offset < window.offset || h.offset - window.offset >= window.bytes ||
-        h.offset % payload)
+    if (!n)
         return;
-    uint32_t pos = h.offset - window.offset, index = pos / payload;
+    if (h.offset < window.offset || h.offset - window.offset >= window.bytes)
+        return;
+    uint32_t pos = (uint32_t)(h.offset - window.offset), index = pos / payload;
+    if (pos % payload)
+        return;
     uint32_t bit = 1U << (index % 32);
     if (index >= window.issued || !(window.need[index / 32] & bit)) {
         ++perf.duplicates;
@@ -449,7 +448,7 @@ static void poll_packet(void)
     /* Packet zero must carry SHA256(chunk) and HMAC(header || digest).
      * Its bit stays missing until the proof is authenticated. The other
      * packets cannot replace any accepted bytes, even after hashing. */
-    if (protocol == 3 && !index) {
+    if (!index) {
         if (h.mask != window.bytes || n != size + 64 || !authenticated(rx + DATA, sizeof(h) + 32))
             return;
         memcpy(window.digest, data, 32);
@@ -457,7 +456,7 @@ static void poll_packet(void)
     } else if (h.mask || n != size) {
         return;
     }
-    uint32_t t = microseconds();
+    uint64_t t = microseconds();
     copy_payload(window.dest + pos, data, size);
     perf.copy += microseconds() - t;
     ++perf.packets;
@@ -487,27 +486,23 @@ static uint32_t hash_prefix(uint32_t limit)
     uint32_t count = ready - window.hashed;
     if (count > limit)
         count = limit;
-    uint32_t t = microseconds();
+    uint64_t t = microseconds();
     mbedtls_sha256_update_ret(&window.hash, window.dest + window.hashed, count);
     perf.hash += microseconds() - t;
     window.hashed += count;
     return count;
 }
 
-uint32_t network_poll(const uint8_t *dest)
+void network_poll(const uint8_t *dest)
 {
     if (window.dest != dest || window.failed)
-        return 0;
+        return;
     if (window.outstanding) {
         uint32_t packets = perf.packets;
         poll_packet();
         perf.overlap_packets += perf.packets - packets;
     }
-    if (protocol == 3) {
-        perf.overlap_hash += hash_prefix(BLOCK);
-        return 0; /* V3 owns the source hash; the installer hashes readback. */
-    }
-    return contiguous();
+    perf.overlap_hash += hash_prefix(BLOCK);
 }
 
 static bool fill_window(void)
@@ -515,12 +510,11 @@ static bool fill_window(void)
     unsigned retry = 0;
     uint32_t retry_start = 0;
     while (window.outstanding && !window.failed) {
-        uint32_t start = microseconds();
-        uint32_t busy = perf.udp + perf.hmac + perf.copy;
+        uint64_t start = microseconds();
+        uint64_t busy = perf.udp + perf.hmac + perf.copy;
         poll_packet();
         perf.wait += (microseconds() - start) - (perf.udp + perf.hmac + perf.copy - busy);
-        if (protocol == 3)
-            hash_prefix(payload);
+        hash_prefix(payload);
         if (!window.outstanding || milliseconds() - window.last < (40U << retry))
             continue;
         if (retry == 4) {
@@ -546,7 +540,7 @@ static bool fill_window(void)
     return !window.failed && window.issued == window.packets;
 }
 
-static bool fetch(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t bytes)
+static bool fetch(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
 {
     if (!window.dest)
         begin_window(slot, offset, dest, bytes);
@@ -555,8 +549,6 @@ static bool fetch(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t bytes)
     for (unsigned attempt = 0; ; ++attempt) {
         if (!fill_window())
             return false;
-        if (protocol != 3)
-            break;
         uint8_t digest[32];
         hash_prefix(bytes);
         mbedtls_sha256_finish_ret(&window.hash, digest);
@@ -574,11 +566,11 @@ static bool fetch(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t bytes)
         begin_window(slot, offset, dest, bytes);
     }
     window.dest = NULL;
-    uint32_t next = offset + bytes;
+    uint64_t next = offset + bytes;
     if (next < file_size) {
-        uint32_t count = file_size - next;
+        uint64_t count = file_size - next;
         uint8_t *other = transfer_buffer(dest == transfer_buffer(0) ? 1 : 0);
-        begin_window(slot, next, other, count < chunk ? count : chunk);
+        begin_window(slot, next, other, count < chunk ? (uint32_t)count : chunk);
     }
     return true;
 }
@@ -593,10 +585,10 @@ static bool receive_sample(void)
     uint32_t limit = (8U << 20) / payload * payload;
     if (file_size > limit)
         file_size = limit;
-    uint32_t start = microseconds();
+    uint64_t start = microseconds();
     unsigned index = 0;
     for (uint32_t pos = 0; pos < file_size; pos += chunk) {
-        uint32_t size = file_size - pos;
+        uint32_t size = (uint32_t)file_size - pos;
         if (!fetch(slot, pos, transfer_buffer(index), size < chunk ? size : chunk))
             return false;
         index ^= 1;
@@ -605,7 +597,7 @@ static bool receive_sample(void)
     return true;
 }
 
-static bool fetch_artifact(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t bytes)
+static bool fetch_artifact(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
 {
     file_size = target.part[slot].size;
     return fetch(slot, offset, dest, bytes);
@@ -614,8 +606,7 @@ static bool fetch_artifact(unsigned slot, uint32_t offset, uint8_t *dest, uint32
 static bool download(bool benchmark)
 {
     const uint32_t capacity = TRANSFER_CAPACITY / BLOCK;
-    uint32_t offer = CAPS | (capacity << 8) | (benchmark ? BENCHMARK : 0);
-    protocol = 1;
+    uint32_t offer = (capacity << 8) | (benchmark ? BENCHMARK : 0);
     memset(&target, 0, sizeof(target));
     for (unsigned retry = 0; retry < 4; ++retry) {
         if (!request(MANIFEST, 0, offer))
@@ -628,23 +619,27 @@ static bool download(bool benchmark)
             memcpy(&target, rx + DATA + sizeof(h), sizeof(target));
             if (memcmp(h.id, target.id, 32))
                 return false;
-            /* A legacy host returns just the force bit: stay on BYQ1, 8x1 KiB. */
-            protocol = h.mask & CHUNK_AUTH ? 3 : h.mask > 1 ? 2 : 1;
-            unsigned packets = protocol > 1 ? (h.mask >> 8) & 255U : 8;
+            unsigned packets = (h.mask >> 8) & 255U;
             payload = h.mask & LARGE_BLOCK ? 1280U : BLOCK;
-            if ((protocol > 1 && (h.mask & 0xffff00f4U) != (offer & 0xffff00f4U)) ||
+            if ((h.mask & ~0xff03U) != (offer & BENCHMARK) ||
                 packets < 8 || packets > 128 || (packets & (packets - 1)) ||
                 packets * payload > TRANSFER_CAPACITY)
                 return false;
             chunk = packets * payload;
-            report_geometry(protocol, packets, payload);
-            TransferProgress progress = {.chunk = chunk, .protocol = protocol};
+            report_geometry(packets, payload);
+            TransferProgress progress = {.chunk = chunk};
             memset(&perf, 0, sizeof(perf));
             memset(&window, 0, sizeof(window));
-            uint32_t begin = microseconds();
+            uint64_t begin = microseconds();
             online = true;
-            bool ok = benchmark ? (manifest_valid(&target) && receive_sample()) :
-                                  install(&target, fetch_artifact, h.mask & 1, &progress);
+            bool ok;
+            if (!manifest_valid(&target)) {
+                update_log("invalid manifest or image too large for this card");
+                ok = false;
+            } else {
+                ok = benchmark ? receive_sample() :
+                     install(&target, fetch_artifact, h.mask & 1, &progress);
+            }
             online = false;
             perf.elapsed = microseconds() - begin;
             save_metrics();

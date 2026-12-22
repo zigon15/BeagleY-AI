@@ -14,19 +14,19 @@
 /* Little-endian wire and disk format shared with deploy.py. Slot 0 is the
  * raw ROM image. The sender cannot specify LBAs or write outside a slot. */
 typedef struct {
-    uint32_t size;
+    uint64_t size;
     uint8_t sha[32];
 } Artifact;
 
 typedef struct {
     char magic[8];
     char name[32];
-    uint32_t layout;
+    uint32_t layout, reserved;
     Artifact part[SLOTS];
     uint8_t id[32];
 } Manifest;
 
-typedef bool (*Fetch)(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t bytes);
+typedef bool (*Fetch)(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes);
 
 /* One-sector metadata writes and aligned sequential data I/O. */
 bool card_read(uint32_t lba, void *data, uint32_t blocks);
@@ -39,7 +39,7 @@ void sram_sync(void *data, uint32_t size);
 bool manifest_valid(const Manifest *m);
 bool boot_verified(Manifest *image);
 void netboot_sd_poll(void);
-uint32_t network_poll(const uint8_t *dest);
+void network_poll(const uint8_t *dest);
 void network_service(void);
 void hash_benchmark(bool hmac);
 bool network_benchmark(void);

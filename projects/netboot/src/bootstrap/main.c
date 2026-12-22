@@ -292,13 +292,13 @@ static void benchmark_sd(void)
         }
         card_info();
         for (unsigned bytes = 8U * 1024U; bytes <= TRANSFER_CAPACITY; bytes *= 2) {
-            uint32_t start = microseconds();
+            uint64_t start = microseconds();
             for (uint32_t pos = 0; pos < (4U << 20); pos += bytes)
                 if (!card_read(PROJECT_LBA + pos / SECTOR, transfer_buffer(0), bytes / SECTOR)) {
                     update_log("SD benchmark failed");
                     return;
                 }
-            uint32_t elapsed = microseconds() - start;
+            uint64_t elapsed = microseconds() - start;
             DebugP_log("%u KiB blocks\r\n", bytes / 1024U);
             report_rate("Sequential read", 4U << 20, elapsed);
         }
@@ -425,7 +425,7 @@ int main(void)
     toggle_speed();
     card_info();
     uint32_t root_blocks = blocks - ROOT_LBA;
-    DebugP_log("SD: OK (SRAM only). Netboot V2: P3 updater LBA %u, P1 project LBA %u, P2 rootfs %u.%u MiB.\r\n",
+    DebugP_log("SD: OK (SRAM only). Netboot protocol v4: P3 updater LBA %u, P1 project LBA %u, P2 rootfs %u.%u MiB.\r\n",
                FAT_LBA, PROJECT_LBA, root_blocks / 2048U, (root_blocks % 2048U) * 10U / 2048U);
     bool automatic = true;
     for (;;) {

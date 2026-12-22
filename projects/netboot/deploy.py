@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import ipaddress
+import mmap
 import os
 import re
 import shutil
@@ -25,30 +26,30 @@ PORT = int(CONFIG.pop("PORT"))
 LAYOUT = {k: int(v, 0) for k, v in CONFIG.items()}
 LAYOUT_TAG = f"Netboot layout: 0x{LAYOUT['DISK_ID']:08x}"
 SOURCE_TAG = "Source sd.img SHA-256: "
-# The same compact seed must fit every card. Linux owns the expanded P2 tail;
-# its runtime size never affects artifact lengths, checksums or cache hits.
+# Slot 4 extends to the end of the card. END_LBA only sizes the flash template.
 SLOTS = (
     ("tiboot3.bin", "RAW_LBA", "LOCAL_LBA"),
     ("tispl.bin", "TISPL_LBA", "UBOOT_LBA"),
     ("u-boot.img", "UBOOT_LBA", "RAW_LBA"),
     ("boot.img", "PROJECT_LBA", "ROOT_LBA"),
-    ("rootfs.ext4", "ROOT_LBA", "END_LBA"),
+    ("rootfs.ext4", "ROOT_LBA", None),
 )
-LIMITS = {filename: (LAYOUT[end] - LAYOUT[start]) * 512 for filename, start, end in SLOTS}
-HEADER = struct.Struct("<4sII32sII")  # magic, session, operation, build ID, offset, mask
+# MBR cards are limited to UINT32_MAX sectors. The receiver validates the
+# actual P2 capacity before writing either journal copy.
+LIMITS = {file: ((LAYOUT[end] if end else 0xffffffff) - LAYOUT[start]) * 512
+          for file, start, end in SLOTS}
+HEADER = struct.Struct("<4sII32sQI")  # magic, session, op, build ID, byte offset, mask
+PREFIX = struct.Struct("<8s32sI4x")
+ARTIFACT = struct.Struct("<Q32s")
+MANIFEST_SIZE = PREFIX.size + len(SLOTS) * ARTIFACT.size + 32
+REQUEST, REPLY = b"BYQ4", b"BYR4"
 BLOCK = 1024
-WINDOW = 8
 DONE, FAILED, BENCH_DONE = 6, 7, 8
 WINDOWS = (8, 16, 32, 64, 128)
 DEFAULT_WINDOW = max(WINDOWS)
 PAYLOADS = (1024, 1280)
-CAPS = 0x4e420000  # authenticated BYQ1 manifest extension, accepted by old servers
 LARGE_BLOCK = 2
 BENCHMARK = 4
-CHUNK_AUTH = 8
-# Older servers ignore the build ID on manifest requests but reject new
-# capability bits. Advertise v3 in that unused field; the signed reply opts in.
-V3_OFFER = b"BYQ3".ljust(32, b"\0")
 
 
 def read_key(path):
@@ -63,22 +64,21 @@ def header(key):
         print(f"#define {name} {value}U")
     print(f"#define SERVER_IP {int(ipaddress.IPv4Address(SERVER))}U")
     print(f"#define SERVER_PORT {PORT}U")
-    print("#define SLOT_BOUNDS {" + ",".join(f"{{{start},{end}}}" for _, start, end in SLOTS) + "}")
+    print("#define SLOT_BOUNDS {" + ",".join(f"{{{start},{end or 0}}}" for _, start, end in SLOTS) + "}")
     print("#define PAIRING_KEY {" + ",".join(map(str, key)) + "}")
 
 
 def manifest(name, parts):
     if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,31}", name):
         raise ValueError(f"Invalid deployment name: {name}")
-    # The wire format is unchanged. The layout ID distinguishes incompatible cards.
-    body = struct.pack("<8s32sI", b"BYAI-v01", name.encode(), LAYOUT["DISK_ID"])
+    body = PREFIX.pack(b"BYAI-v04", name.encode(), LAYOUT["DISK_ID"])
     for filename, _, _ in SLOTS:
         data = parts.get(filename, b"")
         if (filename in parts and not data) or len(data) > LIMITS[filename]:
             raise ValueError(f"Invalid size for {filename}")
         if filename == "tiboot3.bin" and (len(data) < 512 or not data.startswith(b"\x30\x82")):
             raise ValueError("Expected a ROM boot image with an X.509 header")
-        body += struct.pack("<I32s", len(data), hashlib.sha256(data).digest() if data else b"")
+        body += ARTIFACT.pack(len(data), hashlib.sha256(data).digest() if data else b"")
     return body + hashlib.sha256(body).digest()
 
 
@@ -88,7 +88,7 @@ def provision(image, raw, local):
                                  (local, "netboot-alt", ("LOCAL_LBA",))]:
             data = path.read_bytes()
             desc = manifest(name, {"tiboot3.bin": data})
-            body = struct.pack("<8sII256s208x", b"BYAI-rec", 1, 1, desc)
+            body = (struct.pack("<8sII", b"BYAI-r04", 1, 1) + desc).ljust(480, b"\0")
             record = body + hashlib.sha256(body).digest()
             for lba in lbas:
                 disk.seek(LAYOUT[lba] * 512)
@@ -242,7 +242,21 @@ def read_bundle(name, folder):
             continue
         if not path.is_file() or not 0 < path.stat().st_size <= LIMITS[filename]:
             raise ValueError(f"Bad size: {path}")
-        data = path.read_bytes()
+        # Converted files are published by directory rename. A mapping pins
+        # that inode for active sessions, even after the next repack. Snapshot
+        # manually supplied bundles separately; they may be rewritten in place.
+        if filename == "rootfs.ext4":
+            with path.open("rb") as src:
+                if SOURCE_TAG in info:
+                    data = mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ)
+                else:
+                    with tempfile.TemporaryFile(dir=folder.parent) as copy:
+                        shutil.copyfileobj(src, copy, 4 << 20)
+                        copy.flush()
+                        data = mmap.mmap(copy.fileno(), 0, access=mmap.ACCESS_READ)
+            data = memoryview(data)
+        else:
+            data = path.read_bytes()
         verify_checksum(info, path, hashlib.sha256(data).hexdigest())
         parts[filename] = data
     # Converted artifacts are already final: serve exactly the bytes in build-info.
@@ -254,16 +268,15 @@ def read_bundle(name, folder):
 
 
 class Responder:
-    """One immutable build. All versions share the authenticated manifest and disk format."""
+    """One immutable build, authenticated in chunks before each SD write."""
 
-    def __init__(self, key, desc, parts, force, window=DEFAULT_WINDOW, block_size=BLOCK, *, packet_auth=False):
+    def __init__(self, key, desc, parts, force, window=DEFAULT_WINDOW, block_size=BLOCK):
         if window not in WINDOWS or block_size not in PAYLOADS:
             raise ValueError("Unsupported transfer geometry")
         self.mac = hmac.new(key, digestmod="sha256")
         self.desc, self.build = desc, desc[-32:]
         self.parts = tuple(memoryview(part) for part in parts)
         self.force, self.window, self.block_size = int(force), window, block_size
-        self.packet_auth = packet_auth
 
     def sign(self, data):
         mac = self.mac.copy()
@@ -277,77 +290,65 @@ class Responder:
         if not hmac.compare_digest(packet[-32:], self.sign(body)):
             return None
         magic, session, op, build, offset, mask = HEADER.unpack(body)
-        if magic not in (b"BYQ1", b"BYQ2", b"BYQ3"):
+        if magic != REQUEST:
             return None
-        if op == 0 and magic == b"BYQ1" and not offset:
-            flags = self.force
-            if mask:
-                capacity = (mask >> 8) & 255
-                if mask & 0xffff00fb != CAPS or capacity not in WINDOWS:
-                    return None
-                # Capacity is advertised in KiB per buffer. Keep sector alignment
-                # and only choose power-of-two packet counts that fit.
-                window = min(self.window, capacity)
-                if self.block_size == 1280:
-                    if capacity == 8:
-                        return session, op, 0, flags, BLOCK, b"BYR1"
-                    window = min(window, capacity // 2)
-                    flags |= LARGE_BLOCK
-                flags |= CAPS | (window << 8) | (mask & BENCHMARK)
-                if build == V3_OFFER and not self.packet_auth:
-                    flags |= CHUNK_AUTH
-            return session, op, 0, flags, BLOCK, b"BYR1"
-        if build != self.build or (magic == b"BYQ3" and self.packet_auth):
+        if op == 0:
+            capacity = (mask >> 8) & 255  # KiB per receive buffer
+            if offset or any(build) or mask & ~0xff04 or capacity not in WINDOWS:
+                return None
+            window = min(self.window, capacity if self.block_size == BLOCK else capacity // 2)
+            if window not in WINDOWS:
+                return None
+            flags = self.force | (window << 8) | (mask & BENCHMARK)
+            if self.block_size == 1280:
+                flags |= LARGE_BLOCK
+            return session, op, 0, flags
+        if build != self.build:
             return None
-        legacy = magic == b"BYQ1"
-        block = BLOCK if legacy else self.block_size
+        block = self.block_size
         if 1 <= op <= len(self.parts):
             # A logical window may span several 32-bit selective requests.
-            if offset % block or not 0 < mask < 1 << (WINDOW if legacy else min(self.window, 32)):
+            if offset % block or not 0 < mask < 1 << min(self.window, 32):
                 return None
             if offset + (mask.bit_length() - 1) * block >= len(self.parts[op - 1]):
                 return None
         elif op not in (DONE, FAILED, BENCH_DONE) or offset or mask:
             return None
-        return session, op, offset, mask, block, b"BYR" + magic[3:]
+        return session, op, offset, mask
 
     def packets(self, request, transfer=None):
-        session, op, offset, mask, block, magic = request
+        session, op, offset, mask = request
+        block = self.block_size
         if op == 0 or op > len(self.parts):
-            packet = HEADER.pack(magic, session, op, self.build, 0, mask)
+            packet = HEADER.pack(REPLY, session, op, self.build, 0, mask)
             if not op:
                 packet += self.desc
             yield 0, packet + self.sign(packet)
             return
         data = self.parts[op - 1]
-        if magic == b"BYR3":
-            if not transfer or not transfer.accepts(request, len(data)):
-                return
-            chunk = transfer.window * block
-            total = transfer.total(len(data))
+        if not transfer or transfer.block != block or not transfer.accepts(request, len(data)):
+            return
+        chunk = transfer.window * block
+        total = transfer.total(len(data))
         while mask:
             bit = mask & -mask
             mask ^= bit
             pos = offset + (bit.bit_length() - 1) * block
             payload = data[pos:pos + block]
-            if magic != b"BYR3":
-                packet = HEADER.pack(magic, session, op, self.build, pos, 0) + payload
-                yield pos, packet + self.sign(packet)
-            elif pos % chunk == 0:
+            if pos % chunk == 0:
                 # First packet (including selective retries): authenticate the
                 # session, slot, build, byte offset, exact length and SHA-256.
                 size = min(chunk, total - pos)
-                proof = HEADER.pack(magic, session, op, self.build, pos, size)
+                proof = HEADER.pack(REPLY, session, op, self.build, pos, size)
                 proof += hashlib.sha256(data[pos:pos + size]).digest()
                 yield pos, proof + self.sign(proof) + payload
             else:
-                yield pos, HEADER.pack(magic, session, op, self.build, pos, 0) + payload
+                yield pos, HEADER.pack(REPLY, session, op, self.build, pos, 0) + payload
 
 
-def replies(request, key, desc, parts, force, window=DEFAULT_WINDOW, block_size=BLOCK, *, transfer=None,
-            packet_auth=False):
+def replies(request, key, desc, parts, force, window=DEFAULT_WINDOW, block_size=BLOCK, *, transfer=None):
     """Single-request adapter used by the in-memory board simulator."""
-    server = Responder(key, desc, parts, force, window, block_size, packet_auth=packet_auth)
+    server = Responder(key, desc, parts, force, window, block_size)
     parsed = server.request(request)
     if parsed:
         for _, packet in server.packets(parsed, transfer):
@@ -361,16 +362,13 @@ class TransferProgress:
         self.session = session
         self.flags = flags
         self.block = 1280 if flags & LARGE_BLOCK else BLOCK
-        self.window = (flags >> 8) & 255 or WINDOW
+        self.window = (flags >> 8) & 255
         self.benchmark = bool(flags & BENCHMARK)
-        self.version = 3 if flags & CHUNK_AUTH else 2 if flags & CAPS else 1
-        self.magic = f"BYR{self.version}".encode()
         self.files = {}
         self.file_times = {}
         self.sent = 0
         self.packets = self.repeats = self.requests = self.duplicate_requests = self.proofs = 0
-        # A full card image at eight packets per request fits in this sample.
-        # Cap memory if an interrupted board repeatedly requests the same data.
+        # Keep a bounded sample even during multi-GiB transfers.
         self.gaps = deque(maxlen=65536)
         self.max_gap = 0
         self.started = self.last_request = self.last_send = None
@@ -381,12 +379,12 @@ class TransferProgress:
         return min(size, (8 << 20) // self.block * self.block) if self.benchmark else size
 
     def accepts(self, request, size):
-        session, _, offset, mask, block, magic = request
+        session, _, offset, mask = request
+        block = self.block
         last = offset + (mask.bit_length() - 1) * block
         chunk = self.window * block
-        return (self.session == session and self.magic == magic and self.block == block and
-                mask.bit_length() <= self.window and last < self.total(size) and
-                (self.version != 3 or offset // chunk == last // chunk))
+        return (self.session == session and mask.bit_length() <= self.window and
+                last < self.total(size) and offset // chunk == last // chunk)
 
     def requested(self, op, offset, mask, now):
         if self.started is None:
@@ -407,7 +405,7 @@ class TransferProgress:
         self.last_send = now
         self.file_times[op][1] = now
         self.packets += 1
-        if self.version == 3 and pos % (self.window * self.block) == 0:
+        if pos % (self.window * self.block) == 0:
             self.proofs += 1
         if op not in self.files:
             from tqdm import tqdm
@@ -449,8 +447,7 @@ class TransferProgress:
             for op, (start, end) in self.file_times.items():
                 size = self.files[op][0].n
                 text += f"\n  {SLOTS[op-1][0]}: {size / (1<<20) / max((end-start)/1e9, 1e-9):.2f} MiB/s"
-            if self.version == 3:
-                text += f"\n  {self.proofs} authenticated chunk hashes sent (including retries)"
+            text += f"\n  {self.proofs} authenticated chunk hashes sent (including retries)"
             text += (f"\n  {self.requests} requests ({self.duplicate_requests} repeats), "
                      f"{self.packets} packets ({self.repeats} retransmitted, {100*self.repeats/self.packets:.2f}%)"
                      f"\n  Request gaps avg/p50/p95/max (ms): {average/1e6:.3f}/"
@@ -488,7 +485,7 @@ def serve(name, latest, network, *, pace_us=0, stats=False):
                 parsed = server.request(request)
                 if not parsed:
                     continue
-                session, op, offset, mask, block, magic = parsed
+                session, op, offset, mask = parsed
                 if not op:
                     # The board retries manifests for 4 x 500 ms. A reboot can
                     # reuse a session ID after a lost completion datagram.
@@ -500,10 +497,9 @@ def serve(name, latest, network, *, pace_us=0, stats=False):
                         progress = TransferProgress(session, mask)
                         progress.last_request = received
                         active[peer] = server, progress
-                        tqdm.write(f"{client}: requested manifest (v{progress.version}, "
+                        tqdm.write(f"{client}: requested manifest (v4, "
                                     f"{progress.window} x {progress.block} bytes)")
-                elif (progress is None or progress.session != session or progress.block != block or
-                      magic != progress.magic):
+                elif progress is None or progress.session != session:
                     continue
                 elif op <= len(server.parts):
                     size = len(server.parts[op - 1])
@@ -539,8 +535,7 @@ def serve(name, latest, network, *, pace_us=0, stats=False):
                             label = "Benchmark complete" if op == BENCH_DONE else "Installation confirmed"
                             tqdm.write(f"{client}: {label}: {progress.summary(finished, stats)}")
                             if stats:
-                                key_id = (peer, server.build, op, progress.sent, progress.block,
-                                          progress.window, progress.version)
+                                key_id = (peer, server.build, op, progress.sent, progress.block, progress.window)
                                 samples = runs.setdefault(key_id, deque(maxlen=3))
                                 samples.append((finished - progress.started) / 1e9)
                                 if len(samples) == 3:

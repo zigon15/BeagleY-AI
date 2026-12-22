@@ -4,20 +4,19 @@
 #include "ethernet.h"
 #include "update.h"
 
-enum { PENDING = 0, READY = 1, RETAINED_V1 = 0x31544c53 }; /* SLT1 */
+enum { PENDING = 0, READY = 1 };
 typedef struct {
     char magic[8];
     uint32_t generation, state;
     Manifest image;
-    /* Inside the v1 record's hashed padding. Slot 0 is always replaced;
-     * the other slots can outlive a loader-only or RTOS installation. */
-    uint32_t cache_tag;
+    /* Slots other than the loader can outlive a recovery or RTOS install. */
     Artifact retained[SLOTS - 1];
-    uint8_t reserved[60];
+    uint8_t reserved[24];
     uint8_t sha[32];
 } Record;
 
-_Static_assert(sizeof(Manifest) == 256 && sizeof(Record) == SECTOR &&
+_Static_assert(sizeof(Artifact) == 40 && offsetof(Manifest, part) == 48 &&
+               sizeof(Manifest) == 280 && sizeof(Record) == SECTOR &&
                offsetof(Record, sha) == 480, "wire format");
 _Static_assert(0 < META0 && META0 < META1 && META1 < TISPL_LBA &&
                TISPL_LBA < UBOOT_LBA && UBOOT_LBA < RAW_LBA &&
@@ -26,7 +25,7 @@ _Static_assert(0 < META0 && META0 < META1 && META1 < TISPL_LBA &&
                "overlapping SD regions");
 _Static_assert(RAW_LBA * SECTOR == 0x400000, "ROM raw fallback address");
 
-/* Transfer limits describe the compact seed, not the grown Linux filesystem. */
+/* Fixed slots for the loaders and FAT; P2 capacity comes from the validated MBR. */
 static const struct { uint32_t start, end; } slots[SLOTS] = SLOT_BOUNDS;
 static uint32_t card_blocks; /* Zero until the MBR and fixed P3 are validated. */
 static uint8_t buffer[SECTOR] __attribute__((aligned(128)));
@@ -124,12 +123,14 @@ bool layout_ok(uint32_t blocks)
 
 bool manifest_valid(const Manifest *m)
 {
-    if (memcmp(m->magic, "BYAI-v01", 8) || m->layout != DISK_ID || !m->name[0] ||
+    if (!card_blocks || memcmp(m->magic, "BYAI-v04", 8) ||
+        m->layout != DISK_ID || m->reserved || !m->name[0] ||
         m->name[31] || m->part[0].size < SECTOR ||
         !hash_matches(m, offsetof(Manifest, id), m->id))
         return false;
     for (unsigned i = 0; i < SLOTS; i++) {
-        if (m->part[i].size > (slots[i].end - slots[i].start) * SECTOR)
+        uint32_t end = slots[i].end ? slots[i].end : card_blocks;
+        if (m->part[i].size > (uint64_t)(end - slots[i].start) * SECTOR)
             return false;
     }
     return true;
@@ -137,7 +138,7 @@ bool manifest_valid(const Manifest *m)
 
 static bool valid_record(const Record *r)
 {
-    return !memcmp(r->magic, "BYAI-rec", 8) && r->state <= READY &&
+    return !memcmp(r->magic, "BYAI-r04", 8) && r->state <= READY &&
            hash_matches(r, offsetof(Record, sha), r->sha) && manifest_valid(&r->image);
 }
 
@@ -174,41 +175,37 @@ static bool publish(Record *r, uint32_t state)
     return true;
 }
 
-/* During a write the CPU and ADMA only read data. During a read data is
- * the previous, completed buffer. In either case hash strictly in file order. */
+/* Receive the next chunk during writes; hash the previous buffer during reads. */
 typedef struct {
     mbedtls_sha256_context *hash;
     const uint8_t *data, *next;
-    uint32_t limit, done, prefetched;
+    uint32_t limit, done;
 } HashWork;
 static HashWork pending;
 
 static void hash_bytes(mbedtls_sha256_context *hash, const uint8_t *data, uint32_t count)
 {
-    uint32_t start = microseconds();
+    uint64_t start = microseconds();
     mbedtls_sha256_update_ret(hash, data, count);
     perf.hash += microseconds() - start;
 }
 
-/* Bound each polling slice to one frame and one KiB of SHA. V3 receives
- * and hashes the next window in network_poll; legacy transfers and SD
- * readback use the installer's running file hash. */
+/* Bound each polling slice to one frame and one KiB of SHA. */
 void netboot_sd_poll(void)
 {
     if (!pending.next && pending.done == pending.limit)
         return;
-    uint32_t start = microseconds();
-    uint32_t packets = perf.packets, hashed = perf.overlap_hash;
-    uint32_t ready = pending.next ? network_poll(pending.next) : 0;
-    bool current = pending.done < pending.limit;
-    if (pending.hash && (current || ready > pending.prefetched)) {
-        uint32_t *offset = current ? &pending.done : &pending.prefetched;
-        const uint8_t *data = current ? pending.data : pending.next;
-        uint32_t count = (current ? pending.limit : ready) - *offset;
+    uint64_t start = microseconds();
+    uint32_t packets = perf.packets;
+    uint64_t hashed = perf.overlap_hash;
+    if (pending.next)
+        network_poll(pending.next);
+    if (pending.done < pending.limit) {
+        uint32_t count = pending.limit - pending.done;
         if (count > 1024)
             count = 1024;
-        hash_bytes(pending.hash, data + *offset, count);
-        *offset += count;
+        hash_bytes(pending.hash, pending.data + pending.done, count);
+        pending.done += count;
         perf.overlap_hash += count;
     } else if (packets == perf.packets && hashed == perf.overlap_hash) {
         return; /* An idle poll is not useful work hidden by DMA. */
@@ -228,16 +225,15 @@ static void finish_hash(void)
 static bool verified(unsigned slot, const Artifact *a, uint32_t start)
 {
     mbedtls_sha256_context hash;
-    uint32_t began = microseconds();
+    uint64_t began = microseconds();
     mbedtls_sha256_starts_ret(&hash, 0);
     unsigned index = 0;
-    for (uint32_t offset = 0; offset < a->size; offset += TRANSFER_CAPACITY) {
-        uint32_t count = a->size - offset;
-        if (count > TRANSFER_CAPACITY)
-            count = TRANSFER_CAPACITY;
+    for (uint64_t offset = 0; offset < a->size; offset += TRANSFER_CAPACITY) {
+        uint64_t left = a->size - offset;
+        uint32_t count = left > TRANSFER_CAPACITY ? TRANSFER_CAPACITY : (uint32_t)left;
         uint8_t *data = transfer_buffer(index);
-        uint32_t t = microseconds();
-        bool ok = card_read(start + offset / SECTOR, data, (count + SECTOR - 1) / SECTOR);
+        uint64_t t = microseconds();
+        bool ok = card_read(start + (uint32_t)(offset / SECTOR), data, (count + SECTOR - 1) / SECTOR);
         perf.read += microseconds() - t;
         finish_hash();
         if (!ok || (!slot && !offset && (data[0] != 0x30 || data[1] != 0x82)))
@@ -255,60 +251,38 @@ static bool verified(unsigned slot, const Artifact *a, uint32_t start)
     return !memcmp(a->sha, digest, sizeof(digest));
 }
 
-static const char *transfer(unsigned slot, const Artifact *a, uint32_t start, Fetch source,
+static const char *transfer(unsigned slot, const Artifact *a, Fetch source,
                             TransferProgress *progress)
 {
-    mbedtls_sha256_context hash;
     uint32_t size = progress ? progress->chunk : TRANSFER_CAPACITY;
     if (!size || size % SECTOR || size > TRANSFER_CAPACITY)
         return "invalid transfer size";
     unsigned index = 0;
-    uint32_t hashed = 0;
-    /* fetch() authenticates v3 chunks in SRAM before returning. The file
-     * digest in the signed manifest is still checked over the entire SD
-     * readback before READY, without a third pass over the payload. */
-    bool chunk_auth = progress && progress->protocol == 3;
-    if (!chunk_auth)
-        mbedtls_sha256_starts_ret(&hash, 0);
-    for (uint32_t offset = 0; offset < a->size; offset += size) {
+    /* Network chunks are authenticated before fetch returns; local recovery
+     * is verified before installation. Both paths verify full SD readback. */
+    for (uint64_t offset = 0; offset < a->size; offset += size) {
         uint8_t *data = transfer_buffer(index);
-        uint32_t count = a->size - offset;
-        if (count > size)
-            count = size;
+        uint64_t left = a->size - offset;
+        uint32_t count = left > size ? size : (uint32_t)left;
         uint32_t blocks = (count + SECTOR - 1) / SECTOR;
-        uint32_t lba = start + offset / SECTOR;
+        uint32_t lba = slots[slot].start + (uint32_t)(offset / SECTOR);
         if (!source(slot, offset, data, count))
             return "transfer failed";
         memset(data + count, 0, blocks * SECTOR - count);
         if (slot == 0 && !offset && (data[0] != 0x30 || data[1] != 0x82))
             return "invalid ROM image header";
-        if (hashed > count)
-            return "invalid prefetched length";
-        /* Start ADMA immediately. Only the remainder left by the polling
-         * loop (the whole chunk in PIO mode) needs a blocking hash. */
-        if (!chunk_auth)
-            pending = (HashWork){.hash = &hash, .data = data, .limit = count, .done = hashed};
         if (progress && offset + count < a->size)
             pending.next = transfer_buffer(index ^ 1);
-        uint32_t t = microseconds();
+        uint64_t t = microseconds();
         bool ok = card_write(lba, data, blocks);
         perf.write += microseconds() - t;
-        hashed = pending.prefetched;
-        if (!ok) {
-            pending = (HashWork){0};
+        pending.next = NULL;
+        if (!ok)
             return "SD write failed";
-        }
-        finish_hash();
         perf.written += count;
         if (progress)
             progress_written(progress, offset + count);
         index ^= 1;
-    }
-    if (!chunk_auth) {
-        uint8_t digest[32];
-        mbedtls_sha256_finish_ret(&hash, digest);
-        if (memcmp(a->sha, digest, sizeof(digest)))
-            return "source SHA-256 failed";
     }
     return NULL;
 }
@@ -354,7 +328,7 @@ static const Artifact *resident(const Record *r, unsigned slot)
         return NULL;
     if (r->image.part[slot].size)
         return &r->image.part[slot];
-    if (slot && r->cache_tag == RETAINED_V1 && r->retained[slot - 1].size)
+    if (slot && r->retained[slot - 1].size)
         return &r->retained[slot - 1];
     return NULL;
 }
@@ -376,8 +350,7 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
         update_log("Cached build matches");
         return true;
     }
-    Record next = {.magic = "BYAI-rec", .generation = old.generation, .image = *target,
-                   .cache_tag = RETAINED_V1};
+    Record next = {.magic = "BYAI-r04", .generation = old.generation, .image = *target};
     for (unsigned i = 1; i < SLOTS; ++i) {
         const Artifact *previous = resident(&old, i);
         if (!target->part[i].size && previous)
@@ -405,7 +378,7 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
             progress_begin(progress, target->name, names[i], part->size);
         else
             update_log(names[i]);
-        const char *error = transfer(i, part, slots[i].start, fetch, progress);
+        const char *error = transfer(i, part, fetch, progress);
         if (!error && !verified(i, part, slots[i].start))
             error = "SD readback SHA-256 failed";
         if (progress)
@@ -425,9 +398,9 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
     return true;
 }
 
-static bool local_fetch(unsigned slot, uint32_t offset, uint8_t *dest, uint32_t bytes)
+static bool local_fetch(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
 {
-    return slot == 0 && card_read(LOCAL_LBA + 1 + offset / SECTOR, dest, (bytes + SECTOR - 1) / SECTOR);
+    return slot == 0 && card_read(LOCAL_LBA + 1 + (uint32_t)(offset / SECTOR), dest, (bytes + SECTOR - 1) / SECTOR);
 }
 
 bool restore_local(void)
