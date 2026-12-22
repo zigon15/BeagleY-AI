@@ -32,7 +32,7 @@ $(BL31): bootloader.mk
 $(TEE): bootloader.mk
 	# K3 hard-codes the baud rate in a header. Patch a private copy only.
 	mkdir -p "$(TEE_SRC)"
-	cp -a --reflink=auto "$(SDK)/board-support/optee-os-4.5.0+git/." "$(TEE_SRC)/"
+	cp -af --reflink=auto "$(SDK)/board-support/optee-os-4.5.0+git/." "$(TEE_SRC)/"
 	sed -i 's/^#define CONSOLE_BAUDRATE .*/#define CONSOLE_BAUDRATE 1000000/' "$(TEE_SRC)/core/arch/arm/plat-k3/platform_config.h"
 	grep -qx '#define CONSOLE_BAUDRATE 1000000' "$(TEE_SRC)/core/arch/arm/plat-k3/platform_config.h"
 	PYTHONDONTWRITEBYTECODE=1 PATH="$(BOOT_PATH)" $(MAKE) -C "$(TEE_SRC)" O="$(BOOT_OBJ)/optee" \
