@@ -139,7 +139,8 @@ $(OBJ)/sbl/app_cert.h: $(OBJ)/app board/app-cert.py
 	mkdir -p $(@D)
 	python3 board/app-cert.py $< > $@
 
-$(SBL_BIN): src/sbl/main.c $(R5_SHARED) $(OBJ)/sbl/uart_v0.c src/sbl/sd_high_speed.inc src/sbl/sd_boot.h src/sbl/fat_extent.h $(OBJ)/sbl/sd_speed.h \
+$(SBL_BIN): src/sbl/main.c $(R5_SHARED) $(OBJ)/sbl/uart_v0.c ../../src/sd_high_speed.inc ../../src/sd_high_speed.h \
+		src/sbl/sd_rom.inc src/sbl/sd_boot.h src/sbl/fat_extent.h $(OBJ)/sbl/sd_speed.h \
 		$(RPRC) board/profile-auth.patch $(OBJ)/sbl/app_cert.h \
 		src/sbl/sbl.syscfg board/board-ddr.py board/mmc1-card-detect.patch board/sd-startup.patch \
 		board/ddr-clock-error.patch $(DDR_DRIVER) $(DDR) $(DDR_REGS) $(MMC) \
@@ -147,7 +148,7 @@ $(SBL_BIN): src/sbl/main.c $(R5_SHARED) $(OBJ)/sbl/uart_v0.c src/sbl/sd_high_spe
 	mkdir -p $(@D)
 	cat $(SBL)/example.syscfg src/sbl/sbl.syscfg > $(@D)/example.syscfg
 	python3 board/board-ddr.py $(DDR) $(DDR_REGS) > $(@D)/board-ddr.h
-	cp $(SBL)/ti-arm-clang/linker.cmd $(R5_SHARED) src/sbl/sd_boot.h src/sbl/fat_extent.h $(@D)/
+	cp $(SBL)/ti-arm-clang/linker.cmd $(R5_SHARED) ../../src/sd_high_speed.h src/sbl/sd_boot.h src/sbl/fat_extent.h $(@D)/
 	cp $< $(@D)/main.c
 	tr -d '\r' < $(RPRC) > $(@D)/bootloader_rprc.c
 	patch -s --fuzz=0 $(@D)/bootloader_rprc.c < board/profile-auth.patch
@@ -156,7 +157,7 @@ $(SBL_BIN): src/sbl/main.c $(R5_SHARED) $(OBJ)/sbl/uart_v0.c src/sbl/sd_high_spe
 	tr -d '\r' < $(MMC) > $(@D)/mmcsd_v0.c
 	patch -s --fuzz=0 $(@D)/mmcsd_v0.c < board/mmc1-card-detect.patch
 	patch -s --fuzz=0 $(@D)/mmcsd_v0.c < board/sd-startup.patch
-	cat src/sbl/sd_high_speed.inc >> $(@D)/mmcsd_v0.c
+	cat ../../src/sd_high_speed.inc src/sbl/sd_rom.inc >> $(@D)/mmcsd_v0.c
 	sed 's|\.\./example\.syscfg|example.syscfg|g' $(SBL)/ti-arm-clang/makefile > $(@D)/firmware.mk
 	# Time the actual DDR and UDMA work inside SysConfig's System_init.
 	$(MAKE) -B -C $(@D) -f firmware.mk $(TI_FLAGS) $(CONSOLE_FLAGS) \

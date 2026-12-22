@@ -28,7 +28,7 @@
          obj->sdData->ocr  = trans.response[0];
 -        obj->isHC = ((obj->sdData->ocr >> 30) & 0x01) ? TRUE : FALSE;
 +        obj->isHC = ((obj->sdData->ocr >> 30) & 0x01) ? TRUE : FALSE;
-+        status = Sbl_sdVoltage(handle);
++        status = Sbl_sdVoltage(handle, Sbl_prepareDsp);
      }
 @@ -1223,3 +1229,3 @@
      {
