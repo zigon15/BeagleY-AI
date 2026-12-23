@@ -3,7 +3,11 @@
 
 void dispatchCommand(const char *s);
 
+#ifdef NETBOOT_RX_LAB
+#include "lab.h"
+#else
 #define R5_PROMPT "net> "
+#endif
 #define print rtosPrintf
 #define executeCommand dispatchCommand
 #define consoleInput editLine

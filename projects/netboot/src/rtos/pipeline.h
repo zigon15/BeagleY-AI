@@ -2,6 +2,12 @@
 #include "progress.h"
 #include <stdbool.h>
 
+#ifdef NETBOOT_RX_LAB
+#include "rx-profile.h"
+#else
+#define RX_STAGE(stage) ((void)0)
+#endif
+
 enum { PIPE_BYTES = 64 * 1024, POOL_BYTES = 16 << 20, INPUTS = POOL_BYTES / 8192,
        MAX_LEAD = 64, MAX_TASKS = 10, MAX_WRITE = 1 << 20, READBACK_BYTES = 4 << 20,
        STREAM_BYTES = 4 << 20, STREAM_CHUNK = 3584 << 10 };

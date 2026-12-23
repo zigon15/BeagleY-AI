@@ -20,7 +20,13 @@
 #include "boot-mode.h"
 #include "menu.h"
 
+#ifdef NETBOOT_RX_LAB
+#include "lab.h"
+#else
 #define PROJECT "netboot"
+#define R5_PROMPT "net> "
+static bool card;
+#endif
 
 extern MpuP_Config gMpuConfig;
 static UART_Handle uart;
@@ -28,7 +34,6 @@ static StaticSemaphore_t lock;
 static SemaphoreHandle_t consoleLock;
 static TaskHandle_t manager, cli;
 static const char *command;
-static bool card;
 static StaticTask_t controls[6];
 static uint32_t taskBase;
 
@@ -66,6 +71,7 @@ void rtosPrintf(const char *format, ...)
     progress_write(n >= 0 && n < (int)sizeof(text) ? text : "@ERROR Report too long\r\n");
 }
 
+#ifndef NETBOOT_RX_LAB
 static void restart(const char *project)
 {
     uint32_t old = devstat();
@@ -272,6 +278,8 @@ static void bootMenu(void)
     }
 }
 
+#endif
+
 void dispatchCommand(const char *s)
 {
     command = s;
@@ -283,7 +291,7 @@ static void cliTask(void *arg)
 {
     cli = xTaskGetCurrentTaskHandle();
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    progress_write("Type help for commands.\r\nnet> ");
+    progress_write("Type help for commands.\r\n" R5_PROMPT);
     for (;;) consoleDrain();
 }
 
@@ -296,14 +304,17 @@ static void managerTask(void *arg)
     configASSERT(uart);
     consoleStart(UART_getBaseAddr(uart));
     rtosPrintf("\r\n\r\n----- STARTUP " PROJECT " -----\r\n");
+#ifndef NETBOOT_RX_LAB
     uint32_t pins = devstat();
+#endif
     report_begin("System initialization");
     report_log('I', "WKUP R5F: %u MHz", (unsigned)(SOC_getSelfCpuClk() / 1000000U));
-    if (!memoryOpen()) report_log('W', "LPDDR4 unavailable; SRAM recovery mode");
+    if (!memoryOpen()) report_log('W', "LPDDR4 unavailable; networking disabled");
     if (test_transfer_buffers() && gMpuConfig.numRegions < 16) {
         MpuP_RegionAttrs attrs = {.isEnable=1, .isCacheable=1, .isBufferable=1,
             .tex=1, .isExecuteNever=1, .accessPerm=MpuP_AP_ALL_RW};
         MpuP_setRegion(gMpuConfig.numRegions, transfer_buffer(0), MpuP_RegionSize_256K, &attrs);
+#ifndef NETBOOT_RX_LAB
         if (mmc1Boot(pins) && !(pins & RAW_MODE)) {
             card = sd_open() != 0;
             if (card) sd_info();
@@ -312,12 +323,20 @@ static void managerTask(void *arg)
                 report_log('E', "MMC1 initialization or netboot layout check failed");
             }
         } else report_log('E', "Expected MMC1 filesystem boot");
-    } else report_log('E', "MCU SRAM or MPU setup failed");
+#endif
+    } else {
+        ddrReady = false;
+        report_log('E', "MCU SRAM or MPU setup failed");
+    }
     if (ddrReady)
         report_log('I', "RX buffer: %u MiB, %u descriptors", POOL_BYTES >> 20, RX_COUNT);
+#ifndef NETBOOT_RX_LAB
     if (!card) report_log('W', "Console only");
+#endif
     report_end();
+#ifndef NETBOOT_RX_LAB
     if (card) bootMenu();
+#endif
     xTaskNotifyGive(cli);
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);

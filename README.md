@@ -14,3 +14,4 @@ All projects share a 1 Mbaud console on the board's 3-pin JST debug connector (M
 | [r5-freertos-hdmi](projects/r5-freertos-hdmi/) | The WKUP R5F lays out animated plots with independent axes and sends drawing commands to the MCU R5F for 1080p HDMI output. |
 | [r5-sha256](projects/r5-sha256/) | An SRAM-only WKUP R5F test of SA3UL hardware hashing against mbedTLS, including fragmented messages larger than 4 GiB. |
 | [netboot](projects/netboot/) | A FreeRTOS Ethernet Boot Manager on the WKUP R5F with DDR buffering, verified SD updates and SRAM-based local recovery. |
+| [netboot-optimisation](projects/netboot-optimisation/) | A read-only Ethernet benchmark that measures R5 receive cycles and compares software UDP checksums, CPSW offload and DDR prefetching. |

@@ -182,7 +182,9 @@ void report_geometry(unsigned packets, unsigned block, unsigned credit)
     report_log('I', "Window: %u x %u bytes, bursts up to %u", packets, block,
                packets < stats.burst ? packets : stats.burst);
     report_log('I', "In flight: %u windows", credit);
+#ifndef NETBOOT_RX_LAB
     report_log('I', "SD write target: %u KiB", writeKiB);
+#endif
 #else
     report_log('I', "Protocol: v4, SHA-256 + HMAC");
     report_log('I', "Window: %u x %u bytes per window, up to %u in flight",

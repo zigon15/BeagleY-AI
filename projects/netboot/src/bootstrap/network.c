@@ -8,6 +8,16 @@
 #include "accelerator.h"
 #ifdef NETBOOT_RTOS
 #include "pipeline.h"
+#else
+#define RX_STAGE(stage) ((void)0)
+#endif
+#ifdef NETBOOT_RX_LAB
+#include "lab.h"
+#undef SERVER_PORT
+#define SERVER_PORT LAB_PORT
+#define PREFETCH_LINES prefetchLines
+#else
+#define PREFETCH_LINES 2U
 #endif
 
 enum { IP = 14, UDP = 34, DATA = 42, CLIENT = 49170, BLOCK = 1024 };
@@ -178,10 +188,19 @@ static unsigned parse_frame(bool dhcp, unsigned n, bool udpVerified)
     if (h[9] != 17 || get16(u + 4) != len)
         return 0;
     if (get16(u + 6)) {
+        RX_STAGE(RX_CHECKSUM);
+#ifdef NETBOOT_RX_LAB
+        bool check = labCheckUdp(udpVerified);
+#else
         bool check = !udpVerified;
+#endif
         if (check && udp_checksum(rx, len)) {
+#ifdef NETBOOT_RX_LAB
+            if (udpVerified) ++disagreements;
+#endif
             return 0;
         }
+        RX_STAGE(RX_PARSE);
     }
     if (get16(u) != (dhcp ? 67 : SERVER_PORT) || get16(u + 2) != (dhcp ? 68 : CLIENT) ||
         (!dhcp && get32(h + 12) != SERVER_IP))
@@ -396,6 +415,7 @@ static unsigned reply(unsigned op, Header *h)
     uint32_t t = stamp();
     bool udpVerified;
     unsigned n = ethernet_receive(&rx, &udpVerified);
+    RX_STAGE(RX_PARSE);
     if (!n) {
         if (perf.mhz) {
             charge(&perf.idle, t);
@@ -404,6 +424,7 @@ static unsigned reply(unsigned op, Header *h)
         return 0;
     }
     unsigned len = parse_frame(false, n, udpVerified);
+    RX_STAGE(RX_PROTOCOL);
     charge(&perf.udp, t);
     if (len < sizeof(*h))
         return 0;
@@ -546,6 +567,7 @@ static void poll_packet(Window *w, Window **active, unsigned count)
      * Its bit stays missing until the proof is authenticated. The other
      * packets cannot replace any accepted bytes, even after hashing. */
     if (!index) {
+        RX_STAGE(RX_PROOF);
         if (h.mask != w->bytes || n != size + 64 || !authenticated(rx + DATA, sizeof(h) + 32))
             return;
         memcpy(w->digest, data, 32);
@@ -553,9 +575,11 @@ static void poll_packet(Window *w, Window **active, unsigned count)
     } else if (h.mask || n != size) {
         return;
     }
+    RX_STAGE(RX_COPY);
     uint32_t t = stamp();
-    copy_payload(w->dest + pos, data, size, 2U);
+    copy_payload(w->dest + pos, data, size, PREFETCH_LINES);
     charge(&perf.copy, t);
+    RX_STAGE(RX_CONTROL);
     ++perf.packets;
     w->need[index / 32] &= ~bit;
     --w->outstanding;
@@ -612,6 +636,7 @@ bool receive_windows(Window **active, unsigned count)
     while (w->outstanding) {
         uint32_t accepted = perf.packets;
         poll_packet(w, active, count);
+        RX_STAGE(RX_CONTROL);
         /* Reordering within the credit range is progress. Only previously
          * missing, validated packets can extend the inactivity deadline. */
         if (accepted != perf.packets) {
@@ -905,11 +930,15 @@ static bool download(bool benchmark, bool profile, bool force)
         report_log('E', "Invalid manifest or image too large for this card");
         ok = false;
     } else {
+#ifdef NETBOOT_RX_LAB
+        ok = benchmark && !scratch && receive_sample();
+#else
         ok = benchmark ? receive_sample() :
 #ifdef NETBOOT_RTOS
-             install(&target, NULL, force, &progress);
+              install(&target, NULL, force, &progress);
 #else
-             install(&target, fetch_artifact, force, &progress);
+              install(&target, fetch_artifact, force, &progress);
+#endif
 #endif
     }
     online = false;

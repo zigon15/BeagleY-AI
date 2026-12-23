@@ -105,12 +105,20 @@ void pipeline_open(void)
     if (useIrq) {
         stats.routed[RX_EVENT] = setup(&events[RX_EVENT], RX_EVENT, 19, 68);
         stats.routed[SHA_EVENT] = hw.ready && setup(&events[SHA_EVENT], SHA_EVENT, SA3UL_RX_FLOW, 69);
+#ifndef NETBOOT_RX_LAB
         stats.routed[SD_EVENT] = setup(&events[SD_EVENT], SD_EVENT, 0, 162);
+#endif
     }
+#ifdef NETBOOT_RX_LAB
+    report_log('I', "Ethernet: %s, SHA: %s, SD disabled",
+               stats.routed[RX_EVENT] ? "IRQ" : "polling",
+               !hw.ready ? "software" : stats.routed[SHA_EVENT] ? "IRQ" : "polling");
+#else
     report_log('I', "Ethernet: %s, SHA: %s, SD: %s",
                stats.routed[RX_EVENT] ? "IRQ" : "polling",
                !hw.ready ? "software" : stats.routed[SHA_EVENT] ? "IRQ" : "polling",
                stats.routed[SD_EVENT] ? "IRQ" : "polling");
+#endif
 }
 
 void pipeline_close(void)

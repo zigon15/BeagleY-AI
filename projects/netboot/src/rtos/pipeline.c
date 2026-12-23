@@ -144,6 +144,9 @@ void rxTask(void *arg)
     pipeline_register(RX_EVENT);
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#ifdef NETBOOT_RX_LAB
+        rxBegin(rxWorker);
+#endif
         Window *active[MAX_LEAD];
         unsigned n = 0;
         uint64_t offset = job.done;
@@ -169,6 +172,9 @@ void rxTask(void *arg)
             memmove(active, active + 1, n * sizeof(*active));
         }
         while (n) put(&available, active[--n]);
+#ifdef NETBOOT_RX_LAB
+        rxEnd();
+#endif
         put(&received, NULL);
     }
 }

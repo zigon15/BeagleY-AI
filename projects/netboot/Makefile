@@ -82,21 +82,22 @@ define sign
 	openssl x509 -inform DER -in $@ -noout
 endef
 
-$(RTOS): $(KERNEL)/$(KMAKE) src/rtos/FreeRTOSConfig.h Makefile
+# The RX lab reuses the same port and board setup in its own object tree.
+$(RTOS): $(KERNEL)/$(KMAKE) src/rtos/FreeRTOSConfig.h Makefile $(APP_CONFIG)
 	rm -rf -- $(@D)/obj $@
-	$(MAKE) -C $(KERNEL) -f $(KMAKE) $(FLAGS) CFLAGS_release='-Oz -I$(CURDIR)/src/rtos' \
+	$(MAKE) -C $(KERNEL) -f $(KMAKE) $(FLAGS) CFLAGS_release='-Oz -I$(CURDIR)/src/rtos $(APP_FLAGS)' \
 		FILES='$$(filter-out heap_4.c,$$(FILES_common))' \
 		OBJDIR=$(@D)/obj/ LIBDIR=$(@D) all
 
 # The permanent Boot Manager is the only loader built with the card key.
-$(P3)/sbl.bin: $(MANAGER_SRC) $(SHARED) src/rtos/console.syscfg src/rtos/start.S \
+$(P3)/sbl.bin: $(MANAGER_SRC) $(APP_SRC) $(APP_CONFIG) $(SHARED) src/rtos/console.syscfg src/rtos/start.S \
 		$(wildcard $(SA)/*) $(RTOS) $(VECTOR) $(SHA) $(KEY) $(P3)/sha-mode \
 		$(DDR_GEN) $(DDR) $(REGS) $(DDR_DRIVER) board/ddr-recovery.patch \
 		deploy.py layout.env board/mmcsd-overlap.patch board/uart-rx.patch board/rtos.patch \
 		$(SBL)/linker.cmd $(SBL)/makefile $(MMC) $(UART) $(CARD_DETECT) \
 		../../src/sd_high_speed.h ../../src/sd_high_speed.inc ../../src/r5-line.inc Makefile
 	mkdir -p $(@D)
-	cp $(MANAGER_SRC) src/shared/boot-mode.h $(SA)/*.[ch] $(SHA) ../../src/console-uart.h \
+	cp $(MANAGER_SRC) $(APP_SRC) src/shared/boot-mode.h $(SA)/*.[ch] $(SHA) ../../src/console-uart.h \
 		../../src/sd_high_speed.h ../../src/r5-line.inc src/rtos/start.S $(@D)/
 	python3 -B deploy.py header $(KEY) > $(@D)/layout.h
 	python3 $(DDR_GEN) $(DDR) $(REGS) > $(@D)/board-ddr.h
@@ -119,13 +120,14 @@ $(P3)/sbl.bin: $(MANAGER_SRC) $(SHARED) src/rtos/console.syscfg src/rtos/start.S
 	sed -e 's|\.\./example\.syscfg|example.syscfg|g' -e 's|$${MCU_PLUS_SDK_PATH}/source/kernel/nortos/lib|../kernel|g' \
 		-e '/source\/fs\/freertos_fat\/portable\/nortos/d' \
 		-e 's|nortos\.j722s|freertos.j722s|g' $(SBL)/makefile > $(@D)/firmware.mk
-	$(MAKE) -B -C $(@D) -f firmware.mk DEPS= $(FLAGS) CFLAGS_release='-Oz -I.' \
+	$(MAKE) -B -C $(@D) -f firmware.mk DEPS= $(FLAGS) CFLAGS_release='-Oz -I. $(APP_FLAGS)' \
 		--eval='sha256.obj: private CFLAGS += $(if $(filter small,$(SHA_MODE)),-Os -DNETBOOT_SMALL_SHA,-O3)' \
 		--eval='network.obj: private CFLAGS += -O2' \
 		--eval='ti_drivers_config.obj: private DEFINES += -DDDR_init=updaterTrain' \
 		DEFINES_release='-DMBEDTLS_CONFIG_FILE=\"sha_config.h\" -DSA3UL_BOOT -DNETBOOT_RTOS' \
 		INCLUDE_release='-I$(KERNEL)/FreeRTOS-Kernel/include -I$(PORT) -I$(CRYPTO)/include -I$(CRYPTO)/library' \
-		FILES_release='$(MANAGER_FILES)' ASMFILES_release='vectors.S start.S' OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
+		FILES_release='$(filter-out $(APP_EXCLUDE),$(MANAGER_FILES)) $(notdir $(filter %.c,$(APP_SRC)))' \
+		ASMFILES_release='vectors.S start.S' OUTNAME=sbl.out BOOTIMAGE_BIN_NAME=$(@F) $(@F)
 
 $(P3)/tiboot3.bin: $(P3)/sbl.bin board/pktdma.py $(SIGN_INPUTS)
 	python3 board/pktdma.py $(CFG) $(@D)

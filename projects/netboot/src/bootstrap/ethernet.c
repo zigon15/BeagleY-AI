@@ -429,6 +429,9 @@ bool ethernet_send(uint8_t frame[FRAME_SIZE], unsigned length)
 unsigned ethernet_receive(const uint8_t **frame, bool *udpVerified)
 {
     *udpVerified = false;
+#ifdef NETBOOT_RX_LAB
+    RX_STAGE(RX_RING_IO);
+#endif
     /* No CPU stores to frames after dma_open. Hold the descriptor until the
      * parser, HMAC and payload copy are finished, including on bad packets. */
     if (borrowed) {
@@ -450,6 +453,9 @@ unsigned ethernet_receive(const uint8_t **frame, bool *udpVerified)
         return 0;
     uint8_t *base = frames[p - dma.receive];
     *udpVerified = cpswVerified(p->info[0], p->ps[2]);
+#ifdef NETBOOT_RX_LAB
+    RX_STAGE(RX_INVALIDATE);
+#endif
     CacheP_inv(base, length + RX_PAD, CacheP_TYPE_ALLD);
     __asm__ volatile ("dsb sy" ::: "memory");
     *frame = base + RX_PAD;
