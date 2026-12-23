@@ -1,0 +1,32 @@
+// @cliArgs --device "J722S_TDA4VEN_TDA4AEN_AM67" --package "AMW" --part "Default" --context "c75ss0-0" --product "J722-FREERTOS-SDK@11.02.00"
+const debug_log = scripting.addModule("/kernel/dpl/debug_log");
+debug_log.enableUartLog = false;
+debug_log.enableCssLog = false;
+
+// Identity mappings for both the CPU and the DRU. Keep the entire local
+// SRAM available to TIDL; FreeRTOS stacks and BSS live in firmware DDR.
+const mmu = scripting.addModule("/kernel/dpl/mmu_armv8", {}, false);
+for (const [name, base, size, attr] of [
+    ["MAIN_REGISTERS", 0, 0x40000000, "MAIR0"],
+    ["WKUP_REGISTERS", 0x40000000, 0x30000000, "MAIR0"],
+    ["CLEC_DRU", 0x7c200000, 0x400000, "MAIR0"],
+    ["LOCAL_L2", 0x7e000000, 0x200000, "MAIR7"],
+    ["AUX_L2", 0x7f000000, 0x40000, "MAIR7"],
+    ["FIRMWARE", 0xa3000000, 0x1000000, "MAIR7"],
+    ["MAILBOX", 0xb0000000, 0x10000, "MAIR4"],
+    ["VIDEO_MASK", 0xb7000000, 0x2000000, "MAIR7"],
+    ["MODEL", 0xb9000000, 0x8000000, "MAIR7"],
+    ["TIDL_CACHED", 0xd0000000, 0x4000000, "MAIR7"],
+    ["TIDL_UNCACHED", 0xd4000000, 0x8000000, "MAIR4"],
+]) {
+    const region = mmu.addInstance();
+    region.$name = name;
+    region.vAddr = base;
+    region.pAddr = base;
+    region.size = size;
+    region.attribute = attr;
+    region.privExecute = name === "FIRMWARE";
+    region.userExecute = name === "FIRMWARE";
+    if (attr === "MAIR0")
+        region.accessPermissions = "Privilege RW, User RW";
+}

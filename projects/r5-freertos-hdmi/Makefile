@@ -8,6 +8,7 @@ _image: $(OBJ)/sbl/tiboot3.bin $(OBJ)/app $(OBJ)/dsp/data.img $(VISION) pack-sd.
 test: private CC := $(CC) $(LIBINC) $(PROJECT_FLAGS)
 test: $(OBJ)/mcu/font.h $(OBJ)/wkup/metrics.h $(OBJ)/mcu/coverage.h $(OBJ)/mcu/filters.h $(OBJ)/mcu/noise_profile.h $(OBJ)/mcu/tuning.h $(OBJ)/dsp/model_layout.h $(OBJ)/dsp/data.img $(VISION)
 	mkdir -p $(OBJ)/host
+	python3 -B tests/components.py --headers-only
 	$(foreach size,640:480 1280:720 1920:1080,$(CC) -std=c11 -O2 -Wall -Wextra -Werror \
 		-DMEDIA_WIDTH=$(firstword $(subst :, ,$(size))) -DMEDIA_HEIGHT=$(lastword $(subst :, ,$(size))) \
 		-I$(OBJ)/mcu -I$(OBJ)/wkup tests/canvas.c $(RASTER) $(PLOT) $(MEDIA) -lm \
