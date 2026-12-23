@@ -114,3 +114,10 @@ Changing the filter path reopens the VISS handle to refresh line timing.
 Noise strength and white balance can change between frames without reopening
 it. NSF4 applies white balance when enabled; otherwise RAWFE applies it.
 Filtered output and live switching still need board verification.
+
+DSS1 now preloads both planes to their high thresholds and starts refilling
+at 75% capacity. With underrun and sync-loss interrupts enabled, DeepLab
+went from 514 underruns in 5,840 refreshes to zero in 13,579 refreshes.
+Hardware signatures over four fixed plot regions showed no one-frame
+reversals in the second run. A separate 120-frame DeepLab window presented
+at **60.0 fps** from first to last confirmed swap, with no repeats or discards.

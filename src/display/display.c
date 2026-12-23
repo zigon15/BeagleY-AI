@@ -1,5 +1,6 @@
 #include "display.h"
 #include "present.h"
+#include "scanout.h"
 #include "video.h"
 #include "scaler.h"
 #include "gtc_time.h"
@@ -38,6 +39,12 @@ static DisplayChannel *channel;
 static bool sawLine;
 static volatile uint32_t lastVsync;
 static uint32_t timeoutTicks;
+static uint32_t prior[DISPLAY_PROBES];
+enum {
+    VP_IRQ = 1U,
+    PIPE_IRQS = CSL_DSS_COMMON_DISPC_IRQENABLE_SET_SET_VID_IRQ_MASK
+};
+
 static void dpiPins(void)
 {
     Pinmux_PerCfg_t pins[29];
@@ -54,9 +61,10 @@ static void dpiPins(void)
 
 static void initVideo(unsigned depth)
 {
-    lite->BUF_THRESHOLD = ((depth-1)<<16) | (depth/2);
-    lite->MFLAG_THRESHOLD = ((2*depth/3)<<16) | (depth/3);
-    lite->PRELOAD = depth/2;
+    ScanoutThresholds levels = scanoutThresholds(depth);
+    lite->BUF_THRESHOLD = levels.refill;
+    lite->MFLAG_THRESHOLD = levels.priority;
+    lite->PRELOAD = depth-1;
     lite->BA_EXT_0 = lite->BA_EXT_1 = 0;
     lite->PIXEL_INC = lite->ROW_INC = 1;
     lite->GLOBAL_ALPHA = 255;
@@ -84,6 +92,7 @@ static void armLatest(void)
         if (c.w) {
             lite->BA_0 = lite->BA_1 = (uintptr_t)address[slot];
             lite->ATTRIBUTES = CSL_DSS_VIDL1_ATTRIBUTES_ENABLE_MASK |
+                CSL_DSS_VIDL1_ATTRIBUTES_BUFPRELOAD_MASK |
                 CSL_DSS_VIDL1_ATTRIBUTES_PREMULTIPLYALPHA_MASK |
                 (CSL_DSS_VIDL1_ATTRIBUTES_FORMAT_VAL_ARGB32_8888 << CSL_DSS_VIDL1_ATTRIBUTES_FORMAT_SHIFT);
             overlay->ATTRIBUTES[1] = CSL_DSS_OVR1_ATTRIBUTES_ENABLE_MASK |
@@ -123,6 +132,7 @@ static void armLatest(void)
             vid->SIZE = vid->PICTURE_SIZE = ((HEIGHT-1)<<16) | (WIDTH-1);
             vid->BA_0 = vid->BA_1 = (uintptr_t)address[slot];
             vid->ATTRIBUTES = CSL_DSS_VID_ATTRIBUTES_ENABLE_MASK |
+                CSL_DSS_VID_ATTRIBUTES_BUFPRELOAD_MASK |
                 (CSL_DSS_VID_ATTRIBUTES_FORMAT_VAL_XRGB32_8888 << CSL_DSS_VID_ATTRIBUTES_FORMAT_SHIFT);
             overlay->ATTRIBUTES[0] = CSL_DSS_OVR1_ATTRIBUTES_ENABLE_MASK;
         }
@@ -142,13 +152,19 @@ static void vsync(void *arg)
     dss->VP_IRQSTATUS_0 = status;
     dss->VID_IRQSTATUS_0 = pipe;
     dss->VID_IRQSTATUS_1 = pipeLite;
-    dss->DISPC_IRQSTATUS = dss->DISPC_IRQSTATUS;
+    dss->DISPC_IRQSTATUS = VP_IRQ | PIPE_IRQS;
     (void)dss->DISPC_IRQSTATUS;
-    if ((pipe | pipeLite) & CSL_DSS_COMMON_VID_IRQSTATUS_0_VIDBUFFERUNDERFLOW_IRQ_MASK)
-        ++channel->underflows;
+    scanoutFault(channel,
+        pipe & CSL_DSS_COMMON_VID_IRQSTATUS_0_VIDBUFFERUNDERFLOW_IRQ_MASK,
+        pipeLite & CSL_DSS_COMMON_VID_IRQSTATUS_1_VIDBUFFERUNDERFLOW_IRQ_MASK,
+        status & CSL_DSS_COMMON_VP_IRQSTATUS_0_VPSYNCLOST_IRQ_MASK);
     if (status & CSL_DSS_COMMON_VP_IRQSTATUS_0_VPVSYNC_IRQ_MASK) {
         lastVsync = gtcLow();
         ++channel->vsyncs;
+        for (unsigned i = 0; i < DISPLAY_PROBES; ++i) {
+            if (!config.probes[i].w) continue;
+            scanoutSample(&channel->signatures[i],&prior[i],vp->SAFETY_CAPT_SIGNATURE[i]);
+        }
         /* A pending GO still owns both addresses. Only the display IRQ
          * retires the old front buffer, even if the render task is busy. */
         bool busy = (vp->CONTROL & CSL_DSS_VP1_CONTROL_GOBIT_MASK) != 0;
@@ -220,8 +236,11 @@ static bool startScanout(uint32_t *pixels)
     uint32_t liteFifo = lite->BUF_SIZE_STATUS & CSL_DSS_VIDL1_BUF_SIZE_STATUS_BUFSIZE_MASK;
     if (fifo < 8 || liteFifo < 8)
         return false;
-    dss->DSS_CBA_CFG = (dss->DSS_CBA_CFG & ~0x3fu) | 1;
-    dss->DISPC_GLOBAL_MFLAG_ATTRIBUTE = 2;
+    /* VBUSM priority zero is highest. Even ordinary scanout fetches must
+     * win over C75/ISP bursts before the FIFO reaches its urgent threshold. */
+    dss->DSS_CBA_CFG &= ~(CSL_DSS_COMMON_DSS_CBA_CFG_PRI_LO_MASK |
+                          CSL_DSS_COMMON_DSS_CBA_CFG_PRI_HI_MASK);
+    dss->DISPC_GLOBAL_MFLAG_ATTRIBUTE = CSL_DSS_COMMON_DISPC_GLOBAL_MFLAG_ATTRIBUTE_MFLAG_CTRL_VAL_MFLAGEN;
     /* Only a completed reset guarantees that abandoned DMA reads ended. */
     videoReset(&video,config.frames);
     for (unsigned i = 0; i < SCANOUT_BUFFERS; ++i) planeRelease(&images,config.frames,i);
@@ -229,15 +248,19 @@ static bool startScanout(uint32_t *pixels)
     overlayActive = false;
     for (unsigned i = 0; i < SCANOUT_BUFFERS; ++i) view[i] = (Canvas){0};
     initVideo(liteFifo);
-    vid->BUF_THRESHOLD = ((fifo-1) << 16) | (fifo/2);
-    vid->MFLAG_THRESHOLD = ((2*fifo/3) << 16) | (fifo/3);
-    vid->PRELOAD = fifo/2;
+    channel->fifo[0] = fifo;
+    channel->fifo[1] = liteFifo;
+    ScanoutThresholds levels = scanoutThresholds(fifo);
+    vid->BUF_THRESHOLD = levels.refill;
+    vid->MFLAG_THRESHOLD = levels.priority;
+    vid->PRELOAD = fifo-1;
     vid->BA_EXT_0 = vid->BA_EXT_1 = 0;
     vid->BA_0 = vid->BA_1 = (uintptr_t)pixels;
     vid->PIXEL_INC = vid->ROW_INC = 1;
     vid->GLOBAL_ALPHA = 255;
     vid->SIZE = vid->PICTURE_SIZE = ((HEIGHT-1) << 16) | (WIDTH-1);
     vid->ATTRIBUTES = CSL_DSS_VID_ATTRIBUTES_ENABLE_MASK |
+        CSL_DSS_VID_ATTRIBUTES_BUFPRELOAD_MASK |
         (CSL_DSS_VID_ATTRIBUTES_FORMAT_VAL_XRGB32_8888 << CSL_DSS_VID_ATTRIBUTES_FORMAT_SHIFT);
     overlay->ATTRIBUTES[0] = CSL_DSS_OVR1_ATTRIBUTES_ENABLE_MASK;
 
@@ -248,6 +271,15 @@ static bool startScanout(uint32_t *pixels)
     vp->TIMING_V = (36 << 20) | (4 << 8) | (5-1);
     vp->POL_FREQ = CSL_DSS_VP1_POL_FREQ_ALIGN_MASK | CSL_DSS_VP1_POL_FREQ_ONOFF_MASK;
     vp->SIZE_SCREEN = ((HEIGHT-1) << 16) | (WIDTH-1);
+    for (unsigned i = 0; i < DISPLAY_PROBES; ++i) {
+        Canvas c = config.probes[i];
+        if (!c.w) continue;
+        if (c.x < 0 || c.y < 0 || c.w < 1 || c.h < 1 ||
+            c.x+c.w > WIDTH || c.y+c.h > HEIGHT) return false;
+        vp->SAFETY_POSITION[i] = ((uint32_t)c.y<<16) | c.x;
+        vp->SAFETY_SIZE[i] = ((uint32_t)c.h<<16) | c.w;
+        vp->SAFETY_ATTRIBUTES[i] = CSL_DSS_VP1_SAFETY_ATTRIBUTES_ENABLE_MASK;
+    }
 
     HwiP_Params params;
     HwiP_Params_init(&params);
@@ -264,9 +296,14 @@ static bool startScanout(uint32_t *pixels)
     /* Keep the software mailbox replaceable until late in active scanout.
      * Reserve 16 lines (~237 us) plus blanking for the shadow writes. */
     vp->LINE_NUMBER = HEIGHT-16;
+    /* Masked plane faults weren't visible in the VSync handler. Route
+     * VID, VIDL1 and sync loss explicitly and acknowledge both levels. */
+    dss->VID_IRQENABLE_0 = CSL_DSS_COMMON_VID_IRQENABLE_0_VIDBUFFERUNDERFLOW_EN_MASK;
+    dss->VID_IRQENABLE_1 = CSL_DSS_COMMON_VID_IRQENABLE_1_VIDBUFFERUNDERFLOW_EN_MASK;
     dss->VP_IRQENABLE_0 = CSL_DSS_COMMON_VP_IRQENABLE_0_VPVSYNC_EN_MASK |
+                          CSL_DSS_COMMON_VP_IRQENABLE_0_VPSYNCLOST_EN_MASK |
                           CSL_DSS_COMMON_VP_IRQENABLE_0_VPPROGRAMMEDLINENUMBER_EN_MASK;
-    dss->DISPC_IRQENABLE_SET = 1;
+    dss->DISPC_IRQENABLE_SET = VP_IRQ | PIPE_IRQS;
     vp->CONTROL = CSL_DSS_VP1_CONTROL_ENABLE_MASK |
         (CSL_DSS_VP1_CONTROL_DATALINES_VAL_OALSB24B << CSL_DSS_VP1_CONTROL_DATALINES_SHIFT);
     return SemaphoreP_pend(&sync, ClockP_usecToTicks(100000)) == SystemP_SUCCESS;
@@ -278,11 +315,12 @@ void displayStop(void)
     if (!irqInstalled)
         return;
     uintptr_t key = HwiP_disable();
-    dss->DISPC_IRQENABLE_CLR = 1;
+    dss->DISPC_IRQENABLE_CLR = VP_IRQ | PIPE_IRQS;
+    dss->VID_IRQENABLE_0 = dss->VID_IRQENABLE_1 = 0;
     dss->VP_IRQENABLE_0 = 0;
     vp->CONTROL &= ~CSL_DSS_VP1_CONTROL_ENABLE_MASK;
     dss->VP_IRQSTATUS_0 = dss->VP_IRQSTATUS_0;
-    dss->DISPC_IRQSTATUS = dss->DISPC_IRQSTATUS;
+    dss->DISPC_IRQSTATUS = VP_IRQ | PIPE_IRQS;
     (void)dss->DISPC_IRQSTATUS;
     HwiP_destruct(&irq);
     irqInstalled = false;

@@ -3,8 +3,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-enum { HISTORY = 8, WIDTH = 32 };
-static char line[WIDTH], draft[WIDTH], history[HISTORY][WIDTH];
+enum { HISTORY = 8, R5_LINE_BYTES = 32 };
+static char line[R5_LINE_BYTES], draft[R5_LINE_BYTES], history[HISTORY][R5_LINE_BYTES];
 static unsigned used, cursor, saved, next, count, depth, escape, parameter;
 static bool overflow, cr;
 
@@ -117,7 +117,7 @@ void consoleInput(uint8_t ch)
         if (cursor == used) print("\b \b");
         else redraw();
     } else if (ch >= 32 && ch <= 126) {
-        if (used == WIDTH - 1) {
+        if (used == R5_LINE_BYTES - 1) {
             overflow = true;
             return;
         }

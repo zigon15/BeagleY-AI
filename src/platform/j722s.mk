@@ -130,6 +130,7 @@ $(OBJ)/mcu/mcu.out: EXTRA := $(notdir $(CSI))
 $(OBJ)/mcu/mcu.out: $(CSI) $(BOARD)/csi.py $(VISS_LIB) $(OBJ)/mcu/tuning.h $(OBJ)/mcu/noise_profile.h
 endif
 ifneq ($(filter %/display.c,$(MCU_SRC)),)
+INCS += -DPLATFORM_DSS1
 $(OBJ)/mcu/mcu.out: $(OBJ)/mcu/filters.h
 endif
 ifneq ($(filter %/render.c,$(MCU_SRC)),)

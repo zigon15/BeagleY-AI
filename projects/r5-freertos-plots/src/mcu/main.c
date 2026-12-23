@@ -9,7 +9,6 @@ static Graphics commands;
 static Renderer renderer;
 static Figure plot;
 static float sine[256], cosine[256];
-static DisplayChannel channel;
 static uint32_t hz;
 
 static bool draw(void *context, const Batch *batch) { return renderBatch(context,batch); }
@@ -22,7 +21,7 @@ static void swap(unsigned slot, uint32_t now, bool shown)
 
 void sampleWorker(void)
 {
-    DisplayConfig config = {.channel=&channel,.retired=swap,
+    DisplayConfig config = {.channel=&MAILBOX->display,.retired=swap,
         .buffers={(void *)0xb1000000U,(void *)0xb1800000U,(void *)0xb2000000U}};
     hz = gtcFrequency();
     if (!hz || displayStart(&config) != RUNNING) return;
@@ -52,8 +51,8 @@ void sampleWorker(void)
         __asm__ volatile ("dsb sy" ::: "memory");
         MAILBOX->lastUs = gtcToUsec(gtcLow()-start,hz);
         if (!displayQueue(&frame,NULL,NULL)) return;
-        MAILBOX->errors = channel.underflows;
-        MAILBOX->signature = channel.repeated;
+        MAILBOX->errors = config.channel->underflows;
+        MAILBOX->signature = config.channel->repeated;
         yieldToMonitor();
     }
 }

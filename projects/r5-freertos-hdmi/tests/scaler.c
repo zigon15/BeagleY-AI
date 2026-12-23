@@ -2,6 +2,44 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "scaler.h"
+#include "scanout.h"
+#include "display/warnings.h"
+#include <string.h>
+
+static void warnings(void)
+{
+    DisplayChannel channel = {0};
+    DisplayWarnings reader = {0};
+    char text[DISPLAY_WARNING_BYTES];
+    scanoutFault(&channel,false,false,false);
+    assert(!displayWarning(&reader,&channel,0,text));
+    channel.vsyncs = 42;
+    scanoutFault(&channel,false,true,true);
+    assert(displayWarning(&reader,&channel,5,text));
+    assert(!strcmp(text,"@WARN DSS1 scanout: VID underruns +0, VIDL1 underruns +1, "
+                        "sync losses +1, last VSync 42\r\n"));
+    channel.vsyncs = 51;
+    scanoutFault(&channel,true,false,false);
+    scanoutFault(&channel,true,true,true);
+    assert(!displayWarning(&reader,&channel,1004,text));
+    assert(displayWarning(&reader,&channel,1005,text));
+    assert(!strcmp(text,"@WARN DSS1 scanout: VID underruns +2, VIDL1 underruns +1, "
+                        "sync losses +1, last VSync 51\r\n"));
+    assert(channel.underflows == 3 && channel.syncLost == 2);
+    assert(!displayWarning(&reader,&channel,3000,text));
+    scanoutFault(&channel,false,false,true);
+    ++channel.faultSequence;
+    assert(!displayWarning(&reader,&channel,4000,text));
+    ++channel.faultSequence;
+    assert(displayWarning(&reader,&channel,UINT32_MAX-499,text));
+    assert(strstr(text,"VID underruns +0, VIDL1 underruns +0, sync losses +1"));
+    reader.video = channel.starvation[0] = UINT32_MAX;
+    scanoutFault(&channel,true,false,false);
+    assert(!displayWarning(&reader,&channel,499,text));
+    assert(displayWarning(&reader,&channel,500,text) && strstr(text,"VID underruns +1,"));
+    assert(!displayWarning(&reader,&channel,1500,text));
+    puts("@INFO DSS warning format, quiet idle, coalescing, snapshot consistency and wraparound passed\r");
+}
 #include "pattern.h"
 
 static CSL_dss_vidRegs vid;
@@ -31,6 +69,7 @@ static void scale(unsigned w, unsigned h, unsigned centerH, unsigned centerV)
     VideoReport s = {0};
     videoReadback(&vid,&s);
     assert((s.attributes & CSL_DSS_VID_ATTRIBUTES_VERTICALTAPS_MASK) != 0);
+    assert(s.attributes & CSL_DSS_VID_ATTRIBUTES_BUFPRELOAD_MASK);
     assert((s.attributes & CSL_DSS_VID_ATTRIBUTES_RESIZEENABLE_MASK) ==
            CSL_DSS_VID_ATTRIBUTES_RESIZEENABLE_MASK);
     assert(s.attributes & CSL_DSS_VID_ATTRIBUTES_COLORCONVENABLE_MASK);
@@ -72,10 +111,21 @@ static void checkPixel(const VideoReport *s, unsigned x, unsigned y, uint32_t rg
 
 int main(void)
 {
+    warnings();
+    ScanoutThresholds levels = scanoutThresholds(2560);
+    assert(levels.refill == ((2559U<<16) | 1920U));
+    assert(levels.priority == ((2240U<<16) | 1920U));
+    DisplaySignature s1 = {0};
+    uint32_t previous = 0;
+    const uint32_t values[] = {11,11,22,11,11,33,33,33};
+    for (unsigned i = 0; i < sizeof(values)/sizeof(*values); ++i)
+        scanoutSample(&s1,&previous,values[i]);
+    assert(s1.changes == 4 && s1.transients == 1 && s1.value == 33);
     videoColorInit(&vid);
     scaleOpaqueRgb(&vid);
     assert(vid.PICTURE_SIZE == ((HEIGHT/2-1)<<16 | (WIDTH/2-1)));
     assert(vid.FIRH == 1U<<20 && vid.FIRV == 1U<<20);
+    assert(vid.ATTRIBUTES & CSL_DSS_VID_ATTRIBUTES_BUFPRELOAD_MASK);
     assert(!(vid.ATTRIBUTES & CSL_DSS_VID_ATTRIBUTES_COLORCONVENABLE_MASK));
     scale(WIDTH,HEIGHT,512,512);
     assert(vid.PICTURE_SIZE == ((HEIGHT-1)<<16 | (WIDTH-1)));

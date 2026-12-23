@@ -53,6 +53,7 @@ static inline void videoSize(CSL_dss_vidRegs *v, unsigned w, unsigned h)
     /* Horizontal is always five taps. Select five vertically too, including
      * at native resolution where both chroma axes still need upsampling. */
     v->ATTRIBUTES = CSL_DSS_VID_ATTRIBUTES_ENABLE_MASK |
+        CSL_DSS_VID_ATTRIBUTES_BUFPRELOAD_MASK |
         CSL_DSS_VID_ATTRIBUTES_COLORCONVENABLE_MASK | CSL_DSS_VID_ATTRIBUTES_FULLRANGE_MASK |
         CSL_DSS_VID_ATTRIBUTES_VERTICALTAPS_MASK | CSL_DSS_VID_ATTRIBUTES_RESIZEENABLE_MASK |
         (CSL_DSS_VID_ATTRIBUTES_FORMAT_VAL_YUV420_NV12 << CSL_DSS_VID_ATTRIBUTES_FORMAT_SHIFT);
@@ -66,6 +67,7 @@ static inline void scaleOpaqueRgb(CSL_dss_vidRegs *v)
     v->SIZE = ((HEIGHT-1)<<16) | (WIDTH-1);
     v->FIRH = v->FIRV = 1U << 20;
     v->ATTRIBUTES = CSL_DSS_VID_ATTRIBUTES_ENABLE_MASK |
+        CSL_DSS_VID_ATTRIBUTES_BUFPRELOAD_MASK |
         CSL_DSS_VID_ATTRIBUTES_VERTICALTAPS_MASK | CSL_DSS_VID_ATTRIBUTES_RESIZEENABLE_MASK |
         (CSL_DSS_VID_ATTRIBUTES_FORMAT_VAL_XRGB32_8888 << CSL_DSS_VID_ATTRIBUTES_FORMAT_SHIFT);
 }

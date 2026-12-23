@@ -6,6 +6,7 @@
 #include "boot.h"
 #include "ipc.h"
 #include "rtosprint.h"
+#include "display_uart.h"
 #include "gtc_time.h"
 #include "memory_layout.h"
 #include "ti_drivers_open_close.h"
@@ -730,10 +731,18 @@ static void execute(enum Input command, const CommandLine *line)
         MAILBOX->directScale = value;
         rtosPrintf("@INFO Fullscreen DSS scaling %s\r\n",value ? "enabled" : "disabled");
         break;
-    case DISPLAY_PLANES:
-        rtosPrintf("@INFO DSS1: %u active planes, %ux%u, %u underflows\r\n",
-                   MAILBOX->display.planes,WIDTH,HEIGHT,MAILBOX->display.underflows);
+    case DISPLAY_PLANES: {
+        DisplaySignature *s = MAILBOX->display.signatures;
+        rtosPrintf("@INFO DSS1: %u active planes, %ux%u, %u underflows:\r\n"
+                   "-{I} VSync %u, output signatures %08x %08x %08x %08x\r\n"
+                   "-{I} Changes %u %u %u %u, single-frame reversals %u %u %u %u\r\n"
+                   "-COMPLETE\r\n\r\n",
+                   MAILBOX->display.planes,WIDTH,HEIGHT,MAILBOX->display.underflows,
+                   MAILBOX->display.vsyncs,s[0].value,s[1].value,s[2].value,s[3].value,
+                   s[0].changes,s[1].changes,s[2].changes,s[3].changes,
+                   s[0].transients,s[1].transients,s[2].transients,s[3].transients);
         break;
+    }
     case CLOCKS: reportClocks(); break;
     case MONITOR: reportMonitors(); break;
     case DEMO_PLOTS: MAILBOX->scene = PLOTS; break;
@@ -855,7 +864,7 @@ static void cliTask(void *args)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-        SemaphoreP_pend(&rxDone, SystemP_WAIT_FOREVER);
+        displayWaitForInput(&rxDone,&MAILBOX->display,"hdmi> ",line.bytes,line.used-line.cursor);
         if (!rxValid) {
             line.overflow = true;
             continue;

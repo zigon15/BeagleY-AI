@@ -8,6 +8,9 @@
 #include "gtc_time.h"
 #include "boot.h"
 #include "rtosprint.h"
+#ifdef PLATFORM_DSS1
+#include "display_uart.h"
+#endif
 #include <drivers/device_manager/sciserver_tirtos.h>
 #include <drivers/device_manager/sciclient.h>
 #include <kernel/dpl/SemaphoreP.h>
@@ -117,7 +120,11 @@ static void console(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+#ifdef PLATFORM_DSS1
+        displayWaitForInput(&rxDone,&MAILBOX->display,R5_PROMPT,line,used-cursor);
+#else
         SemaphoreP_pend(&rxDone,SystemP_WAIT_FOREVER);
+#endif
         if (valid) consoleInput(ch);
         else overflow = true;
     }

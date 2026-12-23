@@ -5,6 +5,9 @@
 #include "ti_board_open_close.h"
 #include "console-uart.h"
 #include "project_name.h"
+#ifdef PLATFORM_DSS1
+#include <drivers/hw_include/j722s/csl_soc_qos.h>
+#endif
 #ifdef PLATFORM_SAMPLE
 #include "sample.h"
 #else
@@ -15,6 +18,25 @@
 static uint8_t image[16 * 1024 * 1024] __attribute__((aligned(128), section(".bss.filebuf")));
 static Bootloader_BootImageInfo info;
 
+#ifdef PLATFORM_DSS1
+/* Match TI's J722S R5 boot setup for the four DSS1 VBUSM initiators.
+ * Display fetches need their own ordering domain, independent of bulk
+ * traffic. Keep the address-select bits and other masters untouched. */
+static void displayReadOrder(void)
+{
+    volatile uint32_t *channels = (void *)(CSL_QOS_DSS1_VBUSM_DMA_MMR_BASE+0x100U);
+    const uint32_t orderMask = 15U << 4;
+    unsigned configured = 0;
+    for (unsigned i = 0; i < CSL_QOS_DSS1_VBUSM_DMA_CHANNEL_COUNT; ++i) {
+        channels[i] |= orderMask;
+        __asm__ volatile ("dsb sy" ::: "memory");
+        configured += (channels[i] & orderMask) == orderMask;
+    }
+    DebugP_log("-%s DSS1 OrderID 15: %u/%u channels\r\n",
+               configured == CSL_QOS_DSS1_VBUSM_DMA_CHANNEL_COUNT ? "{I}" : "{W}",
+               configured,CSL_QOS_DSS1_VBUSM_DMA_CHANNEL_COUNT);
+}
+#endif
 
 static void require(bool ok, const char *stage)
 {
@@ -36,6 +58,9 @@ int main(void)
     DebugP_log("\r\n\r\n----- STARTUP " PROJECT_NAME " -----\r\n"
                "@INFO Loading FreeRTOS from SD:\r\n");
     require(DDR_isInitDone(), "DDR");
+#ifdef PLATFORM_DSS1
+    displayReadOrder();
+#endif
     Drivers_mmcsdOpen();
     require(gMmcsdHandle[CONFIG_MMCSD0] != NULL, "MMC1");
     Drivers_udmaOpen();

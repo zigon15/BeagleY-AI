@@ -65,6 +65,13 @@ def exercise(port, log, duration, scenes):
     def run(text, expect=None):
         return command(port, log, text, expect)
 
+    def scanout():
+        text = run("display planes", "2 active planes")
+        match = re.search(r"single-frame reversals (\d+) (\d+) (\d+) (\d+)", text)
+        if not match:
+            raise RuntimeError("DSS signature reporting unavailable")
+        return match.groups()
+
     run("status", "running, pixel clock 148500000 Hz")
     run("ai models", "Base catalog: OK")
     cycle = scenes == SCENES
@@ -87,7 +94,13 @@ def exercise(port, log, duration, scenes):
                 run("demo " + scene, "initialization [0-9]+ us")
             run("ai bench", "matches 10/10")
             run("ai stats")
+            # These four regions cover static labels only on the DeepLab
+            # dashboard. Ignore transitions into the scene and fullscreen.
+            before = scanout() if scene == "segmentation" else None
             profile = run("ai profile", r"12[0-9] result intervals.*HDMI underflows 0")
+            if before and before != scanout():
+                raise RuntimeError("DeepLab: one-frame change in a static DSS output region")
+            run("status", r"VID/VIDL1 underruns 0/0, sync lost 0,")
             row = next(line for line in profile.splitlines() if "result intervals" in line)
             print(f"{time.monotonic()-start:6.1f}s {scene:13s} {row}", flush=True)
             if scene in ("segmentation", "pose", "pose6d"):

@@ -25,10 +25,16 @@ typedef struct {
     uint32_t attributes, base, uv, size, fir[4], center[2], side[2], csc[8];
     uint32_t vsync, generation;
 } VideoReport;
+enum { DISPLAY_PROBES = 4 };
+typedef struct {
+    volatile uint32_t value, changes, transients;
+} DisplaySignature;
 typedef struct {
     volatile uint32_t mode, rendered, presented, discarded, repeated, retired;
     volatile uint32_t bridgeId, bridgeStatus, underflows, vsyncs, planes;
     volatile uint32_t sourceId;
+    volatile uint32_t syncLost, starvation[2], fifo[2], lastFault, faultSequence;
+    DisplaySignature signatures[DISPLAY_PROBES];
     ClockReport clocks;
     VideoReport video;
 } DisplayChannel;
@@ -46,6 +52,8 @@ typedef struct {
     void (*retired)(unsigned slot, uint32_t now, bool shown);
     void (*captured)(uint32_t timestamp, uint32_t now);
     void (*credit)(void);
+    /* Optional, non-overlapping output regions for DSS signature capture. */
+    Canvas probes[DISPLAY_PROBES];
 } DisplayConfig;
 
 enum DisplayState displayStart(const DisplayConfig *config);

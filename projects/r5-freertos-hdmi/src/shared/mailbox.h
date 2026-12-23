@@ -15,7 +15,7 @@ enum { AI_IMAGE = PROCESSED_IMAGE };
 
 /* SBL clears the mailbox before releasing MCU and C75. All three cores map
  * this 64 KiB range as normal non-cacheable memory. */
-enum { DMA_SIZES = 7, PLATFORM_ABI = 0x48440007 };
+enum { DMA_SIZES = 7, PLATFORM_ABI = 0x48440008 };
 static const uint32_t transferSizes[DMA_SIZES] = {64,256,1024,4096,65536,1048576,8294400};
 typedef struct {
     volatile uint32_t policy, request, done, sequence;
