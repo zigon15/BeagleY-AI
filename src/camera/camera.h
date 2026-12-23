@@ -5,6 +5,7 @@
 #include "coherence.h"
 
 enum VissStage { VISS_SUBMIT = 24, VISS_WAIT, VISS_DEQUEUE, VISS_EVENT, VISS_CLOSE, VISS_CALLBACK };
+#define DPC_COUNT_PENDING UINT32_MAX
 typedef struct {
     uint32_t stage, elapsedUs, cfaMode, cfaRegister, dpc, control;
     uint32_t rawStatus, noiseStatus, topStatus, lseError, lseIdle;
@@ -18,6 +19,8 @@ typedef struct {
     volatile CameraReading reading;
     volatile uint32_t samples, meterErrors, bars;
     volatile uint32_t fitPhase, fitMs, fitFrames;
+    /* Effective DpcMode after hardware enable readback. The 16-bit count
+     * is pending until the first completed frame with the new curve. */
     volatile uint32_t dpcActive, dpcCount, noiseLevel;
     /* Alternate sums so consumers can sample a complete count/time pair. */
     volatile uint32_t ispFrames, ispTotalUs[2];

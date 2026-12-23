@@ -27,3 +27,4 @@ enum Input {
 };
 
 enum Input commandInput(CommandLine *line, uint8_t ch);
+const char *dpcName(unsigned mode);

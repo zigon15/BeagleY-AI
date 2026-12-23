@@ -108,11 +108,14 @@ sensor writes allow three frames for exposure changes to take effect.
 Acquisition time runs from stream start to three consecutive stable samples.
 The monitor distinguishes reaching the target from reaching a control limit.
 
-VISS can correct isolated pixel defects and adjust NSF4 noise filtering
-with analog gain. Both filters use TI's IMX219 tuning and start disabled.
+Live capture defaults to automatic defect correction. The NSF4 noise
+filter starts disabled. Sensor bars bypass both. High defect sensitivity uses
+TI's IMX219 curve. Medium and low multiply its thresholds and slopes by 4
+and 16 respectively. Automatic sensitivity drops at 2× and 8× analog gain
+with ⅛× hysteresis as gain falls.
 Changing the filter path reopens the VISS handle to refresh line timing.
-Noise strength and white balance can change between frames without reopening
-it. NSF4 applies white balance when enabled; otherwise RAWFE applies it.
+Sensitivity, noise strength and white balance can change between frames
+without reopening it. NSF4 applies white balance when enabled; otherwise RAWFE applies it.
 Filtered output and live switching still need board verification.
 
 DSS1 now preloads both planes to their high thresholds and starts refilling

@@ -9,6 +9,8 @@ enum CameraAction {
     SET_CCM, SET_METER, SET_DPC, SET_NOISE, SET_RESPONSE
 };
 enum NoiseMode { NOISE_OFF, NOISE_MINIMAL, NOISE_LOW, NOISE_MEDIUM, NOISE_HIGH, NOISE_AUTO };
+/* Preserve the original SET_DPC 0/1 values for off and TI's unscaled curve. */
+enum DpcMode { DPC_OFF, DPC_HIGH, DPC_MEDIUM, DPC_LOW, DPC_AUTO };
 enum Response { RESPONSE_NORMAL, RESPONSE_FAST };
 enum FitPhase { FIT_IDLE, FIT_MANUAL, FIT_ACQUIRE, FIT_TRACK, FIT_LIMIT, FIT_WAIT_WB };
 enum {
@@ -25,7 +27,8 @@ typedef struct {
     unsigned red, green, blue;          /* Q9 gains on the RGGB sites */
     unsigned saturation, contrast, gamma; /* percentages of the TI profile */
     bool ccm, h3a;
-    bool dpc, fast;
+    uint8_t dpc; /* enum DpcMode */
+    bool fast;
     unsigned noise;
 } CameraSettings;
 
@@ -40,9 +43,7 @@ static inline CameraSettings cameraDefaults(bool bars)
         .automatic=bars ? 0 : AUTO_ALL, .exposure=10000, .gain=GAIN_ONE,
         .red=WB_ONE, .green=WB_ONE, .blue=WB_ONE,
         .saturation=100, .contrast=100, .gamma=100, .ccm=!bars,
-        /* Start with the board-verified unfiltered path. Both filters can
-         * be enabled independently between completed VISS requests. */
-        .dpc=false, .fast=!bars, .noise=NOISE_OFF
+        .dpc=bars ? DPC_OFF : DPC_AUTO, .fast=!bars, .noise=NOISE_OFF
     };
 }
 
@@ -109,7 +110,7 @@ static inline bool cameraSetting(CameraSettings *s, enum CameraAction action, un
         s->h3a = value;
         break;
     case SET_DPC:
-        if (value > 1) return false;
+        if (value > DPC_AUTO) return false;
         s->dpc = value;
         break;
     case SET_NOISE:

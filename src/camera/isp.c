@@ -26,7 +26,7 @@ static bool initialized, configured;
 static volatile uint32_t errors;
 static CameraSettings applied;
 static bool useH3a;
-static unsigned noiseLevel;
+static unsigned dpcLevel, noiseLevel;
 enum { TONE_BITS = 10 };
 static const CSL_flexcc_cfgRegs *const colorRegs = (const void *)(
     CSL_VPAC0_IVPAC_TOP_0_CFG_SLV_PAR_VPAC_VISS0_S_VBUSP_MMR_CFG_VISS_TOP_BASE +
@@ -46,12 +46,26 @@ static void fault(Fvid2_Handle h, uint32_t events, void *data)
     diagnostics->ispErrors = errors;
 }
 
-static void readDpc(void)
+/* The camera task calls this between jobs. Only crossing the off/on
+ * boundary changes line timing; a new sensitivity needs just the RAWFE ioctl. */
+static int32_t updateDpc(const CameraSettings *s, bool force)
 {
+    unsigned level = selectDpc(s,applied.dpc == DPC_AUTO ? diagnostics->dpcActive : DPC_OFF);
+    if (!force && level == dpcLevel) return 0;
+    diagnostics->stage = 23;
+    Rfe_DpcOtfConfig dpc;
+    vissDpc(&params,&dpc,level);
+    Rfe_Control ctrl = {.module=RFE_MODULE_DPC_OTF,.dpcOtfCfg=&dpc};
+    int32_t rc = Fvid2_control(handle,IOCTL_RFE_SET_CONFIG,&ctrl,NULL);
+    if (rc) return rc;
+    dpcLevel = level;
     uint32_t cfg = rawRegs->OTFDPC_EN;
-    diagnostics->dpcActive = (cfg & CSL_RAWFE_CFG_OTFDPC_EN_EN_MASK) &&
-                                !(cfg & CSL_RAWFE_CFG_OTFDPC_EN_DETECT_ONLY_MASK);
-    diagnostics->dpcCount = 0;
+    bool active = (cfg & CSL_RAWFE_CFG_OTFDPC_EN_EN_MASK) &&
+                  !(cfg & CSL_RAWFE_CFG_OTFDPC_EN_DETECT_ONLY_MASK);
+    diagnostics->dpcActive = active ? level : DPC_OFF;
+    diagnostics->dpcCount = diagnostics->dpcActive ? DPC_COUNT_PENDING : 0;
+    diagnostics->stage = 20;
+    return 0;
 }
 
 static int32_t setNoise(const CameraSettings *s, unsigned level)
@@ -266,32 +280,32 @@ static int32_t setOutputs(CameraReport *r, bool h3a)
 
 static int32_t setFormat(CameraReport *r, const CameraSettings *s, bool h3a)
 {
-    Rfe_DpcOtfConfig dpc;
-    vissPath(&params,&dpc,s);
+    vissPath(&params,s);
     int32_t rc = setOutputs(r,h3a);
     if (rc && h3a) {
         ++r->meterErrors;
         rc = setOutputs(r,false);
     }
-    if (rc) return rc;
-    r->stage = 23;
-    Rfe_Control ctrl = {.module=RFE_MODULE_DPC_OTF,.dpcOtfCfg=&dpc};
-    if ((rc = Fvid2_control(handle,IOCTL_RFE_SET_CONFIG,&ctrl,NULL))) return rc;
-    r->stage = 20;
-    return colorPipeline(r);
+    return rc;
 }
 
 static bool filtersChanged(const CameraSettings *s)
 {
-    return params.enableDpc != s->dpc || params.enableNsf4 != (s->noise != NOISE_OFF);
+    return params.enableDpc != (s->dpc != DPC_OFF) || params.enableNsf4 != (s->noise != NOISE_OFF);
 }
 
 static int32_t configure(CameraReport *r, const CameraSettings *s, bool h3a)
 {
     int32_t rc;
-    if (!configured || useH3a != h3a || filtersChanged(s)) {
+    bool newPath = !configured || useH3a != h3a || filtersChanged(s);
+    if (newPath) {
         if ((rc = replaceHandle(r))) return rc;
         if ((rc = setFormat(r,s,h3a))) return rc;
+    }
+    /* The selected sensitivity may also have changed while stopped. */
+    if ((rc = updateDpc(s,true))) return rc;
+    if (newPath) {
+        if ((rc = colorPipeline(r))) return rc;
         r->stage = VISS_CALLBACK;
         Viss_ErrEventParams events = {.errEvents=VHWA_VISS_ALL_ERR_EVENTS & ~VHWA_VISS_WDTIMER_ERR,
                                       .cbFxn=fault,.appData=r};
@@ -303,7 +317,6 @@ static int32_t configure(CameraReport *r, const CameraSettings *s, bool h3a)
      * a control update. Reapply the entire selected profile on each start. */
     applied = (CameraSettings){0};
     if ((rc = applyColor(s))) return rc;
-    readDpc();
     r->colorConfig = colorRegs->CFG_2;
     r->yBitsAfter = CSL_FEXT(r->colorConfig,FLEXCC_CFG_CFG_2_Y8INBITWIDTH);
     return 0;
@@ -313,6 +326,8 @@ int32_t ispAdjust(const CameraSettings *s)
 {
     /* Keep a RAW metering fallback until the next stream start. */
     if (filtersChanged(s)) return configure(diagnostics,s,useH3a);
+    int32_t rc = updateDpc(s,false);
+    if (rc) return rc;
     return applyColor(s);
 }
 
@@ -367,7 +382,7 @@ int32_t ispProcess(FrameHandle raw, FrameHandle video)
     rc = Fvid2_getProcessedRequest(handle,&in,&out,FVID2_TIMEOUT_NONE);
     if (rc) return failedJob(VISS_DEQUEUE,rc,start);
     if (errors) return failedJob(VISS_EVENT,FVID2_EFAIL,start);
-    if (params.enableDpc)
+    if (diagnostics->dpcActive)
         diagnostics->dpcCount = rawRegs->OTFDPC_COUNT & CSL_RAWFE_CFG_OTFDPC_COUNT_COUNT_MASK;
     return 0;
 }

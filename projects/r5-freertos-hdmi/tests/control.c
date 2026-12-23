@@ -108,8 +108,14 @@ static void testEditor(void)
     assert(keys(&l,"camera auto maybe\r") == UNKNOWN);
     assert(keys(&l,"camera auto fast\r") == CAM_RESPONSE && l.value == RESPONSE_FAST);
     assert(keys(&l,"camera auto normal\r") == CAM_RESPONSE && l.value == RESPONSE_NORMAL);
-    assert(keys(&l,"camera dpc on\r") == CAM_DPC && l.value == 1);
-    assert(keys(&l,"camera dpc off\r") == CAM_DPC && !l.value);
+    assert(keys(&l,"camera dpc on\r") == CAM_DPC && l.value == DPC_HIGH && l.value == 1);
+    assert(keys(&l,"camera dpc off\r") == CAM_DPC && l.value == DPC_OFF);
+    assert(keys(&l,"camera dpc low\r") == CAM_DPC && l.value == DPC_LOW);
+    assert(keys(&l,"CAMERA DPC Medium\r") == CAM_DPC && l.value == DPC_MEDIUM);
+    assert(keys(&l,"camera dpc high\r") == CAM_DPC && l.value == DPC_HIGH);
+    assert(keys(&l,"camera dpc auto\r") == CAM_DPC && l.value == DPC_AUTO);
+    assert(keys(&l,"camera dpc low extra\r") == UNKNOWN && keys(&l,"camera dpc\r") == UNKNOWN);
+    assert(!strcmp(dpcName(DPC_AUTO+1),"unknown"));
     assert(keys(&l,"camera dpc fast\r") == UNKNOWN && keys(&l,"camera dpc 1\r") == UNKNOWN);
     assert(keys(&l,"camera noise auto\r") == CAM_NOISE && l.value == NOISE_AUTO);
     assert(keys(&l,"camera noise off\r") == CAM_NOISE && l.value == NOISE_OFF);

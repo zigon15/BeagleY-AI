@@ -2,6 +2,17 @@
 #include "camera_controls.h"
 #include "noise_profile.h"
 
+/* Higher analog gain makes ordinary noise more likely to trigger DPC.
+ * Reduce sensitivity at 2x and 8x; allow 1/8x hysteresis on falling gain. */
+static inline unsigned selectDpc(const CameraSettings *s, unsigned previous)
+{
+    if (s->dpc != DPC_AUTO) return s->dpc;
+    if (s->gain >= 8U*GAIN_ONE - (previous == DPC_LOW ? GAIN_ONE/8 : 0)) return DPC_LOW;
+    if (s->gain >= 2U*GAIN_ONE - (previous == DPC_LOW || previous == DPC_MEDIUM ? GAIN_ONE/8 : 0))
+        return DPC_MEDIUM;
+    return DPC_HIGH;
+}
+
 /* Keep the VPAC path enabled at low gain in auto mode. Only the threshold
  * scales change at 2x, 4x and 8x; use 1/8x hysteresis on falling gain. */
 static inline unsigned selectNoise(const CameraSettings *s, unsigned previous)

@@ -3,6 +3,14 @@
 #include "camera_controls.h"
 #include "vision.h"
 
+const char *dpcName(unsigned mode)
+{
+    static const char *const names[] = {
+        [DPC_OFF]="off", [DPC_HIGH]="high", [DPC_MEDIUM]="medium", [DPC_LOW]="low", [DPC_AUTO]="auto"
+    };
+    return mode < sizeof(names)/sizeof(*names) ? names[mode] : "unknown";
+}
+
 static bool number(const char **p, unsigned min, unsigned max, unsigned *out)
 {
     const char *s = *p;
@@ -45,9 +53,20 @@ static enum Input setting(CommandLine *line, const char *s)
         else return UNKNOWN;
         return CAM_NOISE;
     }
-    if (!strncmp(s,"auto ",5) || !strncmp(s,"ccm ",4) || !strncmp(s,"dpc ",4)) {
+    if (!strncmp(s,"dpc ",4)) {
+        s += 4;
+        if (!strcmp(s,"on")) s = "high";
+        for (unsigned mode = DPC_OFF; mode <= DPC_AUTO; ++mode) {
+            if (!strcmp(s,dpcName(mode))) {
+                line->value = mode;
+                return CAM_DPC;
+            }
+        }
+        return UNKNOWN;
+    }
+    if (!strncmp(s,"auto ",5) || !strncmp(s,"ccm ",4)) {
         bool all = s[0] == 'a';
-        enum Input cmd = all ? CAM_AUTO : s[0] == 'd' ? CAM_DPC : CAM_CCM;
+        enum Input cmd = all ? CAM_AUTO : CAM_CCM;
         s += all ? 5 : 4;
         if (!strcmp(s,"on")) line->value = 1;
         else if (strcmp(s,"off")) return UNKNOWN;

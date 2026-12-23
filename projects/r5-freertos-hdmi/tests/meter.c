@@ -148,10 +148,30 @@ static void whiteTest(void)
 static void filters(void)
 {
     CameraSettings s = cameraDefaults(false);
-    assert(!s.dpc && s.noise == NOISE_OFF && s.fast);
-    assert(cameraSetting(&s,SET_DPC,1) && s.dpc && s.noise == NOISE_OFF);
-    assert(cameraSetting(&s,SET_NOISE,NOISE_AUTO) && s.dpc);
-    assert(cameraSetting(&s,SET_DPC,0) && !s.dpc && s.noise == NOISE_AUTO);
+    assert(s.dpc == DPC_AUTO && selectDpc(&s,DPC_OFF) == DPC_HIGH && s.noise == NOISE_OFF && s.fast);
+    for (unsigned mode = DPC_OFF; mode <= DPC_LOW; ++mode) {
+        assert(cameraSetting(&s,SET_DPC,mode) && s.noise == NOISE_OFF);
+        s.gain = GAIN_MAX*GAIN_ONE;
+        assert(selectDpc(&s,DPC_MEDIUM) == mode);
+    }
+    assert(cameraSetting(&s,SET_DPC,DPC_AUTO));
+    assert(!cameraSetting(&s,SET_DPC,DPC_AUTO+1) && s.dpc == DPC_AUTO);
+    assert(!cameraSetting(&s,SET_DPC,256) && s.dpc == DPC_AUTO);
+    assert(cameraSetting(&s,SET_NOISE,NOISE_AUTO) && s.dpc == DPC_AUTO);
+    assert(selectDpc(&s,DPC_OFF) == DPC_LOW);
+    for (unsigned gain = 2; gain <= 8; gain *= 4) {
+        unsigned before = gain == 2 ? DPC_HIGH : DPC_MEDIUM;
+        unsigned after = gain == 2 ? DPC_MEDIUM : DPC_LOW;
+        s.gain = gain*GAIN_ONE;
+        assert(selectDpc(&s,before) == after);
+        --s.gain;
+        assert(selectDpc(&s,before) == before && selectDpc(&s,after) == after);
+        s.gain = gain*GAIN_ONE-GAIN_ONE/8;
+        assert(selectDpc(&s,after) == after);
+        --s.gain;
+        assert(selectDpc(&s,after) == before);
+    }
+    assert(cameraSetting(&s,SET_DPC,DPC_OFF) && !s.dpc && s.noise == NOISE_AUTO);
     assert(cameraSetting(&s,SET_NOISE,NOISE_HIGH) && selectNoise(&s,0) == NOISE_HIGH);
     assert(!cameraSetting(&s,SET_NOISE,NOISE_AUTO+1));
     assert(cameraSetting(&s,SET_NOISE,NOISE_AUTO));

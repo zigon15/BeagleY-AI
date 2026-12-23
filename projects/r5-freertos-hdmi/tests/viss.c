@@ -11,7 +11,9 @@ static uint32_t registers[0x30000/4];
 #include "isp.c"
 
 static unsigned creates, closes, callbacks, formats, rawWrites, noiseWrites;
-static bool failH3a, failCallback, failClose;
+static unsigned dpcWrites;
+static Rfe_DpcOtfConfig lastDpc;
+static bool failH3a, failCallback, failClose, failDpc;
 static uint32_t rawGains[4], noiseGains[4];
 
 int32_t UdmaInitPrms_init(uint32_t id, Udma_InitPrms *p)
@@ -89,6 +91,10 @@ int32_t Fvid2_control(Fvid2_Handle h, uint32_t cmd, void *arg, void *status)
             ++rawWrites;
         } else if (c->module == RFE_MODULE_DPC_OTF) {
             assert(c->dpcOtfCfg->enable == params.enableDpc);
+            assert(c->dpcOtfCfg->enable <= 1 && c->dpcOtfCfg->cfa_mode == params.cfa_mode);
+            if (failDpc) return FVID2_EFAIL;
+            lastDpc = *c->dpcOtfCfg;
+            ++dpcWrites;
             CSL_rawfe_cfgRegs *regs = (void *)&registers[CSL_VPAC_VISS_RAWFE_CFG_REGS_BASE/4];
             regs->OTFDPC_EN = c->dpcOtfCfg->enable;
         }
@@ -109,19 +115,51 @@ static void checkGains(const uint32_t *g, unsigned red, unsigned green, unsigned
     assert(g[0] == red && g[1] == green && g[2] == green && g[3] == blue);
 }
 
+static void checkCurve(unsigned level, unsigned scale)
+{
+    static const unsigned x[] = {0,512,1024,2048,4096,8192,16384,32768};
+    assert(mailbox.camera.dpcActive == level && lastDpc.enable == 1);
+    assert(lastDpc.cfa_mode == RFE_CFA_CFG_MODE_2_LEGACY && !lastDpc.cfa_phase && !lastDpc.lut_map);
+    for (unsigned i = 0; i < 8; ++i) {
+        assert(lastDpc.thrx[i] == x[i] && lastDpc.lut2_thrx[i] == x[i]);
+        assert(lastDpc.threshold[i] == dpcThreshold[i]*scale);
+        assert(lastDpc.slope[i] == dpcSlope[i]*scale);
+        assert(lastDpc.lut2_threshold[i] == 65535 && !lastDpc.lut2_slope[i]);
+    }
+}
+
 static void transitions(void)
 {
     CameraReport *r = &mailbox.camera;
     CameraSettings s = cameraDefaults(false);
-    s.dpc = true;
+    assert(s.dpc == DPC_AUTO);
     s.red = 886;
     s.blue = 788;
     assert(!ispOpen(r,&s) && creates == 1 && r->dpcActive);
     checkGains(rawGains,886,512,788);
     assert(!noiseWrites);
+    checkCurve(DPC_HIGH,1);
+    r->dpcCount = UINT16_MAX;
+    s.dpc = DPC_MEDIUM;
+    assert(!ispAdjust(&s) && dpcWrites == 2 && r->dpcCount == DPC_COUNT_PENDING);
+    checkCurve(DPC_MEDIUM,4);
+    s.dpc = DPC_LOW;
+    assert(!ispAdjust(&s) && dpcWrites == 3);
+    checkCurve(DPC_LOW,16);
+    s.dpc = DPC_AUTO;
+    assert(!ispAdjust(&s) && dpcWrites == 4);
+    checkCurve(DPC_HIGH,1);
+    s.gain = 2*GAIN_ONE;
+    assert(!ispAdjust(&s) && dpcWrites == 5);
+    checkCurve(DPC_MEDIUM,4);
+    r->dpcCount = 42;
+    --s.gain;
+    assert(!ispAdjust(&s) && dpcWrites == 5 && r->dpcCount == 42);
+    assert(creates == 1 && formats == 1 && rawWrites == 1 && !noiseWrites);
 
     s.noise = NOISE_LOW;
     assert(!ispAdjust(&s) && creates == 2 && r->dpcActive && r->noiseLevel == NOISE_LOW);
+    checkCurve(DPC_MEDIUM,4);
     checkGains(rawGains,512,512,512);
     checkGains(noiseGains,886,512,788);
     s.red = 812;
@@ -131,10 +169,12 @@ static void transitions(void)
     s.noise = NOISE_AUTO;
     s.gain = 10*GAIN_ONE;
     assert(!ispAdjust(&s) && r->noiseLevel == NOISE_HIGH);
+    checkCurve(DPC_LOW,16);
     assert(!ispAdjust(&s) && creates == 2 && formats == 2 && noiseWrites == 3);
 
-    s.dpc = false;
+    s.dpc = DPC_OFF;
     assert(!ispAdjust(&s) && creates == 3 && !r->dpcActive && noiseWrites == 4);
+    assert(!lastDpc.enable && !r->dpcCount);
     s.noise = NOISE_OFF;
     assert(!ispAdjust(&s) && creates == 4 && !r->noiseLevel && noiseWrites == 4);
     checkGains(rawGains,812,480,788);
@@ -152,13 +192,23 @@ static void transitions(void)
     s.noise = NOISE_OFF;
     assert(!ispAdjust(&s) && !useH3a && creates == 7);
     assert(!ispOpen(r,&s) && useH3a && creates == 8 && callbacks == creates);
-    s.dpc = true;
+    s.dpc = DPC_HIGH;
     failCallback = true;
     assert(ispAdjust(&s) == FVID2_EFAIL && r->stage == VISS_CALLBACK && !configured);
     failCallback = false;
     assert(!ispOpen(r,&s) && creates == 10 && r->dpcActive && useH3a);
+    s.dpc = DPC_LOW;
+    assert(!ispOpen(r,&s) && creates == 10);
+    checkCurve(DPC_LOW,16);
+    failDpc = true;
+    s.dpc = DPC_MEDIUM;
+    assert(ispAdjust(&s) == FVID2_EFAIL && r->stage == 23 && creates == 10);
+    checkCurve(DPC_LOW,16);
+    failDpc = false;
+    assert(!ispAdjust(&s) && creates == 10);
+    checkCurve(DPC_MEDIUM,4);
     failClose = true;
-    s.dpc = false;
+    s.dpc = DPC_OFF;
     assert(ispAdjust(&s) == FVID2_EFAIL && r->stage == VISS_CLOSE);
     assert(!handle && !configured && creates == closes);
 }
@@ -170,24 +220,23 @@ int main(void)
     Vhwa_M2mVissParams p = {0};
     Vhwa_m2mVissParamsInit(&p);
     const unsigned bypass = p.cfa_mode;
-    Rfe_DpcOtfConfig dpc;
     CameraSettings s = cameraDefaults(false);
-    vissPath(&p,&dpc,&s);
-    assert(!p.enableDpc && !dpc.enable && !p.enableNsf4 && p.cfa_mode == bypass);
-    assert(cameraSetting(&s,SET_DPC,1));
-    vissPath(&p,&dpc,&s);
-    assert(p.enableDpc && !p.enableNsf4 && dpc.enable);
-    assert(p.cfa_mode == RFE_CFA_CFG_MODE_2_LEGACY && p.cfa_mode == dpc.cfa_mode);
-    assert(dpc.cfa_phase == 0 && dpc.threshold[0] == 25 && dpc.thrx[7] == 32768);
+    vissPath(&p,&s);
+    assert(p.enableDpc == 1 && !p.enableNsf4 && p.cfa_mode == RFE_CFA_CFG_MODE_2_LEGACY);
+    for (unsigned mode = DPC_HIGH; mode <= DPC_AUTO; ++mode) {
+        assert(cameraSetting(&s,SET_DPC,mode));
+        vissPath(&p,&s);
+        assert(p.enableDpc == 1 && !p.enableNsf4 && p.cfa_mode == RFE_CFA_CFG_MODE_2_LEGACY);
+    }
     assert(cameraSetting(&s,SET_NOISE,NOISE_AUTO));
-    vissPath(&p,&dpc,&s);
-    assert(p.enableNsf4 && dpc.enable && p.cfa_mode == dpc.cfa_mode);
-    assert(cameraSetting(&s,SET_DPC,0));
-    vissPath(&p,&dpc,&s);
-    assert(!p.enableDpc && !dpc.enable && p.cfa_mode == bypass && p.enableNsf4);
+    vissPath(&p,&s);
+    assert(p.enableNsf4 && p.enableDpc && p.cfa_mode == RFE_CFA_CFG_MODE_2_LEGACY);
+    assert(cameraSetting(&s,SET_DPC,DPC_OFF));
+    vissPath(&p,&s);
+    assert(!p.enableDpc && p.cfa_mode == bypass && p.enableNsf4);
     s = cameraDefaults(true);
-    vissPath(&p,&dpc,&s);
-    assert(!p.enableNsf4 && !p.enableDpc && !dpc.enable && p.cfa_mode == bypass);
+    vissPath(&p,&s);
+    assert(!p.enableNsf4 && !p.enableDpc && p.cfa_mode == bypass);
     transitions();
-    puts("@INFO VISS Bayer timing, handle replacement, metering fallback and WB routing passed\r");
+    puts("@INFO VISS Bayer timing, live DPC curves, handle replacement, metering fallback and WB routing passed\r");
 }

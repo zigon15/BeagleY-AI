@@ -158,6 +158,9 @@ static void cameraStatus(void)
     CameraReading m = c->reading;
     unsigned fit = c->fitPhase;
     unsigned gain100 = (cfg.gain*100+GAIN_ONE/2)/GAIN_ONE;
+    unsigned detections = c->dpcCount;
+    char count[12] = "pending";
+    if (detections != DPC_COUNT_PENDING) snprintf(count,sizeof(count),"%u",detections);
     char diagnostic[416] = "";
     if (c->failure.stage) {
         barrier();
@@ -174,7 +177,8 @@ static void cameraStatus(void)
                "-{I} WB %s RGB %u/%u/%u%%, CCM %s, saturation %u%%, contrast %u%%, gamma %u%%\r\n"
                "-{I} Meter %s (selected %s), %u samples, Y %u, clipped %u.%u%%, WB sites %u/512, %u us, fallbacks/errors %u\r\n"
                "-{I} Auto response %s, %s, last acquisition %u ms (%u frames)\r\n"
-               "-{I} DPC %s (selected %s), last frame detections %u; NSF4 %s (selected %s)\r\n"
+               "-{I} DPC %s (selected %s), last frame detections %s; NSF4 %s (selected %s)\r\n"
+               "%s"
                "-{%c} Stage %u (%s), status %d\r\n"
                "%s"
                "-{I} Captured %u at %u.%u fps, skipped before ISP %u, errors %u\r\n"
@@ -190,8 +194,9 @@ static void cameraStatus(void)
                !c->samples ? "idle" : m.h3a ? "H3A" : "RAW",cfg.h3a ? "H3A" : "RAW",
                c->samples,m.luma,m.clipped/10,m.clipped%10,m.neutral,m.usec,c->meterErrors,
                cfg.fast ? "fast" : "normal",fit < sizeof(phase)/sizeof(*phase) ? phase[fit] : "unknown",
-               c->fitMs,c->fitFrames,c->dpcActive ? "on" : "off",cfg.dpc ? "on" : "off",
-               c->dpcCount,noiseName(c->noiseLevel),noiseName(cfg.noise),
+               c->fitMs,c->fitFrames,dpcName(c->dpcActive),dpcName(cfg.dpc),
+               count,noiseName(c->noiseLevel),noiseName(cfg.noise),
+               detections == UINT16_MAX ? "-{W} DPC detection counter at 16-bit limit (65535)\r\n" : "",
                c->code ? 'E' : 'I',i,i < sizeof(stage)/sizeof(*stage) ? stage[i] : "unknown",
                (int)c->code,diagnostic,c->captured,fps/10,fps%10,c->skipped,c->errors,
                c->drops,c->overflows,c->crc,c->ecc,c->ispErrors,c->shown,c->ispUs,c->latencyUs);
@@ -296,7 +301,7 @@ static void cameraCommand(enum Input cmd, unsigned value)
                    "-{I} Skipped before ISP %u, errors %u, display underflows %u\r\n-COMPLETE\r\n\r\n",
                    n >= 120 ? 'I' : 'W',n,elapsed,rate/10,rate%10,c->shown-shown,
                    processed,processed ? (endTotal-total)/processed : 0,
-                   c->dpcActive ? "on" : "off",noiseName(c->noiseLevel),
+                   dpcName(c->dpcActive),noiseName(c->noiseLevel),
                    c->skipped-skipped,c->errors-errors,MAILBOX->display.underflows-under);
         return;
     }
@@ -704,7 +709,7 @@ static void execute(enum Input command, const CommandLine *line)
                    "-{I} camera dss  Read video registers and NV12 samples\r\n"
                    "-{I} camera auto on|off  Enable or freeze exposure, gain and WB\r\n"
                    "-{I} camera auto fast|normal  Enable all three with the selected response\r\n"
-                   "-{I} camera dpc on|off  Dynamic defect correction (default off)\r\n"
+                   "-{I} camera dpc off|low|medium|high|auto|on  Defect sensitivity (default auto, on = high)\r\n"
                    "-{I} camera noise auto|off|low|medium|high  VPAC noise filter (default off)\r\n"
                    "-{I} camera exposure auto|20..33250 (us), camera gain auto|1..10 (x)\r\n"
                    "-{I} camera wb auto|R G B  Gains in percent, 50..400 each\r\n"
