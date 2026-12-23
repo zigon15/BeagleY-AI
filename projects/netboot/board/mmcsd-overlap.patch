@@ -1,9 +1,10 @@
 --- mmcsd_v0.c
 +++ mmcsd_v0.c
-@@ -44,4 +44,5 @@
+@@ -44,4 +44,6 @@
  #include <string.h>
  #include <drivers/mmcsd.h>
 +#include "sd_high_speed.h"
++#include "pipeline.h"
  #include <kernel/dpl/SemaphoreP.h>
  #include <kernel/dpl/HwiP.h>
 @@ -239,3 +240,4 @@
@@ -38,13 +39,19 @@
 -        while(CSL_REG32_FEXT(&pReg->PRESENTSTATE, MMC_CTLCFG_PRESENTSTATE_SDIF_DAT0IN) != 1U);
 +        status = MMCSD_halPollDat0Line(handle, 100);
      }
-@@ -1835,5 +1839,7 @@
+@@ -1835,5 +1839,13 @@
 -            CacheP_wbInv(obj->dataBufIdx, (trans->blockSize * trans->blockCount), CacheP_TYPE_ALL);
 -
              if(obj->enableDma == TRUE)
              {
 +                if (trans->dir == MMCSD_CMD_XFER_TYPE_READ)
-+                    CacheP_wbInv(obj->dataBufIdx, trans->blockSize * trans->blockCount, CacheP_TYPE_ALLD);
++                {
++                    uint32_t bytes = trans->blockSize * trans->blockCount;
++                    if (stream_dma(obj->dataBufIdx, bytes))
++                        __asm__ volatile ("dsb sy" ::: "memory");
++                    else
++                        CacheP_wbInv(obj->dataBufIdx, bytes, CacheP_TYPE_ALLD);
++                }
 +                else
 +                    CacheP_wb(obj->dataBufIdx, trans->blockSize * trans->blockCount, CacheP_TYPE_ALLD);
                  /* Setup ADMA2 descriptor */

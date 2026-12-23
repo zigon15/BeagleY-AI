@@ -300,7 +300,7 @@ void dmaSubmit(unsigned index, uint32_t bytes)
     if (hw.source != hw.destination)
         CacheP_wb(hw.source, bytes, CacheP_TYPE_ALLD);
 #ifdef NETBOOT_RTOS
-    if (hw.destination != hashOutput())
+    if (hw.destination != hashOutput() && !stream_dma(hw.destination, bytes))
 #endif
         CacheP_wbInv(hw.destination, bytes, CacheP_TYPE_ALLD);
     receive[nextRx[bulk]] = (uintptr_t)&dma.rx;
@@ -358,7 +358,7 @@ bool dmaCollect(unsigned index, uint32_t bytes)
     REG(rx, 0x10) = 0xff;
     nextRx[bulk] = (nextRx[bulk] + 1) % COUNT;
 #ifdef NETBOOT_RTOS
-    if (hw.destination != hashOutput())
+    if (hw.destination != hashOutput() && !stream_dma(hw.destination, bytes))
 #endif
         CacheP_inv(hw.destination, bytes, CacheP_TYPE_ALLD);
     __asm__ volatile ("dsb sy" ::: "memory");

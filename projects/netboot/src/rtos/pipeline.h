@@ -3,7 +3,8 @@
 #include <stdbool.h>
 
 enum { PIPE_BYTES = 64 * 1024, POOL_BYTES = 16 << 20, INPUTS = POOL_BYTES / 8192,
-       MAX_LEAD = 64, MAX_TASKS = 10, MAX_WRITE = 1 << 20 };
+       MAX_LEAD = 64, MAX_TASKS = 10, MAX_WRITE = 1 << 20, READBACK_BYTES = 4 << 20,
+       STREAM_BYTES = 4 << 20, STREAM_CHUNK = 3584 << 10 };
 extern unsigned inflight, writeKiB, sampleMiB;
 extern bool ddrReady;
 bool memoryOpen(void);
@@ -11,8 +12,11 @@ void memoryReport(void);
 void memoryBench(void);
 bool pipeline_dma(const void *data, uint32_t bytes);
 uint8_t *readbackBuffer(unsigned index);
+uint8_t *streamBuffer(unsigned index);
+bool stream_dma(const void *data, uint32_t bytes);
 uint8_t *hashOutput(void);
 bool shaBench(void);
+bool sd_verify_benchmark(void);
 enum { RX_EVENT, SHA_EVENT, SD_EVENT, SOURCES };
 typedef struct {
     uint8_t *dest;

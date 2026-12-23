@@ -3,6 +3,7 @@
 #include <string.h>
 #include <mbedtls/sha256.h>
 #include "ethernet.h"
+#include "rx-copy.h"
 #include "update.h"
 #include "accelerator.h"
 #ifdef NETBOOT_RTOS
@@ -145,7 +146,7 @@ static bool arp(uint32_t ip, const uint8_t *dest, bool reply)
 }
 
 /* Consume auxiliary traffic while waiting for the requested UDP service. */
-static unsigned parse_frame(bool dhcp, unsigned n)
+static unsigned parse_frame(bool dhcp, unsigned n, bool udpVerified)
 {
     if (n < DATA || (memcmp(rx, mac, 6) && memcmp(rx, broadcast, 6)))
         return 0;
@@ -174,8 +175,15 @@ static unsigned parse_frame(bool dhcp, unsigned n)
         ethernet_send(tx, UDP + len);
         return 0;
     }
-    if (h[9] != 17 || get16(u + 4) != len || (get16(u + 6) && udp_checksum(rx, len)) ||
-        get16(u) != (dhcp ? 67 : SERVER_PORT) || get16(u + 2) != (dhcp ? 68 : CLIENT) ||
+    if (h[9] != 17 || get16(u + 4) != len)
+        return 0;
+    if (get16(u + 6)) {
+        bool check = !udpVerified;
+        if (check && udp_checksum(rx, len)) {
+            return 0;
+        }
+    }
+    if (get16(u) != (dhcp ? 67 : SERVER_PORT) || get16(u + 2) != (dhcp ? 68 : CLIENT) ||
         (!dhcp && get32(h + 12) != SERVER_IP))
         return 0;
     return len - 8;
@@ -183,7 +191,9 @@ static unsigned parse_frame(bool dhcp, unsigned n)
 
 static unsigned receive(bool dhcp)
 {
-    return parse_frame(dhcp, ethernet_receive(&rx));
+    bool udpVerified;
+    unsigned n = ethernet_receive(&rx, &udpVerified);
+    return parse_frame(dhcp, n, udpVerified);
 }
 
 /* A Linux readback can outlast the host's ARP probes. Keep answering
@@ -352,27 +362,6 @@ _Static_assert(sizeof(Header) == 56 && TRANSFER_CAPACITY == 128 * BLOCK &&
                (RX_PAD + DATA + sizeof(Header)) % 8 == 0,
                "UDP range format");
 
-/* All negotiated strides and the padded payload start are 8-byte aligned.
- * Keep the bulk loop inline: the size-optimized TI runtime copies one byte
- * per iteration even for __aeabi_memcpy8. Only a final tail can be short. */
-static void copy_payload(uint8_t *restrict dest, const uint8_t *restrict src, unsigned n)
-{
-    dest = __builtin_assume_aligned(dest, 8);
-    src = __builtin_assume_aligned(src, 8);
-    while (n >= 32) {
-#ifdef __clang__
-        __builtin_memcpy_inline(dest, src, 32);
-#else
-        __builtin_memcpy(dest, src, 32);
-#endif
-        src += 32;
-        dest += 32;
-        n -= 32;
-    }
-    if (n)
-        memcpy(dest, src, n);
-}
-
 static bool request(unsigned op, uint64_t offset, unsigned mask)
 {
     Header h = {.magic = "BYQ4", .session = session, .op = op, .offset = offset, .mask = mask};
@@ -405,7 +394,8 @@ static bool authenticated(const uint8_t *body, unsigned bytes)
 static unsigned reply(unsigned op, Header *h)
 {
     uint32_t t = stamp();
-    unsigned n = ethernet_receive(&rx);
+    bool udpVerified;
+    unsigned n = ethernet_receive(&rx, &udpVerified);
     if (!n) {
         if (perf.mhz) {
             charge(&perf.idle, t);
@@ -413,7 +403,7 @@ static unsigned reply(unsigned op, Header *h)
         }
         return 0;
     }
-    unsigned len = parse_frame(false, n);
+    unsigned len = parse_frame(false, n, udpVerified);
     charge(&perf.udp, t);
     if (len < sizeof(*h))
         return 0;
@@ -564,7 +554,7 @@ static void poll_packet(Window *w, Window **active, unsigned count)
         return;
     }
     uint32_t t = stamp();
-    copy_payload(w->dest + pos, data, size);
+    copy_payload(w->dest + pos, data, size, 2U);
     charge(&perf.copy, t);
     ++perf.packets;
     w->need[index / 32] &= ~bit;

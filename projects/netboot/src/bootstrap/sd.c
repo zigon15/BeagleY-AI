@@ -59,8 +59,14 @@ static bool transfer(bool write, uint32_t lba, uint8_t *data, uint32_t blocks, b
     card->object->enableDma = dma;
     int32_t result = write ? MMCSD_write(card, data, lba, blocks) : MMCSD_read(card, data, lba, blocks);
     card->object->enableDma = false;
-    if (dma && !write)
-        CacheP_inv(data, blocks * SECTOR, CacheP_TYPE_ALLD);
+    if (dma && !write) {
+#ifdef NETBOOT_RTOS
+        if (stream_dma(data, blocks * SECTOR))
+            __asm__ volatile ("dsb sy" ::: "memory");
+        else
+#endif
+            CacheP_inv(data, blocks * SECTOR, CacheP_TYPE_ALLD);
+    }
     return result == SystemP_SUCCESS;
 }
 
@@ -70,8 +76,11 @@ static bool card_io(bool write, uint32_t lba, uint8_t *data, uint32_t blocks)
     bool dma = adma && blocks > 1 && blocks <= TRANSFER_CAPACITY / SECTOR &&
                (data == transfer_buffer(0) || data == transfer_buffer(1));
 #ifdef NETBOOT_RTOS
-    if (adma && blocks > 1 && blocks <= MAX_WRITE / SECTOR && pipeline_dma(data, blocks * SECTOR))
-        dma = true;
+    if (adma && blocks > 1 && blocks <= STREAM_BYTES / SECTOR) {
+        uint32_t bytes = blocks * SECTOR;
+        if (pipeline_dma(data, bytes) || (!write && stream_dma(data, bytes)))
+            dma = true;
+    }
 #endif
     bool ok = transfer(write, lba, data, blocks, dma);
     if (!ok && (dma || mhz > 25))
@@ -147,6 +156,9 @@ static bool probe_dma(void)
     if (ddrReady) {
         for (unsigned i = 0; i < 2; ++i) {
             uint8_t *dest = readbackBuffer(i);
+            if (Soc_getPhyAddr((uintptr_t)dest) != (uintptr_t)dest || !compare_read(dest, a, true))
+                return false;
+            dest = streamBuffer(i);
             if (Soc_getPhyAddr((uintptr_t)dest) != (uintptr_t)dest || !compare_read(dest, a, true))
                 return false;
         }

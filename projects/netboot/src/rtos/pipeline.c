@@ -2,6 +2,7 @@
  * marker follows all in-flight work through the two FIFO queues. Only
  * after the SD task consumes it may the manager verify, retry or close. */
 #include <string.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #ifdef HOST_PIPELINE
 #include "sim.h"
@@ -17,12 +18,14 @@
 
 /* Never initialize this section before the memory test. Queue controls
  * stay in SRAM so recovery and idle tasks can run even without DDR. */
-static struct {
-    uint8_t data[POOL_BYTES], readback[2][2 << 20];
+static struct PayloadPool {
+    uint8_t data[POOL_BYTES];
+    uint8_t stream[2][STREAM_BYTES];
     Window buffers[INPUTS];
     Window *entries[3][INPUTS], *batch[MAX_WRITE / 8192];
 } pool __attribute__((section(".ddrpool"), aligned(128)));
-_Static_assert(sizeof(pool) <= (22 << 20), "DDR benchmark overlap");
+_Static_assert(sizeof(pool) <= (31 << 20), "DDR pool must end before Ethernet descriptors");
+_Static_assert(offsetof(struct PayloadPool, stream) % (2 * STREAM_BYTES) == 0, "stream MPU alignment");
 /* The SHA copy is discarded. Keep it with the uncached descriptors so
  * no cache lines have to be cleaned or invalidated for its lifetime. */
 static uint8_t output[TRANSFER_CAPACITY] __attribute__((section(".netdma"), aligned(128)));
@@ -31,11 +34,24 @@ unsigned inflight = 12, writeKiB = 1008, sampleMiB = 64;
 bool pipeline_dma(const void *data, uint32_t bytes)
 {
     uintptr_t offset = (uintptr_t)data - (uintptr_t)pool.data;
-    return bytes && bytes <= MAX_WRITE && !(offset & 127) &&
-           (offset <= POOL_BYTES - bytes || data == pool.readback[0] || data == pool.readback[1]);
+    return bytes && bytes <= MAX_WRITE && !(offset & 127) && offset <= POOL_BYTES - bytes;
 }
 
-uint8_t *readbackBuffer(unsigned index) { return pool.readback[index]; }
+/* MMC1 writes one buffer while SA3UL hashes the other in place. Only
+ * these two buffers have the noncacheable MPU mapping used by both drivers. */
+uint8_t *streamBuffer(unsigned index) { return pool.stream[index]; }
+
+bool stream_dma(const void *data, uint32_t bytes)
+{
+    return bytes && bytes <= STREAM_BYTES && (data == pool.stream[0] || data == pool.stream[1]);
+}
+
+/* The manager owns the payload ring before a job and after its stop marker
+ * drains through the SD task. The network descriptors live separately.
+ * Keep room for the final sector even at the 22-bit packet limit. */
+_Static_assert(2 * READBACK_BYTES <= POOL_BYTES && READBACK_BYTES == SA3UL_PACKET_MAX + 1,
+               "two sector-aligned SHA buffers must fit the idle payload ring");
+uint8_t *readbackBuffer(unsigned index) { return pool.data + index * READBACK_BYTES; }
 uint8_t *hashOutput(void) { return output; }
 
 typedef struct {

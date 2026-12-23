@@ -189,6 +189,7 @@ static void run(const char *s)
     }
     else if (!ddrReady && strcmp(s,"recover") && strcmp(s,"boot"))
         rtosPrintf("@WARN DDR unavailable; local boot and recovery only\r\n");
+    else if (!strcmp(s,"benchverify")) sd_verify_benchmark();
     else if (!strcmp(s,"bench")) {
         if (!network_benchmark()) rtosPrintf("@ERROR RX benchmark failed\r\n");
         report();

@@ -364,14 +364,48 @@ static void finish_hash(void)
 typedef enum { READBACK_FAILED, READBACK_OK, RETRY_SOFTWARE } Readback;
 
 static Readback hardware_readback(unsigned slot, const Artifact *a, uint32_t start,
-                                  TransferProgress *progress)
+                                  TransferProgress *progress, uint8_t digest[32])
 {
-    uint8_t digest[32];
+#ifdef NETBOOT_RTOS
+    /* A file that fits in DDR needs no fragment context. Read sector
+     * padding into the buffer, but hash exactly the manifest byte count. */
+    if (readback_whole(a->size)) {
+        uint8_t *data = readbackBuffer(0);
+        uint32_t bytes = (uint32_t)a->size;
+        for (uint32_t pos = 0; pos < bytes; pos += MAX_WRITE) {
+            uint32_t count = bytes - pos > MAX_WRITE ? MAX_WRITE : bytes - pos;
+            uint64_t t = microseconds();
+            bool read = card_read(start + pos / SECTOR, data + pos, (count + SECTOR - 1) / SECTOR);
+            perf.read += microseconds() - t;
+            if (!read || (!slot && !pos && (data[0] != 0x30 || data[1] != 0x82)))
+                return READBACK_FAILED;
+            perf.read_bytes += count;
+            network_service();
+        }
+        return readback_digest(bytes, digest) ? READBACK_OK : RETRY_SOFTWARE;
+    }
+#endif
     unsigned index = 0;
-    for (uint64_t offset = 0; offset < a->size; offset += TRANSFER_CAPACITY) {
+    for (uint64_t offset = 0; offset < a->size; ) {
         uint64_t left = a->size - offset;
+#ifdef NETBOOT_RTOS
+        /* Amortize CMD18/STOP over 3.5 MiB. Near EOF shrink by a third
+         * per read so the last hash adds only a short wait. Keep all
+         * non-final reads sector aligned and the last above 255 bytes. */
+        uint32_t count = STREAM_CHUNK;
+        if (left <= 512 * 1024)
+            count = (uint32_t)left;
+        else if (left < 3 * STREAM_CHUNK)
+            count = (uint32_t)left / (3 * SECTOR) * SECTOR;
+        uint8_t *data = streamBuffer(index);
+#else
         uint32_t count = left > TRANSFER_CAPACITY ? TRANSFER_CAPACITY : (uint32_t)left;
+        /* Avoid the 240..255 byte RX routing gap without padding the
+         * message: leave one extra whole sector for the final packet. */
+        if (left >= TRANSFER_CAPACITY + 240 && left < TRANSFER_CAPACITY + 256)
+            count -= SECTOR;
         uint8_t *data = transfer_buffer(index);
+#endif
         uint64_t t = microseconds();
         bool read = card_read(start + (uint32_t)(offset / SECTOR), data, (count + SECTOR - 1) / SECTOR);
         perf.read += microseconds() - t;
@@ -387,16 +421,10 @@ static Readback hardware_readback(unsigned slot, const Artifact *a, uint32_t sta
         if (offset)
             progress_advance(progress, offset);
         network_service();
+        offset += count;
         index ^= 1;
     }
-    if (!readback_collect(digest))
-        return RETRY_SOFTWARE;
-    /* A completed mismatching digest is a verification failure. */
-    if (memcmp(a->sha, digest, sizeof(digest)))
-        return READBACK_FAILED;
-    ++perf.hw_files;
-    perf.hw_verified += a->size;
-    return READBACK_OK;
+    return readback_collect(digest) ? READBACK_OK : RETRY_SOFTWARE;
 }
 
 /* Hash the previous buffer while ADMA reads the next one. With PIO the
@@ -408,11 +436,17 @@ static bool verified(unsigned slot, const Artifact *a, uint32_t start, TransferP
     if (progress)
         progress_verifying(progress, hardware);
     uint64_t began = microseconds();
+    uint8_t digest[32];
     /* Cached boot, local recovery and retained slots stay independent of
      * accelerator configuration and the network session. */
     if (hardware) {
-        Readback result = hardware_readback(slot, a, start, progress);
+        Readback result = hardware_readback(slot, a, start, progress, digest);
+        /* A completed mismatching digest is a verification failure. */
+        if (result == READBACK_OK && memcmp(a->sha, digest, sizeof(digest)))
+            result = READBACK_FAILED;
         if (result == READBACK_OK) {
+            ++perf.hw_files;
+            perf.hw_verified += a->size;
             perf.verify += microseconds() - began;
             perf.verified += a->size;
             progress_advance(progress, a->size);
@@ -453,7 +487,6 @@ static bool verified(unsigned slot, const Artifact *a, uint32_t start, TransferP
         index ^= 1;
     }
     finish_hash();
-    uint8_t digest[32];
     mbedtls_sha256_finish_ret(&hash, digest);
     perf.verify += microseconds() - began;
     perf.verified += a->size;
@@ -461,6 +494,53 @@ static bool verified(unsigned slot, const Artifact *a, uint32_t start, TransferP
         progress_advance(progress, a->size);
     return !memcmp(a->sha, digest, sizeof(digest));
 }
+
+#ifdef NETBOOT_RTOS
+/* Compare two reads of the same P2 sectors, independent of which project
+ * is installed. The reference pass does not use the streaming buffers. */
+bool sd_verify_benchmark(void)
+{
+    uint64_t size = (uint64_t)sampleMiB << 20;
+    uint32_t start = ROOT_LBA;
+    if (hw.quarantined || !size || card_blocks <= start ||
+        size > (uint64_t)(card_blocks-start) * SECTOR) {
+        report_log('E', "Cannot read this sample from P2");
+        return false;
+    }
+    report_begin("Read-only SD verification");
+    bool ok = accelerator_open();
+    if (ok) report_log('I', "First %u MiB of P2; computing mbedTLS reference", sampleMiB);
+    report_end();
+
+    Artifact file = {.size = size};
+    TransferProgress progress = {.size = size};
+    mbedtls_sha256_context ref;
+    mbedtls_sha256_init(&ref);
+    ok = ok && !mbedtls_sha256_starts_ret(&ref, 0);
+    for (uint64_t pos = 0; ok && pos < size; pos += MAX_WRITE) {
+        uint8_t *data = readbackBuffer(0);
+        ok = card_read(start + (uint32_t)(pos / SECTOR), data, MAX_WRITE / SECTOR) &&
+             !mbedtls_sha256_update_ret(&ref, data, MAX_WRITE);
+    }
+    ok = ok && !mbedtls_sha256_finish_ret(&ref, file.sha);
+    mbedtls_sha256_free(&ref);
+    memset(&perf, 0, sizeof(perf));
+    if (ok) {
+        ok = verified(SLOTS - 1, &file, start, &progress);
+        progress_write(ok ? " OK\r\n" : " FAILED\r\n");
+    }
+    accelerator_close();
+    report_begin("SD read through SHA-256 comparison");
+    if (ok) {
+        report_rate(perf.hw_files ? "SA3UL" : "Software", size, perf.verify);
+        if (perf.fallbacks) report_log('W', "Retried in software");
+    } else {
+        report_log('E', "SD verification benchmark failed");
+    }
+    report_end();
+    return ok;
+}
+#endif
 
 static const char *transfer(unsigned slot, const Artifact *a, Fetch source,
                             TransferProgress *progress)

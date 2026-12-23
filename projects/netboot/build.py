@@ -29,10 +29,14 @@ Boot Manager: press a key within 3s or let the automatic network update start.
 Diagnostics: 1 authenticated RX, 2 SHA-256, 3 HMAC, 4 SD read sweep,
 5 last timings, 6 authenticated RX without cycle profiling, s retest SRAM,
 p PIO/ADMA2, h toggle 25 MHz/auto, m return.
-a toggles automatic SA3UL window hashing versus software for this boot.
-v tests in-place SHA-256 streams in RAM and enables accelerated network
-install readback below 4 GiB only on success. V also checks 4 GiB + 128 KiB
-before enabling larger files. After a pass use m then n without resetting.
+a toggles SA3UL versus software for this boot. Network updates automatically
+test one-packet hashing and streaming. Files from 8 KiB up to (but excluding)
+4 MiB use one DDR packet. Larger files stream through two uncached 4 MiB DDR buffers.
+At net>, benchverify compares two read-only passes over the beginning of P2.
+Use sample to select 8, 64, 256 or 1024 MiB. The mbedTLS reference runs first
+and is excluded from the reported verification rate.
+v manually retests streaming and limits it to files below 4 GiB for this boot.
+V also checks a 4 GiB + 128 KiB vector and enables larger files on success.
 Cached boots and local recovery always use software verification.
 w then y writes 16 MiB in 128 KiB calls, looping over the reserved 1 MiB
 at offset 7 MiB before P3. Only blank or known test data is accepted. Timing

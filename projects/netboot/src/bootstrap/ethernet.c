@@ -213,6 +213,7 @@ static void enqueue(Ring *ring, Packet *packet, const uint8_t *bytes, uint32_t l
     packet->info[2] = ring->id;
     packet->info[3] = 0;
     packet->next = 0;
+    if (ring == &rx) packet->ps[2] = 0; /* Never inherit a prior checksum verdict. */
     if (ring == &tx) {
         packet->info[2] |= 7U << 27;
         packet->info[3] = 1; /* directed port 1 */
@@ -425,8 +426,9 @@ bool ethernet_send(uint8_t frame[FRAME_SIZE], unsigned length)
     return reclaim();
 }
 
-unsigned ethernet_receive(const uint8_t **frame)
+unsigned ethernet_receive(const uint8_t **frame, bool *udpVerified)
 {
+    *udpVerified = false;
     /* No CPU stores to frames after dma_open. Hold the descriptor until the
      * parser, HMAC and payload copy are finished, including on bad packets. */
     if (borrowed) {
@@ -447,6 +449,7 @@ unsigned ethernet_receive(const uint8_t **frame)
     if (!length || length > FRAME_SIZE - RX_PAD || (p->info[1] >> 28))
         return 0;
     uint8_t *base = frames[p - dma.receive];
+    *udpVerified = cpswVerified(p->info[0], p->ps[2]);
     CacheP_inv(base, length + RX_PAD, CacheP_TYPE_ALLD);
     __asm__ volatile ("dsb sy" ::: "memory");
     *frame = base + RX_PAD;

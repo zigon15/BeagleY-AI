@@ -76,7 +76,7 @@ class DeploymentHarness(unittest.TestCase):
             "-DPRINTF_DISABLE_SUPPORT_FLOAT", "-DPRINTF_DISABLE_SUPPORT_EXPONENTIAL",
             sdk_source / "kernel/nortos/dpl/common/printf.c", SRC / "progress.c",
             '-DMBEDTLS_CONFIG_FILE="sha_config.h"', crypto / "library/sha256.c",
-            crypto / "library/platform_util.c", SRC / "update.c", SRC / "accelerator.c",
+            crypto / "library/platform_util.c", tests / "readback.c", SRC / "accelerator.c",
             ROOT / "src/sa3ul/sa3ul.c", tests / "netboot_sa3ul.c",
             *extra, "-o", lib, "-x", "c", "-",
         ], check=True, text=True, input=r"""
@@ -123,15 +123,26 @@ bool card_write(uint32_t l, const void *p, uint32_t n) {
     return card_write_allowed(l, n) && io(true,l,(void *)p,n);
 }
 unsigned (*wire)(void *, unsigned);
-unsigned ethernet_receive(const uint8_t **p) {
+uint32_t rx_status;
+unsigned ethernet_receive(const uint8_t **p, bool *udpVerified) {
     static uint8_t frame[FRAME_SIZE] __attribute__((aligned(128)));
     memset(frame, 0xa5, sizeof(frame)); /* returning a descriptor invalidates the last frame */
     *p = frame + RX_PAD;
-    return wire(frame + RX_PAD,0);
+    unsigned n = wire(frame + RX_PAD,0);
+    *udpVerified = n && cpswVerified(0x61000000U | n, rx_status);
+    return n;
 }
 bool ethernet_send(uint8_t p[FRAME_SIZE], unsigned n) { return wire(p,n); }
 bool ethernet_request(const uint8_t *p, unsigned n) { return wire((void *)p,n); }
 #include "network.c"
+bool rx_verified(uint32_t info, uint32_t status) {
+    return cpswVerified(info, status);
+}
+unsigned parse_dhcp(const uint8_t *data, unsigned n, uint32_t status) {
+    rx = data;
+    memcpy(mac, data, 6);
+    return parse_frame(true, n, cpswVerified(0x61000000U | n, status));
+}
 #ifndef NETBOOT_RTOS
 /* Exercise the production receiver on a specific chunk after DHCP and
  * manifest validation, without simulating millions of earlier packets. */
@@ -212,6 +223,9 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.assertTrue(self.lib.test_transfer_buffers())
         self.polls = ct.c_uint.in_dll(self.lib, "dma_polls")
         self.polls.value = 1
+        # Exercise the fast path with the FreeRTOS pipeline; keep the
+        # synchronous harness on the software checksum path.
+        ct.c_uint32.in_dll(self.lib, "rx_status").value = 0x10ffff if self.freertos else 0
 
     def disk(self, write, lba, ptr, blocks):
         start, stop = lba * 512, (lba + blocks) * 512
@@ -346,6 +360,35 @@ class ManagerDeploymentTests(DeploymentHarness):
         ct.c_uint.in_dll(self.lib, "simulation").value = 1
         self.desc, self.parts = deploy.snapshot("netboot-alt", self.options["netboot-alt"][1])
 
+    def test_cpsw_requires_complete_descriptor_and_unambiguous_udp_status(self):
+        verified = self.lib.rx_verified
+        verified.argtypes = (ct.c_uint32, ct.c_uint32)
+        verified.restype = ct.c_bool
+        info, status = 0x61000000 | 1442, 0x10ffff
+        self.assertTrue(verified(info, status))
+        for bit in range(22, 32):
+            self.assertFalse(verified(info ^ (1 << bit), status))
+        for bit in range(32):
+            self.assertFalse(verified(info, status ^ (1 << bit)))
+
+    def test_udp_fallback_and_header_checks(self):
+        parse = self.lib.parse_dhcp
+        parse.argtypes = (ct.c_char_p, ct.c_uint, ct.c_uint32)
+        payload = b"odd-length UDP body"
+        good = datagram(67, 68, payload)
+        bad = good[:-1] + bytes([good[-1] ^ 1])
+        # Simulate a successful completion followed by missing, partial,
+        # fragmented, TCP or error status on a recycled descriptor.
+        self.assertEqual(parse(good, len(good), 0x10ffff), len(payload))
+        for status in (0, 0x100000, 0x12ffff, 0x14ffff, 0x11ffff):
+            self.assertEqual(parse(bad, len(bad), status), 0)
+            self.assertEqual(parse(good, len(good), status), len(payload))
+        wrong_port = datagram(67, 69, payload)
+        bad_ip = good[:24] + bytes([good[24] ^ 1]) + good[25:]
+        self.assertEqual(parse(wrong_port, len(wrong_port), 0x10ffff), 0)
+        self.assertEqual(parse(bad_ip, len(bad_ip), 0x10ffff), 0)
+        self.assertEqual(parse(good, len(good) - 1, 0x10ffff), 0)
+
     def test_boot_and_diagnostic_menus_are_plain_and_vertical(self):
         self.lib.showBootMenu(b"demo", True)
         self.assertIn("BeagleY-AI Boot Manager\r\n\r\nInstalled: demo\r\n", self.console)
@@ -361,6 +404,7 @@ class ManagerDeploymentTests(DeploymentHarness):
                          list("123456aphswvVm"))
         self.lib.showCommands()
         self.assertIn("benchloop", self.console)
+        self.assertIn("benchverify", self.console)
         self.assertNotIn("@", self.console)
         self.assertNotIn("-{I}", self.console)
 
@@ -568,6 +612,195 @@ class ManagerDeploymentTests(DeploymentHarness):
         self.writes.clear()
         self.assertTrue(self.network())
         self.assertEqual(self.writes, [])
+
+    def test_accelerator_whole_file_boundaries(self):
+        self.force = True
+        for size in (8191, 8192, 131072 + 241, (1 << 20) + 513, 2 << 20, (2 << 20) + 1,
+                     (3 << 20) + 513, (4 << 20) - 1, 4 << 20, (4 << 20) + 1,
+                     (4 << 20) + 240, (4 << 20) + 255, (4 << 20) + 256):
+            with self.subTest(size=size):
+                self.uart.clear()
+                data = hashlib.shake_256(b"DDR").digest(size)
+                self.parts = (*self.parts[:-1], data)
+                self.desc = deploy.manifest("ddr", {"tiboot3.bin": self.parts[0], "rootfs.ext4": data})
+                self.assertTrue(self.network())
+                count = 2 if size >= 8192 else 1
+                self.assertIn(f", {count} SD files", self.console)
+                self.assertIn("0 software fallbacks", self.console)
+                self.assertEqual(self.cache(), self.desc)
+        self.assertGreater(ct.c_uint.in_dll(self.lib, "overlappedReads").value, 0)
+
+    def test_accelerator_sd_verify_benchmark(self):
+        self.lib.sd_verify_benchmark.restype = ct.c_bool
+        self.reads.clear()  # Discard the fixture's MBR and P3 layout checks.
+        self.sample.value = 1024
+        self.assertFalse(self.lib.sd_verify_benchmark())  # too big for the compact P2
+        self.assertFalse(self.reads)
+        self.sample.value = 64
+        self.assertTrue(self.lib.sd_verify_benchmark())
+        self.assertIn("SHA-256 HW", self.console)
+        self.assertIn("SD read through SHA-256 comparison", self.console)
+        start = LAYOUT["ROOT_LBA"]
+        blocks = (64 << 20) // 512
+        self.assertEqual(self.reads[:64], [(start + i * 2048, 2048) for i in range(64)])
+        streamed = self.reads[64:]
+        self.assertEqual(streamed[0], (start, 7168))
+        self.assertLessEqual(streamed[-1][1], 1024)
+        self.assertEqual(sum(n for _, n in streamed), blocks)
+        for lba, n in streamed:
+            self.assertEqual(lba, start)
+            self.assertTrue(0 < n <= 7168)
+            start += n
+        # Fail a streamed read while the previous hash is in flight. The
+        # reference pass uses 1 MiB strides and won't hit this sector.
+        self.read_fault = LAYOUT["ROOT_LBA"] + 7168
+        self.assertFalse(self.lib.sd_verify_benchmark())
+        self.assertTrue(self.lib.dmaIdle())
+        self.assertIn("SD verification benchmark failed", self.console)
+        self.assertFalse(self.writes)
+        self.assertFalse(self.requests)
+
+    def test_accelerator_uncached_buffer_bounds(self):
+        self.lib.streamBuffer.restype = ct.c_void_p
+        self.lib.readbackBuffer.restype = ct.c_void_p
+        self.lib.stream_dma.argtypes = (ct.c_void_p, ct.c_uint32)
+        self.lib.stream_dma.restype = ct.c_bool
+        a, b = (self.lib.streamBuffer(i) for i in range(2))
+        self.assertEqual(b - a, 4 << 20)
+        for base in (a, b):
+            self.assertTrue(self.lib.stream_dma(base, 3584 << 10))
+            self.assertFalse(self.lib.stream_dma(base, 0))
+            self.assertFalse(self.lib.stream_dma(base, (4 << 20) + 1))
+            self.assertFalse(self.lib.stream_dma(base + 512, 512))
+        for i in (0, 1):
+            self.assertFalse(self.lib.stream_dma(self.lib.readbackBuffer(i), 512))
+
+    def test_accelerator_64bit_selection(self):
+        self.lib.accelerator_open.restype = ct.c_bool
+        self.assertTrue(self.lib.accelerator_open())
+        self.addCleanup(self.lib.accelerator_close)
+        self.lib.readback_whole.argtypes = (ct.c_uint64,)
+        self.lib.readback_whole.restype = ct.c_bool
+        # Truncating the size at 32 bits would select a small single packet.
+        self.assertTrue(self.lib.readback_whole(8192))
+        self.assertFalse(self.lib.readback_whole((1 << 32) + 8192))
+        self.assertTrue(self.lib.accelerate_readback((1 << 32) + 8192))
+        self.assertTrue(self.lib.accelerate_readback(5376 << 20))
+        self.lib.accelerator_close()
+        # A failed self-test on reopen must invalidate an earlier success.
+        self.sa.value = 10
+        self.assertTrue(self.lib.accelerator_open())
+        self.assertFalse(self.lib.accelerate_readback(5376 << 20))
+
+    def test_accelerator_tx1_fragment_error_keeps_whole_files(self):
+        self.sa.value = 2
+        data = bytes(4 << 20)
+        self.parts = (*self.parts[:-1], data)
+        self.desc = deploy.manifest("test", {"tiboot3.bin": self.parts[0], "rootfs.ext4": data})
+        self.assertTrue(self.network())
+        self.assertIn("streaming self-test failed", self.console)
+        self.assertIn("SHA-256 CPU", self.console)
+        self.assertIn("SHA-256 HW", self.console)
+        self.assertIn(", 1 SD files", self.console)
+
+    def test_accelerator_stream_corruption_stops_install(self):
+        data = bytes((4 << 20) + 513)
+        self.parts = (*self.parts[:-1], data)
+        self.desc = deploy.manifest("test", {"tiboot3.bin": self.parts[0], "rootfs.ext4": data})
+        self.corrupt_lba = LAYOUT["ROOT_LBA"]
+        self.assertFalse(self.network())
+        self.assertIn("SHA-256 HW", self.console)
+        self.assertIn("SD readback SHA-256 failed", self.console)
+        self.assertNotIn("Restarting complete", self.console)
+        self.assertIsNone(self.cache())
+
+    def test_accelerator_stream_rejection_restarts_full_file(self):
+        # Pass the power-on checks, then reject the last packet of the
+        # real readback with both descriptors returned and the rings idle.
+        self.lib.accelerator_open.restype = ct.c_bool
+        self.assertTrue(self.lib.accelerator_open())
+        self.lib.accelerator_close()
+        self.sa.value = 3
+        data = hashlib.shake_256(b"retry").digest((4 << 20) + 1)
+        self.parts = (*self.parts[:-1], data)
+        self.desc = deploy.manifest("retry", {"tiboot3.bin": self.parts[0], "rootfs.ext4": data})
+        self.assertTrue(self.network())
+        self.assertIn("Restarting complete SD verification in software", self.console)
+        self.assertIn("1 software fallbacks", self.console)
+        # A short stream starts with a third of the file rounded down
+        # to sectors; the software retry starts with a full 1 MiB.
+        self.assertEqual([n for lba, n in self.reads if lba == LAYOUT["ROOT_LBA"]],
+                         [len(data) // (3 * 512), 2048])
+        self.assertEqual(self.cache(), self.desc)
+
+    def test_accelerator_whole_file_corruption(self):
+        self.corrupt_lba = LAYOUT["RAW_LBA"]
+        self.assertFalse(self.network())
+        self.assertIn("SHA-256 HW", self.console)
+        self.assertIn("SD readback SHA-256 failed", self.console)
+        self.assertNotIn("Restarting complete", self.console)
+        self.assertIsNone(self.cache())
+
+    @unittest.skipUnless((ROOT / "build/debian-linux/deploy/rootfs.ext4").is_file(),
+                         "prepare the Debian netboot bundle first")
+    def test_accelerator_debian_readback_above_4gib(self):
+        folder = ROOT / "build/debian-linux/deploy"
+        info = (folder / "build-info.txt").read_text()
+        digest = bytes.fromhex(re.search(r"(?m)^([a-f0-9]{64})  rootfs\.ext4$", info)[1])
+        self.lib.verify_root.argtypes = (ct.c_uint64, ct.c_char_p)
+        self.lib.verify_root.restype = ct.c_bool
+        self.lib.accelerator_open.restype = ct.c_bool
+        self.assertTrue(self.lib.accelerator_open())
+        self.addCleanup(self.lib.accelerator_close)
+        with (folder / "rootfs.ext4").open("rb", buffering=0) as root:
+            size = root.seek(0, 2)
+            self.assertGreater(size, 1 << 32)
+            root.seek(0)
+
+            def read_only(write, lba, ptr, blocks):
+                n = blocks * 512
+                if write or (lba - LAYOUT["ROOT_LBA"]) * 512 != root.tell() or n > 3584 << 10:
+                    return False
+                return root.readinto((ct.c_ubyte * n).from_address(ptr)) == n
+
+            self.io = type(self.io)(read_only)
+            ct.c_void_p.in_dll(self.lib, "io").value = ct.cast(self.io, ct.c_void_p).value
+            self.assertTrue(self.lib.verify_root(size, digest))
+            self.assertEqual(root.tell(), size)
+            self.assertIn("SHA-256 HW", self.console)
+            self.assertNotIn("SHA-256 CPU", self.console)
+
+    def test_accelerator_second_sd_read_failure(self):
+        data = bytes((1 << 20) + 513)
+        self.parts = (*self.parts[:-1], data)
+        self.desc = deploy.manifest("ddr", {"tiboot3.bin": self.parts[0], "rootfs.ext4": data})
+        self.read_fault = LAYOUT["ROOT_LBA"] + 2048
+        self.assertFalse(self.network())
+        self.assertIn((self.read_fault, 2), self.reads)
+        self.assertIn("SD readback SHA-256 failed", self.console)
+        self.assertNotIn("Restarting complete", self.console)
+        self.assertIsNone(self.cache())
+
+    def test_accelerator_whole_file_rejection(self):
+        self.sa.value = 8
+        self.assertTrue(self.network())
+        self.assertIn("Restarting complete SD verification in software", self.console)
+        self.assertIn("1 software fallbacks", self.console)
+        self.assertEqual(sum(lba == LAYOUT["RAW_LBA"] for lba, _ in self.reads), 2)
+        self.assertEqual(self.cache(), self.desc)
+
+    def test_accelerator_whole_file_timeout(self):
+        self.sa.value = 9
+        self.assertFalse(self.network())
+        self.assertNotIn("Restarting complete", self.console)
+        self.assertIsNone(self.cache())
+
+    def test_accelerator_ddr_self_test_fails(self):
+        self.sa.value = 10
+        self.assertTrue(self.network())
+        self.assertIn("DDR readback self-test failed", self.console)
+        self.assertIn("SHA-256 CPU", self.console)
+        self.assertIn("SA3UL: 5 windows, 0 SD files", self.console)
 
     def test_pipeline_drains_and_retries_failed_proof(self):
         damaged = {65536}
@@ -1209,7 +1442,7 @@ class DeploymentTests(DeploymentHarness):
         self.lib.accelerator_validate(False)
         self.assertTrue(self.lib.accelerator_open())
         self.assertFalse(self.lib.accelerate_readback((1 << 32) + 512))
-        self.assertFalse(self.lib.accelerate_readback((1 << 20) + 241))
+        self.assertTrue(self.lib.accelerate_readback((1 << 20) + 241))
         self.assertTrue(self.lib.accelerate_readback((1 << 20) + 513))
         self.lib.accelerator_close()
 
@@ -1219,7 +1452,7 @@ class DeploymentTests(DeploymentHarness):
         self.assertEqual(self.writes, [])
         self.assertTrue(self.lib.accelerator_open())
         self.assertTrue(self.lib.accelerate_readback(5376 << 20))
-        self.assertFalse(self.lib.accelerate_readback((1 << 32) + 255))
+        self.assertTrue(self.lib.accelerate_readback((1 << 32) + 255))
         self.lib.accelerator_close()
 
     def test_accelerator_sd_failure_drains_previous_hash(self):
@@ -1242,7 +1475,9 @@ class DeploymentTests(DeploymentHarness):
         self.desc = deploy.manifest("demo", {"tiboot3.bin": original[0], "rootfs.ext4": data})
         self.lib.accelerator_validate(False)
         self.assertTrue(self.network())
-        self.assertIn("SA3UL: 1 windows, 0 SD files", self.console)
+        self.assertIn("SA3UL: 1 windows, 1 SD files", self.console)
+        self.assertIn((LAYOUT["ROOT_LBA"], 255), self.reads)
+        self.assertIn((LAYOUT["ROOT_LBA"] + 255, 2), self.reads)
         self.force = True
         self.parts = (*original[:-1], b"X" * len(data))
         self.assertFalse(self.network())
