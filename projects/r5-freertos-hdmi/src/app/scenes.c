@@ -2,6 +2,7 @@
 #include "pairing.h"
 #include "cpu.h"
 #include "pattern.h"
+#include "segment.h"
 #include "plot.h"
 #include "imagenet.h"
 #include <math.h>
@@ -183,13 +184,13 @@ static const CpuFeed *feed(const Mailbox *box, unsigned i)
     return i == CPU_CORES ? &box->ai.cpu : &box->cpu[i];
 }
 
-static bool initInference(const Mailbox *box, Canvas screen, bool yolo)
+static bool initInference(const Mailbox *box, Canvas screen)
 {
     static const char *const stages[] = {"Preprocess","Inference","Render"};
     static const char *const cores[] = {"WKUP R5F","MCU R5F","C75"};
     charts = plotFigure(screen);
-    Axes *timing = yolo ? plotSubplot(&charts,4,2,6) : plotSubplot(&charts,2,2,2);
-    Axes *usage = yolo ? plotSubplot(&charts,4,2,8) : plotSubplot(&charts,2,2,4);
+    Axes *timing = plotSubplot(&charts,4,2,6);
+    Axes *usage = plotSubplot(&charts,4,2,8);
     if (!timing || !usage || !plotXLim(timing,-CPU_SECONDS,0) ||
         !plotXLim(usage,-CPU_SECONDS,0) || !plotYLim(usage,0,100)) return false;
     plotTitle(timing,"Processing time");
@@ -240,8 +241,8 @@ static bool updateTiming(uint32_t ms, const Mailbox *box, uint32_t n, AiSample s
 static bool annotate(Graphics *g, const YoloOverlay *o, const VisionResult *v, Canvas panel, unsigned visible);
 static bool visionPanel(Graphics *g, const YoloOverlay *o, const VisionResult *v, const Mailbox *box,
                         const AiSample *sample, unsigned visible, bool changed);
-static bool histogram(Graphics *g, const YoloOverlay *overlay, const Mailbox *box,
-                      const AiSample *sample, bool changed, unsigned threshold, unsigned visible);
+static bool histogram(Graphics *g, unsigned scene, const uint16_t *values, bool changed,
+                      const char *subtitle, const char *detail);
 
 static bool alignmentGrid(Graphics *g, Canvas panel)
 {
@@ -262,7 +263,7 @@ static bool inference(Graphics *g, Mailbox *box, Canvas screen, bool changed, ui
     changed |= full != wasFull;
     wasFull = full;
     if (changed) g->batch.flags |= RESET_TARGETS;
-    if (changed && !initInference(box,screen,yolo)) return false;
+    if (changed && !initInference(box,screen)) return false;
     AiSample sample;
     uint32_t n = aiRead(&box->ai,&sample);
     if (!updateTiming(ms,box,n,sample)) return false;
@@ -279,7 +280,7 @@ static bool inference(Graphics *g, Mailbox *box, Canvas screen, bool changed, ui
     /* A mode switch can race a publication from the previous model. */
     unsigned width = yolo ? VIEW_WIDTH : AI_OUTPUT, height = yolo ? VIEW_HEIGHT : AI_OUTPUT;
     if (info && (info->width != width || info->height != height ||
-                 (yolo && box->result.results[h.slot].scene != scene))) {
+                 box->result.results[h.slot].scene != scene)) {
         frameRelease(&box->frames,h,APPLICATION);
         info = NULL;
     }
@@ -307,8 +308,12 @@ static bool inference(Graphics *g, Mailbox *box, Canvas screen, bool changed, ui
         if (yolo) {
             overlay = box->result.overlay[h.slot];
             result = box->result.results[h.slot];
+        } else if (!full) {
+            /* Copy while the mask is pinned: the DSP may reuse this slot
+             * as soon as both the application and renderer release it. */
+            memcpy(result.maskCounts,box->result.results[h.slot].maskCounts,sizeof(result.maskCounts));
+            snprintf(text,sizeof(text),"DeepLabV3 Lite    Frame %u",info->id);
         }
-        else snprintf(text,sizeof(text),"DeepLabV3 Lite    Frame %u",info->id);
         bool ok = gfxDrawFrame(g,panel,&box->frames,d);
         frameRelease(&box->frames,h,APPLICATION);
         if (!ok) return false;
@@ -331,7 +336,13 @@ static bool inference(Graphics *g, Mailbox *box, Canvas screen, bool changed, ui
             return false;
         if (full) return true;
         if (scene != YOLO) return visionPanel(g,&overlay,&result,box,&sample,visible,changed);
-        return histogram(g,info ? &overlay : NULL,box,&sample,changed,threshold,visible);
+        unsigned fps = box->camera.fps10;
+        snprintf(text,sizeof(text),"YOLOX %u.%u fps   Boxes: %u @ %u%%",
+                 fps/10,fps%10,visible,threshold);
+        char detail[TEXT_BYTES];
+        snprintf(detail,sizeof(detail),"C75 %u.%u ms    %u.%u fps",sample.inferenceUs/1000,
+                 sample.inferenceUs%1000/100,sample.fps10/10,sample.fps10%10);
+        return histogram(g,YOLO,info ? overlay.scores : NULL,changed,text,info ? detail : NULL);
     }
     if (full) return true;
     Canvas strip = gfxCanvas(0,HEIGHT-36,VIEW_WIDTH,36);
@@ -340,6 +351,8 @@ static bool inference(Graphics *g, Mailbox *box, Canvas screen, bool changed, ui
     unsigned fps = box->camera.fps10;
     snprintf(text,sizeof(text),"Camera %u.%u fps",fps/10,fps%10);
     if (!gfxText(g,strip,(Point){370,25},text,FONT18,LEFT,LABEL)) return false;
+    snprintf(text,sizeof(text),"%u x %u mask    %u pixels total",AI_OUTPUT,AI_OUTPUT,AI_OUTPUT*AI_OUTPUT);
+    if (!histogram(g,SEGMENTATION,info ? result.maskCounts : NULL,changed,text,NULL)) return false;
     if (!info) return true;
     snprintf(text,sizeof(text),"C75 %u.%u ms    %u.%u fps",sample.inferenceUs/1000,
              sample.inferenceUs%1000/100,sample.fps10/10,sample.fps10%10);
@@ -367,11 +380,21 @@ const char *detectionName(unsigned id)
 
 const char *predictionName(unsigned scene, unsigned id)
 {
+    /* SS-8610 reserves label 0 for background and groups all ADE20K
+     * classes beyond the first 31 into that label. */
+    static const char *const ade[] = {
+        "background","wall","building","sky","floor","tree","ceiling","road",
+        "bed","window","grass","cabinet","sidewalk","person","ground","door",
+        "table","mountain","plant","curtain","chair","car","water","painting",
+        "sofa","shelf","house","sea","mirror","rug","field","armchair"
+    };
+    _Static_assert(sizeof(ade)/sizeof(*ade) == AI_CLASSES,"ADE20K32 labels");
     static const char *const objects[OBJECT_CLASSES] = {
         "coffee can","cracker box","sugar box","soup can","mustard","tuna can","pudding box",
         "gelatin box","meat can","banana","pitcher","cleanser","bowl","mug","power drill",
         "wood block","scissors","marker","large clamp","XL clamp","foam brick"
     };
+    if (scene == SEGMENTATION) return id < AI_CLASSES ? ade[id] : "unknown";
     if (scene == CLASSIFY) return id < 1000 ? imagenet[id] : "unknown";
     if (scene == POSE6D) return id < OBJECT_CLASSES ? objects[id] : "unknown";
     if (scene == FACES) return "face";
@@ -565,47 +588,54 @@ static bool visionPanel(Graphics *g, const YoloOverlay *o, const VisionResult *v
     return true;
 }
 
-static bool histogram(Graphics *g, const YoloOverlay *overlay, const Mailbox *box,
-                      const AiSample *sample, bool changed, unsigned threshold, unsigned visible)
+static bool histogram(Graphics *g, unsigned scene, const uint16_t *values, bool changed,
+                      const char *subtitle, const char *detail)
 {
     Canvas c = gfxCanvas(VIEW_WIDTH,0,VIEW_WIDTH,VIEW_HEIGHT);
     enum { LEFT_EDGE = 212, BAR_LENGTH = 600, FIRST = 121, STEP = 41 };
+    bool mask = scene == SEGMENTATION;
+    unsigned maximum = mask ? AI_OUTPUT*AI_OUTPUT : FULL_SCORE;
     char text[TEXT_BYTES];
     if (changed) {
         if (!gfxClear(g,c,0xff000000U) ||
-            !gfxText(g,c,(Point){30,38},"Top 10 predictions",FONT32,LEFT,INK) ||
-            !gfxText(g,c,(Point){VIEW_WIDTH-30,37},"Confidence by class",FONT22,RIGHT,LABEL) ||
+            !gfxText(g,c,(Point){30,38},mask ? "Top 10 classes" : "Top 10 predictions",FONT32,LEFT,INK) ||
+            !gfxText(g,c,(Point){VIEW_WIDTH-30,37},mask ? "Pixels by class" : "Confidence by class",
+                     FONT22,RIGHT,LABEL) ||
             !gfxLine(g,c,(Point){30,78},(Point){VIEW_WIDTH-30,78},0x353b45,1)) return false;
-        for (unsigned tick = 0; tick <= 100; tick += 25) {
-            int x = LEFT_EDGE+tick*BAR_LENGTH/100;
-            snprintf(text,sizeof(text),"%u%%",tick);
+        for (unsigned tick = 0; tick <= 4; ++tick) {
+            int x = LEFT_EDGE+tick*BAR_LENGTH/4;
+            if (mask) snprintf(text,sizeof(text),"%u",tick*maximum/4);
+            else snprintf(text,sizeof(text),"%u%%",tick*25);
             if (!gfxText(g,c,(Point){x,103},text,FONT18,CENTER,LABEL) ||
                 !gfxLine(g,c,(Point){x,111},(Point){x,520},0x292e35,1)) return false;
         }
         if (!gfxCache(g,c)) return false;
     }
-    unsigned fps = box->camera.fps10;
-    snprintf(text,sizeof(text),"YOLOX %u.%u fps   Boxes: %u @ %u%%",
-             fps/10,fps%10,visible,threshold);
-    if (!gfxText(g,c,(Point){30,66},text,FONT18,LEFT,LABEL)) return false;
-    if (!overlay) return true;
-    snprintf(text,sizeof(text),"C75 %u.%u ms    %u.%u fps",sample->inferenceUs/1000,
-             sample->inferenceUs%1000/100,sample->fps10/10,sample->fps10%10);
-    if (!gfxText(g,c,(Point){VIEW_WIDTH-30,66},text,FONT18,RIGHT,cpuColors[0])) return false;
+    if (!gfxText(g,c,(Point){30,66},subtitle,FONT18,LEFT,LABEL)) return false;
+    if (detail && !gfxText(g,c,(Point){VIEW_WIDTH-30,66},detail,FONT18,RIGHT,cpuColors[0])) return false;
+    if (!values) return true;
     unsigned ids[TOP_CLASSES];
-    unsigned n = topClasses(overlay->scores,ids);
+    unsigned n = topClasses(values,mask ? AI_CLASSES : YOLO_CLASSES,ids);
     if (!n)
-        return gfxText(g,c,(Point){VIEW_WIDTH/2,310},"No predictions at 1% confidence or higher",
+        return gfxText(g,c,(Point){VIEW_WIDTH/2,310},mask ? "No mask pixels" : "No predictions at 1% confidence or higher",
                        FONT22,CENTER,LABEL);
     for (unsigned i = 0; i < n; ++i) {
-        unsigned id = ids[i], score = overlay->scores[id];
+        unsigned id = ids[i], value = values[id];
         int y = FIRST+i*STEP;
-        unsigned w = (BAR_LENGTH*score+FULL_SCORE/2)/FULL_SCORE;
-        uint32_t color = score >= 5000 ? 0x4de391 : score >= 2000 ? 0xff9f43 : 0xff6066;
-        snprintf(text,sizeof(text),"%u.%02u%%",score/100,score%100);
-        if (!gfxText(g,c,(Point){LEFT_EDGE-18,y+19},detectionName(id),FONT22,RIGHT,INK) ||
-            !gfxClear(g,gfxCanvas(c.x+LEFT_EDGE,y,w,20),0xff000000U|color) ||
-            !gfxText(g,c,(Point){VIEW_WIDTH-30,y+19},text,FONT22,RIGHT,color)) return false;
+        unsigned w = (BAR_LENGTH*value+maximum/2)/maximum;
+        uint32_t color;
+        if (mask) {
+            color = maskColor(id);
+            snprintf(text,sizeof(text),"%u",value);
+            /* A swatch keeps the key legible even for a one-pixel bar. */
+            if (!gfxClear(g,gfxCanvas(c.x+30,y+3,14,14),color)) return false;
+        } else {
+            color = value >= 5000 ? 0x4de391 : value >= 2000 ? 0xff9f43 : 0xff6066;
+            snprintf(text,sizeof(text),"%u.%02u%%",value/100,value%100);
+        }
+        if (!gfxText(g,c,(Point){LEFT_EDGE-18,y+19},predictionName(scene,id),FONT22,RIGHT,INK) ||
+            !gfxClear(g,gfxCanvas(c.x+LEFT_EDGE,y,w ? w : 1,20),0xff000000U|color) ||
+            !gfxText(g,c,(Point){VIEW_WIDTH-30,y+19},text,FONT22,RIGHT,mask ? INK : color)) return false;
     }
     return true;
 }

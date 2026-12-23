@@ -280,10 +280,10 @@ static void renderTask(void *arg)
     if (!cameraTaskStart(&camera)) MAILBOX->camera.state = CAMERA_FAILED;
     DisplayConfig display = {.channel=&MAILBOX->display,.frames=&MAILBOX->frames,
         .buffers={(void *)FRONT_BASE,(void *)BACK_BASE,(void *)THIRD_BASE},
-        /* DeepLab's fixed Y labels, lower title and X label. These probe
-         * the composed output downstream of both planes, without DDR reads. */
-        .probes={{970,170,40,220,0},{1030,550,600,54,0},
-                 {970,710,40,220,0},{1260,1042,430,36,0}},
+        /* DeepLab's histogram heading, pixel ticks and two time labels.
+         * Keep the scanout checks clear of changing bars and traces. */
+        .probes={{990,6,360,64,0},{1130,82,700,26,0},
+                 {1260,774,430,36,0},{1260,1042,430,36,0}},
         .credit=notifyPeer,.captured=captured,.retired=resolve};
     for (;;) {
         waitForInit();

@@ -42,9 +42,12 @@ for each result. The C75 retains the NV12 frame through
 reference before acknowledging the graphics commands and releases the old
 frame at VSync. Eight NV12 slots let capture continue during a slow inference.
 
-DeepLab takes 512×512 planar RGB. The renderer maps its 128×128 labels
-back to the full camera field using pixel centers. Pose estimation uses a
-640×360 image with bottom padding. The same [coordinate transform](../../src/media/transform.h)
+DeepLab takes 512×512 planar RGB. The C75 counts each class as it colors
+the 128×128 mask. The dashboard ranks the ten largest classes by mask
+pixel count, using the same colors for the bars and the mask.
+The renderer maps the labels back to the full camera field using pixel
+centers. Pose estimation uses a 640×360 image with bottom padding.
+The same [coordinate transform](../../src/media/transform.h)
 maps its boxes, joints and projected axes onto the dashboard and fullscreen view.
 
 WKUP reads the second FAT32 partition with FreeRTOS+FAT. DeepLab and

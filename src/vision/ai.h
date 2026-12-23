@@ -27,14 +27,14 @@ static inline unsigned visibleBoxes(const YoloOverlay *overlay, unsigned percent
     return i;
 }
 
-/* Descending confidence, then COCO index for stable ties. */
-static inline unsigned topClasses(const uint16_t *scores, unsigned *indices)
+/* Rank nonzero scores or pixel counts, breaking ties by class ID. */
+static inline unsigned topClasses(const uint16_t *values, unsigned classes, unsigned *indices)
 {
     unsigned n = 0;
-    for (unsigned id = 0; id < YOLO_CLASSES; ++id) {
-        if (!scores[id]) continue;
+    for (unsigned id = 0; id < classes; ++id) {
+        if (!values[id]) continue;
         unsigned j = n;
-        while (j && scores[indices[j-1]] < scores[id]) {
+        while (j && values[indices[j-1]] < values[id]) {
             if (j < TOP_CLASSES) indices[j] = indices[j-1];
             --j;
         }

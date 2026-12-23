@@ -68,6 +68,7 @@ typedef struct {
 typedef struct {
     uint32_t scene;
     union {
+        uint16_t maskCounts[AI_CLASSES];
         struct { Prediction rank[TOP_CLASSES]; uint16_t history[48],samples; };
         struct { Joint joints[MAX_PEOPLE][JOINTS]; uint16_t elbow, reps; Trail wrist; };
         struct { Trail trails[MAX_BOXES]; uint32_t left,right,line; };

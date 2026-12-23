@@ -118,7 +118,9 @@ static bool publishMask(const uint8_t *labels, FrameInfo info, FrameHandle video
         ++ai->busy;
         return false;
     }
-    if (!colorMask((uint32_t *)framePixels(mask),labels) ||
+    VisionResult *result = &MAILBOX->result.results[mask.slot];
+    result->scene = SEGMENTATION;
+    if (!colorMask((uint32_t *)framePixels(mask),labels,result->maskCounts) ||
         !publishResult(MAILBOX,mask,video,info)) {
         frameCancel(frames,mask);
         fail(-104);

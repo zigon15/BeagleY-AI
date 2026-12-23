@@ -371,7 +371,7 @@ static void detectionStats(void)
     VisionResult result = MAILBOX->result.results[h.slot];
     frameRelease(frames,h,DIAGNOSTIC);
     unsigned ranked[TOP_CLASSES];
-    unsigned count = topClasses(overlay.scores,ranked);
+    unsigned count = topClasses(overlay.scores,YOLO_CLASSES,ranked);
     unsigned threshold = boxThreshold(MAILBOX);
     unsigned visible = visibleBoxes(&overlay,threshold);
     if (scene == DEPTH) {
@@ -689,7 +689,7 @@ static void execute(enum Input command, const CommandLine *line)
                    "-{I} bench [cached]  Replay and time 120 frames after warmup\r\n"
                    "-{I} demo plots|images  Select display content\r\n"
                    "-{I} demo camera|dashboard  Start or show RGB charts; demo preview for fullscreen\r\n"
-                   "-{I} demo segmentation | ai start  Camera, DeepLab mask, timings and CPU load\r\n"
+                   "-{I} demo segmentation | ai start  Camera, DeepLab mask, class pixels, timings and CPU load\r\n"
                    "-{I} demo yolo  Camera, YOLOX boxes, top 10 predictions, timings and CPU load\r\n"
                    "-{I} demo faces|classify|pose|tracking|depth|pose6d  Select vision model\r\n"
                    "-{I} ai stop|status|stats  Stop inference, C75 state or active results\r\n"

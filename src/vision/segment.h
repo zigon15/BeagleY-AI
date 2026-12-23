@@ -67,7 +67,7 @@ static inline uint32_t maskChecksum(const uint8_t *labels)
     return result;
 }
 
-static inline bool colorMask(uint32_t *pixels, const uint8_t *labels)
+static inline uint32_t maskColor(unsigned id)
 {
     /* ADE20K32 class order. The display plane requires opaque alpha. */
     static const uint32_t palette[AI_CLASSES] = {
@@ -76,9 +76,20 @@ static inline bool colorMask(uint32_t *pixels, const uint8_t *labels)
         0x516779,0x24c78a,0x9764de,0x1fa0ff,0x3244c7,0x12d0db,0xe77951,0x984563,
         0x657fb3,0xe4a69b,0x347db4,0xabebf7,0x935c7d,0xe1d457,0x6e36d1,0x149787
     };
+    return 0xff000000U | palette[id];
+}
+
+static inline bool colorMask(uint32_t *pixels, const uint8_t *labels, uint16_t *counts)
+{
+    _Static_assert(AI_OUTPUT*AI_OUTPUT <= UINT16_MAX, "mask count capacity");
+    /* Accumulate locally on C75, then write the uncached result slot once. */
+    uint16_t bins[AI_CLASSES] = {0};
     for (unsigned i = 0; i < AI_OUTPUT*AI_OUTPUT; ++i) {
-        if (labels[i] >= AI_CLASSES) return false;
-        pixels[i] = 0xff000000U | palette[labels[i]];
+        unsigned id = labels[i];
+        if (id >= AI_CLASSES) return false;
+        ++bins[id];
+        pixels[i] = maskColor(id);
     }
+    memcpy(counts,bins,sizeof(bins));
     return true;
 }

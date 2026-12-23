@@ -160,6 +160,24 @@ static void preview(const char *path, const uint8_t *p)
             assert(traces[core][j] > 100);
 }
 
+static void checkMaskBars(const uint32_t *surface, const uint16_t *counts)
+{
+    unsigned ids[TOP_CLASSES];
+    unsigned n = topClasses(counts,AI_CLASSES,ids);
+    for (unsigned i = 0; i < TOP_CLASSES; ++i) {
+        const uint32_t *row = surface+(130+i*41)*WIDTH+WIDTH/2;
+        if (i >= n) {
+            assert(row[30] == 0xff000000 && row[213] == 0xff000000);
+            continue;
+        }
+        uint32_t color = maskColor(ids[i]);
+        unsigned width = (600*counts[ids[i]]+8192)/16384;
+        if (!width) width = 1;
+        assert(row[30] == color && row[212] == color);
+        assert(row[212+width-1] == color && row[212+width] != color);
+    }
+}
+
 static void segmentation(const char *path)
 {
     uint8_t labels[AI_OUTPUT*AI_OUTPUT];
@@ -170,7 +188,16 @@ static void segmentation(const char *path)
     FrameInfo format = {AI_OUTPUT,AI_OUTPUT,AI_OUTPUT*4,ARGB8888,0,0};
     FrameHandle h = frameBegin(frames,AI_IMAGE,format);
     uint32_t *pixels = (uint32_t *)framePixels(h);
-    assert(colorMask(pixels,labels));
+    VisionResult *result = &box.result.results[h.slot];
+    result->scene = SEGMENTATION;
+    assert(colorMask(pixels,labels,result->maskCounts));
+    assert(result->maskCounts[0] == 1317 && result->maskCounts[1] == 14754 &&
+           result->maskCounts[3] == 313);
+    assert(!strcmp(predictionName(SEGMENTATION,0),"background"));
+    assert(!strcmp(predictionName(SEGMENTATION,1),"wall"));
+    assert(!strcmp(predictionName(SEGMENTATION,13),"person"));
+    assert(!strcmp(predictionName(SEGMENTATION,31),"armchair"));
+    assert(!strcmp(predictionName(SEGMENTATION,32),"unknown"));
     box.ai.state = AI_INIT;
     gfxBegin(&g,submit,NULL);
     assert(drawScene(&g,&box,SEGMENTATION,true,0,(SceneClock){0}) && gfxPresent(&g));
@@ -181,9 +208,11 @@ static void segmentation(const char *path)
         if (i%4 == 0) {
             FrameHandle next = frameBegin(frames,AI_IMAGE,format);
             uint32_t *updated = (uint32_t *)framePixels(next);
-            memcpy(updated,pixels,frameBytes(format));
-            updated[i*AI_OUTPUT+i] ^= 0x00ffff00;
-            updated[i*AI_OUTPUT+i+3] ^= 0x0000ffff;
+            labels[i*AI_OUTPUT+i] = i/4;
+            labels[i*AI_OUTPUT+i+3] = 31;
+            result = &box.result.results[next.slot];
+            result->scene = SEGMENTATION;
+            assert(colorMask(updated,labels,result->maskCounts));
             assert(framePublishCpu(frames,next,42+i,50+i));
             h = next;
             pixels = updated;
@@ -199,7 +228,19 @@ static void segmentation(const char *path)
         cpuPublish(&box.ai.cpu,cpu);
         r.back = i%3;
         gfxBegin(&g,submit,NULL);
-        assert(drawScene(&g,&box,SEGMENTATION,false,i*200,(SceneClock){0}) && gfxPresent(&g));
+        assert(drawScene(&g,&box,SEGMENTATION,false,i*200,(SceneClock){0}));
+        if (i == 1) {
+            bool name = false, count = false;
+            for (unsigned k = 0; k < g.batch.commands; ++k) {
+                Command *cmd = &g.batch.cmd[k];
+                if (cmd->op != TEXT) continue;
+                name |= !strcmp(cmd->text,"wall");
+                count |= !strcmp(cmd->text,"14754");
+            }
+            assert(name && count);
+        }
+        assert(gfxPresent(&g));
+        checkMaskBars(r.buffers[r.back].pixels,result->maskCounts);
         assert(!frames->bank[AI_IMAGE].slots[h.slot].refs[APPLICATION]);
         assert(!frames->bank[AI_IMAGE].slots[h.slot].refs[SUBMISSION]);
         assert(r.sample.indexed && r.sample.imageGeneration == h.generation && r.sample.imageId == 42+i/4*4);
@@ -215,8 +256,9 @@ static void segmentation(const char *path)
             unsigned pixel = surface[y*WIDTH+x];
             if (x >= WIDTH/2) {
                 assert(pixel>>24 == 255);
-                for (unsigned k = 0; k < 3; ++k)
-                    if ((pixel&0xffffff) == colors[k]) ++traces[y/(HEIGHT/2)][k];
+                if (y >= HEIGHT/2)
+                    for (unsigned k = 0; k < 3; ++k)
+                        if ((pixel&0xffffff) == colors[k]) ++traces[(y-HEIGHT/2)/(HEIGHT/4)][k];
             } else if (y < HEIGHT/2) assert(!pixel);
             else if (y < HEIGHT-36) {
                 unsigned row = ((y-HEIGHT/2)*2+1)*AI_OUTPUT/HEIGHT;
@@ -226,14 +268,34 @@ static void segmentation(const char *path)
     }
     for (unsigned i = 0; i < 2; ++i)
         for (unsigned j = 0; j < 3; ++j) assert(traces[i][j] > 100);
+    /* Replace a full top ten with one class, reusing each scanout buffer. */
+    unsigned ids[TOP_CLASSES];
+    assert(topClasses(result->maskCounts,AI_CLASSES,ids) == TOP_CLASSES);
+    FrameHandle next = frameBegin(frames,AI_IMAGE,format);
+    result = &box.result.results[next.slot];
+    result->scene = SEGMENTATION;
+    memset(labels,13,sizeof(labels));
+    pixels = (uint32_t *)framePixels(next);
+    assert(colorMask(pixels,labels,result->maskCounts));
+    assert(result->maskCounts[13] == sizeof(labels) && topClasses(result->maskCounts,AI_CLASSES,ids) == 1);
+    assert(pixels[0] == 0xff9a733f);
+    assert(framePublishCpu(frames,next,120,150));
+    for (unsigned i = 0; i < 3; ++i) {
+        r.back = i;
+        gfxBegin(&g,submit,NULL);
+        assert(drawScene(&g,&box,SEGMENTATION,false,11600,(SceneClock){0}) && gfxPresent(&g));
+        checkMaskBars(r.buffers[i].pixels,result->maskCounts);
+    }
     labels[0] = AI_CLASSES;
-    assert(!colorMask(pixels,labels));
+    uint16_t bins[AI_CLASSES];
+    assert(!colorMask(pixels,labels,bins));
     frameUnpublish(frames,AI_IMAGE);
     box.ai.state = AI_FAILED;
     gfxBegin(&g,submit,NULL);
     assert(drawScene(&g,&box,SEGMENTATION,false,12000,(SceneClock){0}) && gfxPresent(&g));
     assert(r.buffers[r.back].pixels[WIDTH*600] == 0xff111820);
-    puts("@INFO Segmentation layout, mask scale, six traces and frame release passed\r");
+    checkMaskBars(r.buffers[r.back].pixels,(uint16_t[AI_CLASSES]){0});
+    puts("@INFO Segmentation class counts, palette, top-ten bars, mask scale, six traces and frame release passed\r");
 }
 
 static void predictionScores(void)
@@ -256,15 +318,15 @@ static void predictionScores(void)
     classes[YOLO_ROWS-1] = 79;
     assert(decodeDetections(&rows[0][0],classes,&overlay) == YOLO_ROWS);
     assert(overlay.count == MAX_BOXES && overlay.boxes[0].category == 79);
-    assert(topClasses(overlay.scores,ids) == 3 && ids[0] == 79 && ids[1] == 2 && ids[2] == 5);
+    assert(topClasses(overlay.scores,YOLO_CLASSES,ids) == 3 && ids[0] == 79 && ids[1] == 2 && ids[2] == 5);
     assert(overlay.scores[5] == 4900 && overlay.scores[2] == 5000);
     assert(visibleBoxes(&overlay,50) == 2 && visibleBoxes(&overlay,20) == 3);
     assert(visibleBoxes(&overlay,1) == MAX_BOXES && !visibleBoxes(&overlay,100));
     memset(rows,0,sizeof(rows));
     assert(!decodeDetections(&rows[0][0],classes,&overlay));
-    assert(!topClasses(overlay.scores,ids));
+    assert(!topClasses(overlay.scores,YOLO_CLASSES,ids));
     for (unsigned i = 0; i < YOLO_CLASSES; ++i) overlay.scores[i] = i/2+100;
-    assert(topClasses(overlay.scores,ids) == TOP_CLASSES);
+    assert(topClasses(overlay.scores,YOLO_CLASSES,ids) == TOP_CLASSES);
     for (unsigned i = 0; i < TOP_CLASSES; ++i) assert(ids[i] == 78-2*(i/2)+i%2);
     puts("@INFO YOLO per-frame maxima, top-ten ranking, ties and independent box threshold passed\r");
 }
