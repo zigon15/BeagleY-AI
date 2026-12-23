@@ -6,5 +6,5 @@ first-boot service regenerates SSH host keys and the stock login requires
 a password change. The vendor's browser editor accepts HTTPS connections
 on all interfaces without authentication, including access to a shell.
 
-On netboot cards the host sizes the root partition and Linux expands the
-filesystem. Standalone SD cards keep BeagleBoard's normal partition resize.
+The project reserves 512 MiB for boot files. On standalone and netboot cards,
+Linux grows the compact ext4 filesystem to fill the remaining partition.

@@ -3,6 +3,18 @@
 Install a built project over Ethernet while keeping the Boot Manager and
 local recovery image on the SD card.
 
+The first 40 MiB hold the boot chain, recovery, installation records and
+active updater (P3). Each project's `layout.json` defines a FAT32 boot
+volume (P1) and optional FAT32, ext4 or raw volumes (P2 and P4). Sizes are
+fixed in MiB or use the remaining space on the card. The manager verifies
+the new contents before publishing the partition table and marking the
+installation ready.
+
+`preserve` keeps a data volume across updates of the same project with
+matching type and geometry, including a return from recovery. It keeps
+the whole volume, even if the packaged files changed. A forced install
+replaces it. Switching projects can erase all project data, including Linux.
+
 FreeRTOS on the WKUP R5F overlaps Ethernet reception, hardware SHA-256 and
 SD writes using a 16 MiB DDR ring. CPSW3G validates UDP checksums, with
 software verification when the descriptor lacks a conclusive result.

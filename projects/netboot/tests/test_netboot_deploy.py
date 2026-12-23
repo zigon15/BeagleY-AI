@@ -17,11 +17,11 @@ import subprocess
 import tempfile
 import unittest
 from collections import deque
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import flash
-from projects.netboot import deploy, image
+from projects.netboot import deploy, image, partitions
 
 ROOT = deploy.HERE.parents[1]
 BUILD = ROOT / "build/netboot"
@@ -191,6 +191,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         self.addCleanup(self.card.close)
         self.writes = []
         self.reads = []
+        self.fail_write_lba = None
         self.limit = None
         self.read_fault = None
         self.probe_arp = False
@@ -233,7 +234,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
             self.error = "out-of-bounds SD access"
             return False
         if write:
-            if self.limit == len(self.writes):
+            if self.limit == len(self.writes) or self.fail_write_lba == lba:
                 return False
             self.writes.append((lba, blocks))
             self.card[start:stop] = ct.string_at(ptr, stop - start)
@@ -295,7 +296,7 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
                     if not op and self.invalid_flags is not None:
                         header = deploy.HEADER.pack(b"BYR4", session, 0, self.desc[-32:], 0, self.invalid_flags)
                         data = header + self.desc + hmac.digest(self.key, header + self.desc, "sha256")
-                    if 1 <= op <= 5:
+                    if 1 <= op <= 5 or op == deploy.P4_OP:
                         address = deploy.HEADER.unpack_from(data)[4]
                         if self.malformed and address == 0:
                             # A valid MAC cannot excuse a stale, truncated or misaligned frame.
@@ -335,8 +336,25 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
         return ok
 
     def cache(self):
-        desc = ct.create_string_buffer(deploy.MANIFEST_SIZE)
-        return desc.raw if self.lib.cached(desc) else None
+        desc = ct.create_string_buffer(344)
+        if not self.lib.cached(desc):
+            return None
+        return desc.raw if desc.raw.startswith(b"BYAI-v06") else desc.raw[:deploy.MANIFEST_SIZE]
+
+    def custom_target(self, name="scope", boot_mib=96, data=b"D", boot=b"app", keep=True):
+        spec, _ = partitions.parse({"partitions": [
+            {"number": 1, "filesystem": "fat32", "size_mib": boot_mib},
+            {"number": 2, "filesystem": "raw", "size_mib": 8,
+             "update": "preserve" if keep else "replace"},
+            {"number": 4, "filesystem": "raw", "size_mib": "remaining"},
+        ]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"boot.img"
+            image._make_fat(path, {"app": boot}, boot_mib*2048)
+            volume = path.read_bytes()
+        _, loaders = deploy.snapshot("netboot", self.options["netboot"][1])
+        self.parts = (loaders[0], b"", b"", volume, data*8192, b"P"*16384)
+        self.desc = deploy.project_manifest(name,self.parts,spec)
 
     @property
     def console(self):
@@ -344,6 +362,60 @@ bool fetch_tail(uint64_t offset, uint32_t bytes) {
 
 
 class ManagerDeploymentTests(DeploymentHarness):
+    @unittest.skipUnless((ROOT / "build/r5-freertos-hdmi/sd/stage/data/models.bin").is_file(),
+                         "build the HDMI model volume first")
+    def test_hdmi_install_and_manager_only_update(self):
+        name = "r5-freertos-hdmi"
+        sd = ROOT / "build" / name / "sd"
+        blocks = 62333952
+        with tempfile.NamedTemporaryFile() as disk:
+            disk.truncate(blocks*512)
+            disk.write(self.card[:40<<20])
+            disk.flush()
+            self.card = mmap.mmap(disk.fileno(),0)
+            self.addCleanup(self.card.close)
+            struct.pack_into("<I",self.card,474,blocks-LAYOUT["ROOT_LBA"])
+            self.assertTrue(self.lib.layout_ok(blocks))
+            with redirect_stdout(io.StringIO()):
+                desc, parts = deploy.snapshot(name,sd/"sd.img")
+            server = deploy.Responder(self.key,desc,parts,False).for_card(blocks)
+            self.desc, self.parts = server.desc,server.parts
+            self.payload = 1344
+            self.assertTrue(self.network(),self.console)
+            self.assertEqual(self.cache(),self.desc)
+            self.assertEqual(struct.unpack_from("<II",self.card,470),(296*2048,blocks-296*2048))
+            self.assertTrue(self.lib.layout_ok(blocks))
+            self.assertEqual(flash.NetbootLayout.load().installed_project(disk,blocks*512),name)
+            # Exercise the privileged flasher's exclusive P3 path on a sparse
+            # regular file. Simulate a different manager payload after the BPB.
+            self.card[9<<20] ^= 1
+            before = self.card[:8<<20]
+            card = flash.Card(disk.name,blocks*512,"simulation",1)
+            with IMAGE.open("rb") as source, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(flash.write_image(source,disk,card,netboot=True,update_only=True),32<<20)
+            self.assertEqual(self.card[:8<<20],before)
+            self.assertEqual(self.cache(),self.desc)
+            for mib, filename, staged in [(40,"app","boot/app"),(296,"models.bin","data/models.bin")]:
+                contents = subprocess.check_output([MCOPY,"-i",f"{disk.name}@@{mib<<20}",f"::{filename}","-"])
+                self.assertEqual(contents,(sd/"stage"/staged).read_bytes())
+
+    def test_custom_pipeline_install(self):
+        self.custom_target()
+        self.assertTrue(self.network(),self.console)
+        self.assertEqual(self.cache(),self.desc)
+        self.assertEqual(self.card[(144<<20):(144<<20)+16384],self.parts[-1])
+        self.assertEqual(self.requests[0][1],len(self.card)//512)
+        self.assertTrue(self.lib.layout_ok(len(self.card)//512))
+        self.assertFalse(self.lib.card_write_allowed(0,1))
+        self.lib.sd_verify_benchmark.restype = ct.c_bool
+        self.reads.clear()
+        self.assertFalse(self.lib.sd_verify_benchmark())  # 64 MiB would cross into P4
+        self.assertFalse(self.reads)
+        self.sample.value = 8
+        self.assertTrue(self.lib.sd_verify_benchmark())
+        self.assertEqual(self.reads[0][0], 136*2048)
+        self.assertTrue(all(136*2048 <= lba < lba+n <= 144*2048 for lba,n in self.reads))
+
     freertos = True
 
     def setUp(self):
@@ -849,6 +921,125 @@ class ManagerDeploymentTests(DeploymentHarness):
 
 
 class DeploymentTests(DeploymentHarness):
+    def test_custom_ext4_bounds_before_mbr_commit(self):
+        self.custom_target()
+        spec, _ = partitions.parse({"partitions": [
+            {"number": 1, "filesystem": "fat32", "size_mib": 96},
+            {"number": 2, "filesystem": "ext4", "size_mib": "remaining"},
+        ]})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/"root.ext4"
+            subprocess.run(["mkfs.ext4","-q","-F","-b","4096",root,"4096"],check=True)
+            self.parts = (*self.parts[:4], root.read_bytes(), b"")
+        self.desc = deploy.project_manifest("scope",self.parts,spec)
+        good = self.desc,self.parts
+        # Model an authenticated but faulty sender declaring a filesystem
+        # larger than the transferred seed. Readback alone cannot detect it.
+        bad = bytearray(self.parts[4])
+        struct.pack_into("<I",bad,1028,4097)
+        body = bytearray(self.desc[:-32])
+        body[216:248] = hashlib.sha256(bad).digest()
+        self.parts = (*self.parts[:4],bytes(bad),b"")
+        self.desc = bytes(body)+hashlib.sha256(body).digest()
+        before = self.card[:512]
+        self.assertFalse(self.network())
+        self.assertIn("filesystem geometry mismatch",self.console)
+        self.assertEqual(self.card[:512],before)
+        self.assertIsNone(self.cache())
+        self.desc,self.parts = good
+        self.assertTrue(self.network(),self.console)
+        self.assertEqual(self.cache(),self.desc)
+        self.assertEqual(struct.unpack_from("<II",self.card,470),(136*2048,224*2048))
+        self.assertEqual(self.card[136<<20:152<<20],self.parts[4])
+
+    def test_custom_preserve_survives_recovery_and_pending_retry(self):
+        self.custom_target()
+        self.assertTrue(self.network())
+        table = self.card[:512]
+        self.card[136<<20] = 88
+        self.custom_target(boot=b"new", data=b"E")
+        self.fail_write_lba = LAYOUT["PROJECT_LBA"]
+        self.assertFalse(self.network())
+        self.fail_write_lba = None
+        self.assertIsNone(self.cache())
+        self.assertTrue(self.lib.restore_local())
+        self.assertEqual(self.card[:512], table)
+        self.assertTrue(self.lib.layout_ok(len(self.card)//512))
+        self.requests.clear()
+        self.assertTrue(self.network(),self.console)
+        self.assertNotIn(5,{op for op,_,_ in self.requests})
+        self.assertEqual(self.card[136<<20],88)
+        self.assertTrue(self.lib.restore_local())
+        self.custom_target(name="other",data=b"Y")
+        self.assertTrue(self.network())
+        self.assertEqual(self.card[136<<20],ord("Y"))
+        self.custom_target(name="other",data=b"N",keep=False)
+        self.assertTrue(self.network())
+        self.assertEqual(self.card[136<<20],ord("N"))
+
+    def test_project_layout_preservation_and_legacy_transition(self):
+        protected = self.card[LAYOUT["FAT_LBA"]*512:LAYOUT["PROJECT_LBA"]*512]
+        mbr = self.card[:512]
+        self.custom_target()
+        self.assertTrue(self.network(),self.console)
+        self.assertEqual(self.cache(),self.desc)
+        self.assertEqual(self.card[:446],mbr[:446])
+        self.assertEqual(self.card[478:494],mbr[478:494])
+        self.assertEqual(self.card[510:512],mbr[510:])
+        self.assertEqual(self.card[LAYOUT["FAT_LBA"]*512:LAYOUT["PROJECT_LBA"]*512],protected)
+        self.assertEqual(self.writes[-3:],[(0,1),(128,1),(256,1)])
+        self.assertIn(deploy.P4_OP,{op for op,_,_ in self.requests})
+        self.assertTrue(self.lib.layout_ok(len(self.card)//512))
+        self.assertFalse(self.lib.card_write_allowed(0,1))
+        self.assertFalse(self.lib.card_write_allowed(136*2048-1,2))
+        self.assertFalse(self.lib.card_write_allowed(144*2048-1,2))
+        self.assertEqual(flash.NetbootLayout.load().installed_project(self.card,len(self.card)),"scope")
+        self.card[136<<20] = 88
+        self.custom_target(boot=b"new app", data=b"E")
+        self.requests.clear()
+        self.assertTrue(self.network(),self.console)
+        self.assertNotIn(5,{op for op,_,_ in self.requests})
+        self.assertEqual(self.card[136<<20],88)
+        self.custom_target(name="other", data=b"K")
+        self.assertTrue(self.network())
+        self.assertEqual(self.card[136<<20],ord("K"))
+        self.custom_target(name="other",boot_mib=112,data=b"S")
+        self.assertTrue(self.network())
+        self.assertEqual(self.card[152<<20],ord("S"))
+        self.force = True
+        self.card[152<<20] = 77
+        self.assertTrue(self.network())
+        self.assertEqual(self.card[152<<20],ord("S"))
+        self.force = False
+        self.desc,self.parts = self.linux_target()
+        self.assertTrue(self.network(),self.console)
+        self.assertTrue(self.lib.layout_ok(len(self.card)//512))
+        self.assertEqual(self.card[104<<20],ord("R"))
+        self.assertEqual(self.card[494:510],bytes(16))
+
+    def test_custom_layout_invalid_before_write(self):
+        self.custom_target()
+        for offset, value in [(288, 0xffffffff), (292, 0x83), (293, 1), (294, 1),
+                              (296, 0), (300, 0x05), (301, 2), (304, 900000), (308, 0)]:
+            with self.subTest(offset=offset):
+                body = bytearray(self.desc[:-32])
+                struct.pack_into("<I" if offset % 8 == 0 else "<B",body,offset,value)
+                bad = bytes(body)+hashlib.sha256(body).digest()
+                self.assertFalse(self.lib.manifest_valid(bad))
+        self.assertEqual(self.writes,[])
+
+    def test_interrupted_table_publish_never_boots_mixed_project(self):
+        self.custom_target()
+        before = self.card[:512]
+        self.fail_write_lba = 0
+        self.assertFalse(self.network())
+        self.assertEqual(self.card[:512],before)
+        self.assertTrue(self.lib.layout_ok(len(self.card)//512))
+        self.assertIsNone(self.cache())
+        self.fail_write_lba = None
+        self.assertTrue(self.network(),self.console)
+        self.assertEqual(self.cache(),self.desc)
+
     def test_v2_card_and_recovery_with_damaged_project_partitions(self):
         self.assertEqual(len(self.card), 360 << 20)
         self.assertEqual(struct.unpack_from("<I", self.card, 440)[0], 0xbee16704)
@@ -1007,13 +1198,21 @@ class DeploymentTests(DeploymentHarness):
                          "prepare the Debian netboot bundle first")
     def test_debian_manifest_and_final_chunk_against_firmware(self):
         self.desc, self.parts = deploy.read_bundle("debian-linux", ROOT / "build/debian-linux/deploy")
-        root = self.parts[-1]
+        root = self.parts[4]
         self.assertIsInstance(root, memoryview)
         self.assertGreater(len(root), 1 << 32)
         # The same artifact must be rejected before any writes on a small card.
         self.assertFalse(self.network())
         self.assertEqual(self.writes, [])
         blocks = len(root) // 512
+        if self.desc.startswith(b"BYAI-v06"):
+            blocks += struct.unpack_from("<I",self.desc,288)[0] - (LAYOUT["ROOT_LBA"]-LAYOUT["PROJECT_LBA"])
+        # P2 itself can start beyond the end of the 360 MiB provisioning
+        # template. Give the bounds-checking driver the actual virtual card.
+        expanded = mmap.mmap(-1, (LAYOUT["ROOT_LBA"]+blocks)*512)
+        self.addCleanup(expanded.close)
+        expanded[:LAYOUT["PROJECT_LBA"]*512] = self.card[:LAYOUT["PROJECT_LBA"]*512]
+        self.card = expanded
         struct.pack_into("<I", self.card, 474, blocks)
         self.assertTrue(self.lib.layout_ok(LAYOUT["ROOT_LBA"] + blocks))
         self.assertTrue(self.lib.manifest_valid(self.desc))
@@ -1540,6 +1739,31 @@ class DeploymentTests(DeploymentHarness):
         self.assertTrue(self.network())
         self.assertEqual({op for op, _, _ in self.requests}, set(range(7)))
 
+    def test_rtos_data_replaces_linux_seed_and_caches_independently(self):
+        self.desc, self.parts = linux = self.linux_target()
+        self.assertTrue(self.network())
+        start = LAYOUT["ROOT_LBA"] * 512
+        loader = self.parts[0]
+        def project(boot, data):
+            self.desc = deploy.manifest("camera", {"tiboot3.bin": loader, "boot.img": boot,
+                                                    "data.img": data})
+            self.parts = (loader, b"", b"", boot, data)
+            self.requests.clear()
+            self.assertTrue(self.network())
+            return {op for op, _, _ in self.requests}
+
+        data = b"M" * 32768
+        self.assertEqual(project(b"A"*4096, data), {0, 4, 5, deploy.DONE})
+        self.assertEqual(self.card[start:start+len(data)], data)
+        self.assertEqual(project(b"B"*4096, data), {0, 4, deploy.DONE})
+        self.assertEqual(project(b"B"*4096, b"N"*32768), {0, 5, deploy.DONE})
+        self.assertTrue(self.lib.restore_local())
+        self.desc, self.parts = linux
+        self.requests.clear()
+        self.assertTrue(self.network())
+        self.assertIn(5, {op for op, _, _ in self.requests})
+        self.assertEqual(self.card[start:start+32768], self.parts[4])
+
     def test_interrupted_replacement_cannot_resurrect_old_seed(self):
         self.window = 16
         linux = self.linux_target()
@@ -1752,6 +1976,10 @@ class DeploymentTests(DeploymentHarness):
                 self.desc, self.parts = image.prepare(name, source)
         self.assertEqual(self.parts[0], loader)
         project_lba, sectors = struct.unpack_from("<II", self.card, 446 + 8)
+        if self.desc.startswith(b"BYAI-v06"):
+            server = deploy.Responder(self.key,self.desc,self.parts,False).for_card(len(self.card)//512)
+            self.desc, self.parts = server.desc, server.parts
+            sectors = len(self.card)//512-project_lba
         start, end = project_lba * 512, (project_lba + sectors) * 512
         self.card[start:start + 16384] = bytes(16384)
         self.assertTrue(self.network())

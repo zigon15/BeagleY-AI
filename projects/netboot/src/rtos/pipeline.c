@@ -132,7 +132,7 @@ static Window *reserve(uint64_t offset, bool required)
     unsigned used = job.slots - uxQueueMessagesWaiting(available.handle);
     if (used > stats.peak) stats.peak = used;
     uint64_t left = job.size - offset;
-    *w = (Window){.dest = w->dest, .op = job.slot + 1, .offset = offset,
+    *w = (Window){.dest = w->dest, .op = slot_op(job.slot), .offset = offset,
                   .bytes = left < job.chunk ? (uint32_t)left : job.chunk};
     return w;
 }
@@ -286,7 +286,7 @@ bool pipeline_run(unsigned slot, uint64_t size, unsigned chunk, uint32_t lba,
 {
     if (!rxWorker || !size || chunk < 8192 || chunk > PIPE_BYTES || chunk % SECTOR ||
         !inflight || inflight > MAX_LEAD || !writeKiB || writeKiB > MAX_WRITE / 1024 ||
-        slot >= SLOTS || (progress && !lba) || hw.quarantined)
+        slot >= PROJECT_SLOTS || (progress && !lba) || hw.quarantined)
         return false;
     unsigned scratchBytes = (FAT_LBA - SCRATCH_LBA) * SECTOR;
     if (!progress && lba && (lba != SCRATCH_LBA || (size > scratchBytes &&

@@ -1,0 +1,5 @@
+{
+  "partitions": [
+    {"number": 1, "filesystem": "fat32", "label": "R5DSP", "size_mib": "remaining", "update": "replace"}
+  ]
+}

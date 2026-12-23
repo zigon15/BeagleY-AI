@@ -18,11 +18,7 @@ fi
 # Repack on every build, keeping the MBR and FAT metadata reproducible.
 export TZ=UTC SOURCE_DATE_EPOCH=946684800
 image="$sd/sd.img"
-truncate -s 33M "$image"
-printf 'label: dos\nlabel-id: 0xbee10003\nstart=2048, size=65536, type=e, bootable\n' | sfdisk --quiet "$image"
-fat="$image@@1048576"
-mformat -i "$fat" -T 65536 -H 2048 -N 0xbee10003 -v R5DSP ::
-mcopy -i "$fat" "$boot/tiboot3.bin" "$boot/app" ::
+python3 -B ../netboot/partitions.py "$image" --disk-id 0xbee10003 --p1 "$boot"
 
 revision=$(git rev-parse HEAD)
 state=clean

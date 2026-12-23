@@ -12,15 +12,21 @@ enum { PENDING = 0, READY = 1 };
 typedef struct {
     char magic[8];
     uint32_t generation, state;
-    Manifest image;
-    /* Slots other than the loader can outlive a recovery or RTOS install. */
-    Artifact retained[SLOTS - 1];
-    uint8_t reserved[24];
+    union {
+        Manifest image;
+        struct {
+            uint8_t legacy[LEGACY_SIZE];
+            Artifact retained[SLOTS - 1];
+        };
+    };
+    uint8_t preserved; /* Bits 4 and 5: untouched project volumes, including during recovery. */
+    uint8_t reserved[23];
     uint8_t sha[32];
 } Record;
 
 _Static_assert(sizeof(Artifact) == 40 && offsetof(Manifest, part) == 48 &&
-               sizeof(Manifest) == 280 && sizeof(Record) == SECTOR &&
+               offsetof(Manifest, id) + 32 == LEGACY_SIZE &&
+               sizeof(Partition) == 8 && sizeof(Manifest) == 344 && sizeof(Record) == SECTOR &&
                offsetof(Record, sha) == 480, "wire format");
 _Static_assert(0 < META0 && META0 < META1 && META1 < TISPL_LBA &&
                TISPL_LBA < UBOOT_LBA && UBOOT_LBA < RAW_LBA &&
@@ -30,10 +36,14 @@ _Static_assert(0 < META0 && META0 < META1 && META1 < TISPL_LBA &&
                "overlapping SD regions");
 _Static_assert(RAW_LBA * SECTOR == 0x400000, "ROM raw fallback address");
 
-/* Fixed slots for the loaders and FAT; P2 capacity comes from the validated MBR. */
-static const struct { uint32_t start, end; } slots[SLOTS] = SLOT_BOUNDS;
-_Static_assert(sizeof(perf.files) / sizeof(perf.files[0]) == SLOTS, "per-slot SD statistics");
+typedef struct { uint32_t start, end; } Range;
+static const Range defaults[PROJECT_SLOTS] = SLOT_BOUNDS;
+static Range slots[PROJECT_SLOTS];
+static uint8_t mbr[SECTOR] __attribute__((aligned(128)));
+static bool publishing_mbr;
+_Static_assert(sizeof(perf.files) / sizeof(perf.files[0]) == PROJECT_SLOTS, "per-slot SD statistics");
 static uint32_t card_blocks; /* Zero until the MBR and fixed P3 are validated. */
+uint32_t card_capacity(void) { return card_blocks; }
 static uint8_t buffer[SECTOR] __attribute__((aligned(128)));
 /* Bank 1 is NOLOAD: initialize full ECC words before the first read.
  * Bank 0 remains available for TI's HSM staging. */
@@ -86,9 +96,8 @@ bool card_write_allowed(uint32_t lba, uint32_t blocks)
     }
     if (lba == META0 || lba == META1)
         return blocks == 1;
-    if (lba >= ROOT_LBA)
-        return lba < card_blocks && blocks <= card_blocks - lba;
-    for (unsigned i = 0; i < SLOTS; ++i) {
+    if (!lba) return publishing_mbr && blocks == 1;
+    for (unsigned i = 0; i < PROJECT_SLOTS; ++i) {
         if (lba >= slots[i].start && lba < slots[i].end)
             return blocks <= slots[i].end - lba;
     }
@@ -230,28 +239,50 @@ static uint32_t le32(const uint8_t *p)
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+static uint8_t *entry(uint8_t *sector, unsigned i)
+{
+    return sector + 446 + (i == 2 ? 3 : i) * 16;
+}
+
+static bool valid_type(unsigned i, unsigned type)
+{
+    return type == 0x0c || (i && (type == 0x83 || type == 0xda));
+}
+
+/* A pending installation may describe a layout not yet in the MBR. */
+static bool installed_ranges(uint32_t blocks)
+{
+    uint32_t cursor = PROJECT_LBA;
+    memcpy(slots, defaults, sizeof(slots));
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t *p = entry(mbr,i);
+        uint32_t start = le32(p+8), size = le32(p+12);
+        if (!p[4]) {
+            if (!i || memcmp(p,(uint8_t[16]){0},16)) return false;
+            slots[3+i] = (Range){0};
+            continue;
+        }
+        if (p[0] || !valid_type(i,p[4]) || start != cursor || !size || size > blocks-cursor)
+            return false;
+        cursor += size;
+        slots[3+i] = (Range){start,cursor};
+    }
+    return true;
+}
+
 bool layout_ok(uint32_t blocks)
 {
     card_blocks = 0;
     just_verified = false;
-    if (blocks < END_LBA || !card_read(0, buffer, 1) ||
-        le32(buffer + 440) != DISK_ID || buffer[510] != 0x55 || buffer[511] != 0xaa)
+    publishing_mbr = false;
+    if (blocks < END_LBA || !card_read(0, mbr, 1) ||
+        le32(mbr + 440) != DISK_ID || mbr[510] != 0x55 || mbr[511] != 0xaa)
         return false;
-    /* The ROM boots active entry 3 at 8 MiB. Only entry 2 scales with the card. */
-    const struct { uint32_t start, size; uint8_t type, active; } partitions[] = {
-        {PROJECT_LBA, ROOT_LBA - PROJECT_LBA, 0x0c, 0},
-        {ROOT_LBA, blocks - ROOT_LBA, 0x83, 0},
-        {FAT_LBA, UPDATER_SECTORS, 0x0e, 0x80},
-    };
-    for (unsigned i = 0; i < 3; i++) {
-        const uint8_t *p = buffer + 446 + 16 * i;
-        if (p[0] != partitions[i].active || p[4] != partitions[i].type ||
-            le32(p + 8) != partitions[i].start || le32(p + 12) != partitions[i].size)
-            return false;
-    }
+    const uint8_t *updater = mbr+478;
+    if (updater[0] != 0x80 || updater[4] != 0x0e || le32(updater+8) != FAT_LBA ||
+        le32(updater+12) != UPDATER_SECTORS || !installed_ranges(blocks)) return false;
     /* Only P3 must be intact. P1/P2 may contain an interrupted installation. */
-    if (memcmp(buffer + 494, (const uint8_t[16]){0}, 16) ||
-        !card_read(FAT_LBA, buffer, 1) || buffer[510] != 0x55 || buffer[511] != 0xaa ||
+    if (!card_read(FAT_LBA, buffer, 1) || buffer[510] != 0x55 || buffer[511] != 0xaa ||
         buffer[11] != 0 || buffer[12] != 2 || le32(buffer + 28) != FAT_LBA ||
         le32(buffer + 32) != UPDATER_SECTORS || memcmp(buffer + 43, "NETBOOT    FAT16   ", 19))
         return false;
@@ -259,16 +290,98 @@ bool layout_ok(uint32_t blocks)
     return true;
 }
 
+static bool resolve(const Manifest *m, uint32_t blocks, Range *ranges)
+{
+    memcpy(ranges, defaults, sizeof(defaults));
+    ranges[4].end = blocks;
+    if (!custom_layout(m)) return true;
+    if (!!m->part[1].size != !!m->part[2].size ||
+        (m->part[1].size && m->custom.partitions[1].type != 0x83)) return false;
+    uint32_t cursor = PROJECT_LBA;
+    for (unsigned i = 0; i < 3; ++i) {
+        const Partition *p = &m->custom.partitions[i];
+        const Artifact *a = artifact(m,i+3);
+        ranges[i+3] = (Range){0};
+        if (p->reserved || p->preserve > 1) return false;
+        if (!p->type) {
+            if (!i || p->sectors || p->preserve || a->size) return false;
+            continue;
+        }
+        uint32_t size = p->sectors ? p->sectors : blocks-cursor;
+        if (!valid_type(i,p->type) || !size || size > blocks-cursor ||
+            (p->type == 0x0c && (size < 64U*2048U || a->size < 1024U*SECTOR)) ||
+            (p->type == 0x83 && a->size < 4U*SECTOR) ||
+            (!i && p->preserve) || !a->size || a->size % SECTOR) return false;
+        ranges[i+3] = (Range){cursor,cursor+size};
+        cursor += size;
+    }
+    return true;
+}
+
+static uint8_t partition_type(const Manifest *m, unsigned i)
+{
+    if (custom_layout(m)) return m->custom.partitions[i].type;
+    return i == 0 ? 0x0c : i == 1 ? 0x83 : 0;
+}
+
+static bool matches_table(const Manifest *m)
+{
+    if (!custom_layout(m) && !m->part[3].size && !m->part[4].size) return true;
+    Range ranges[PROJECT_SLOTS];
+    if (!resolve(m,card_blocks,ranges)) return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t *p = entry(mbr,i);
+        Range r = ranges[3+i];
+        if (p[4] != partition_type(m,i) || le32(p+8) != r.start || le32(p+12) != r.end-r.start)
+            return false;
+    }
+    return true;
+}
+
+/* Retain the ROM code, disk ID, active P3 and signature byte for byte. */
+static bool commit_table(const Manifest *m)
+{
+    if (matches_table(m)) return true;
+    if (!card_read(0,buffer,1) || memcmp(buffer,mbr,SECTOR)) return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t *p = entry(buffer,i);
+        Range r = slots[3+i];
+        memset(p,0,16);
+        if (!r.end) continue;
+        p[4] = partition_type(m,i);
+        p[1] = p[5] = 0xfe;
+        p[2] = p[3] = p[6] = p[7] = 0xff; /* LBA addressing */
+        uint32_t size = r.end-r.start;
+        memcpy(p+8,&r.start,4);
+        memcpy(p+12,&size,4);
+    }
+    publishing_mbr = true;
+    bool ok = card_write(0,buffer,1);
+    publishing_mbr = false;
+    if (!ok || !card_read(0,mbr,1) || memcmp(mbr,buffer,SECTOR)) {
+        card_blocks = 0;
+        return false;
+    }
+    return true;
+}
+
 bool manifest_valid(const Manifest *m)
 {
-    if (!card_blocks || memcmp(m->magic, "BYAI-v04", 8) ||
+#ifdef NETBOOT_RX_LAB
+    /* Bound the synthetic sample without probing or provisioning a card. */
+    const uint32_t limit = ROOT_LBA + (1024U << 20) / SECTOR;
+#else
+    const uint32_t limit = card_blocks;
+#endif
+    if (!limit || memcmp(m->magic, custom_layout(m) ? "BYAI-v06" : "BYAI-v04", 8) ||
         m->layout != DISK_ID || m->reserved || !m->name[0] ||
         m->name[31] || m->part[0].size < SECTOR ||
-        !hash_matches(m, offsetof(Manifest, id), m->id))
+        !hash_matches(m, manifest_size(m)-32, manifest_id(m)))
         return false;
-    for (unsigned i = 0; i < SLOTS; i++) {
-        uint32_t end = slots[i].end ? slots[i].end : card_blocks;
-        if (m->part[i].size > (uint64_t)(end - slots[i].start) * SECTOR)
+    Range ranges[PROJECT_SLOTS];
+    if (!resolve(m,limit,ranges)) return false;
+    for (unsigned i = 0; i < slot_count(m); i++) {
+        if (artifact(m,i)->size > (uint64_t)(ranges[i].end - ranges[i].start) * SECTOR)
             return false;
     }
     return true;
@@ -276,7 +389,7 @@ bool manifest_valid(const Manifest *m)
 
 static bool valid_record(const Record *r)
 {
-    return !memcmp(r->magic, "BYAI-r04", 8) && r->state <= READY &&
+    return !memcmp(r->magic, custom_layout(&r->image) ? "BYAI-r06" : "BYAI-r04", 8) && r->state <= READY &&
            hash_matches(r, offsetof(Record, sha), r->sha) && manifest_valid(&r->image);
 }
 
@@ -501,9 +614,10 @@ static bool verified(unsigned slot, const Artifact *a, uint32_t start, TransferP
 bool sd_verify_benchmark(void)
 {
     uint64_t size = (uint64_t)sampleMiB << 20;
-    uint32_t start = ROOT_LBA;
-    if (hw.quarantined || !size || card_blocks <= start ||
-        size > (uint64_t)(card_blocks-start) * SECTOR) {
+    const uint8_t *p2 = entry(mbr,1);
+    uint32_t start = le32(p2+8);
+    if (hw.quarantined || !size || !card_blocks || !p2[4] ||
+        size > (uint64_t)le32(p2+12) * SECTOR) {
         report_log('E', "Cannot read this sample from P2");
         return false;
     }
@@ -607,9 +721,9 @@ static bool chain_ok(const Manifest *m)
 bool installed_manifest(Manifest *image)
 {
     Record r;
-    if (!latest(&r) || r.state != READY)
+    if (!latest(&r) || r.state != READY || !matches_table(&r.image))
         return false;
-    *image = r.image;
+    memcpy(image,&r.image,manifest_size(&r.image));
     return true;
 }
 
@@ -624,20 +738,92 @@ bool boot_verified(Manifest *image)
 {
     bool fresh = just_verified;
     just_verified = false;
-    return fresh && installed_manifest(image) && !memcmp(image->id, verified_id, 32);
+    return fresh && installed_manifest(image) && !memcmp(manifest_id(image), verified_id, 32);
 }
 
 /* PENDING can describe a mixture of old and new sectors. Never carry its
  * history into a later recovery, even if the interrupted target matches. */
 static const Artifact *resident(const Record *r, unsigned slot)
 {
-    if (r->state != READY)
+    if (r->state != READY || custom_layout(&r->image))
         return NULL;
     if (r->image.part[slot].size)
         return &r->image.part[slot];
     if (slot && r->retained[slot - 1].size)
         return &r->retained[slot - 1];
     return NULL;
+}
+
+static bool loader_only(const Manifest *m)
+{
+    return !custom_layout(m) && !m->part[1].size && !m->part[2].size &&
+           !m->part[3].size && !m->part[4].size;
+}
+
+/* Loader-only recovery leaves the MBR and all project volumes in place.
+ * In the legacy record the unused retained P2 digest can hold the owner's
+ * 32-byte name. Its zero size prevents it being used as a cached artifact. */
+static void retain_owner(Record *next, const Record *old)
+{
+    if (custom_layout(&old->image)) {
+        if (old->state == READY) {
+            if (!matches_table(&old->image)) return;
+            for (unsigned i = 4; i < PROJECT_SLOTS; ++i)
+                if (old->image.custom.partitions[i-3].preserve)
+                    next->preserved |= 1U<<i;
+        } else {
+            next->preserved = old->preserved;
+        }
+        if (next->preserved)
+            memcpy(next->retained[3].sha,old->image.name,32);
+    } else if (loader_only(&old->image) && old->preserved && !old->retained[3].size) {
+        next->preserved = old->preserved;
+        memcpy(next->retained[3].sha,old->retained[3].sha,32);
+    }
+}
+
+static bool compatible_partition(const Record *old, const Manifest *m, unsigned i)
+{
+    const Partition *p = &m->custom.partitions[i-3];
+    const uint8_t *actual = entry(mbr,i-3);
+    if (actual[4] != p->type || le32(actual+8) != slots[i].start ||
+        le32(actual+12) != slots[i].end-slots[i].start) return false;
+    if (!custom_layout(&old->image))
+        return p->preserve && loader_only(&old->image) && !old->retained[3].size &&
+               (old->preserved & (1U<<i)) && !memcmp(old->retained[3].sha,m->name,32);
+    if (memcmp(old->image.name,m->name,sizeof(m->name))) return false;
+    Range previous[PROJECT_SLOTS];
+    if (!resolve(&old->image,card_blocks,previous)) return false;
+    const Partition *q = &old->image.custom.partitions[i-3];
+    return q->type == p->type && q->preserve == p->preserve &&
+           previous[i].start == slots[i].start && previous[i].end == slots[i].end;
+}
+
+/* Validate the filesystem's own bounds before exposing it in the MBR.
+ * A preserved ext4 volume may have grown beyond its original seed. */
+static bool volume_matches(const Manifest *m, unsigned slot, bool preserved)
+{
+    Range r = slots[slot];
+    uint32_t sectors = r.end-r.start;
+    uint32_t supplied = preserved ? sectors : (uint32_t)(artifact(m,slot)->size / SECTOR);
+    uint8_t type = partition_type(m,slot-3);
+    if (type == 0x83) {
+        if (!card_read(r.start+2,buffer,1) || buffer[56] != 0x53 || buffer[57] != 0xef)
+            return false;
+        uint32_t blocks = le32(buffer+4), shift = le32(buffer+24);
+        return blocks && shift <= 6 && blocks <= supplied >> (shift+1) &&
+               (!(le32(buffer+96) & 0x80) || !le32(buffer+336));
+    }
+    if (type != 0x0c) return true;
+    if (!card_read(r.start,buffer,1) || buffer[510] != 0x55 || buffer[511] != 0xaa ||
+        buffer[11] || buffer[12] != 2 || buffer[16] != 2 || le32(buffer+28) != r.start ||
+        le32(buffer+32) != sectors || memcmp(buffer+82,"FAT32   ",8)) return false;
+    uint32_t cluster = buffer[13], reserved = buffer[14] | (buffer[15]<<8);
+    uint32_t fat = le32(buffer+36);
+    if (!cluster || (cluster & (cluster-1)) || !reserved || reserved >= supplied ||
+        !fat || fat > (supplied-reserved-1)/2) return false;
+    uint32_t clusters = (sectors-reserved-2*fat)/cluster;
+    return clusters >= 65525 && clusters < 0x0ffffff0 && (clusters+129)/128 <= fat;
 }
 
 bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *progress)
@@ -657,35 +843,59 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
 #endif
     if (!manifest_valid(target) || !latest(&old) || old.generation > UINT32_MAX - 2)
         return false;
-    bool same = old.state == READY && !memcmp(old.image.id, target->id, 32);
+    bool custom = custom_layout(target);
+    bool same = old.state == READY && matches_table(target) &&
+                !memcmp(manifest_id(&old.image), manifest_id(target), 32);
     if (!force && same && chain_ok(target)) {
-        memcpy(verified_id, target->id, 32);
+        memcpy(verified_id, manifest_id(target), 32);
         just_verified = true;
         report_log('I', "Cached build matches");
         return true;
     }
-    Record next = {.magic = "BYAI-r04", .generation = old.generation, .image = *target};
-    for (unsigned i = 1; i < SLOTS; ++i) {
+    Record next = {.magic = "BYAI-r04", .generation = old.generation};
+    memcpy(&next.image,target,manifest_size(target));
+    if (custom) next.magic[7] = '6';
+    for (unsigned i = 1; !custom && i < SLOTS; ++i) {
         const Artifact *previous = resident(&old, i);
         if (!target->part[i].size && previous)
             next.retained[i - 1] = *previous;
+    }
+    if (loader_only(target)) retain_owner(&next,&old);
+    /* The only copies trusted across an interrupted v6 update are
+     * preserved partitions that the pending transaction never writes. */
+    if (loader_only(target)) {
+        if (!installed_ranges(card_blocks)) return false;
+    } else if (!resolve(target,card_blocks,slots)) return false;
+    for (unsigned i = 4; custom && !force && i < PROJECT_SLOTS; ++i) {
+        if (target->custom.partitions[i-3].preserve && compatible_partition(&old,target,i) &&
+            (old.state == READY || (old.preserved & (1U<<i))))
+            next.preserved |= 1U<<i;
     }
     if (!publish(&next, PENDING)) {
         report_log('E', "cannot mark installation pending");
         return false;
     }
-    const char *names[] = {"tiboot3.bin", "tispl.bin", "u-boot.img", "boot.img", "rootfs.ext4"};
-    /* Finish the ROM entry point last. A matching committed filesystem is
-     * a base-image match: keep runtime changes unless explicitly forced. */
-    for (unsigned i = SLOTS; i-- > 0;) {
-        const Artifact *part = &target->part[i];
+    const char *names[] = {"tiboot3.bin", "tispl.bin", "u-boot.img", "boot.img", "rootfs.ext4", "p4.img"};
+    if (custom && !target->part[1].size && !target->part[2].size)
+        names[4] = "data.img";
+    /* A supplied P2 always supersedes the previous owner's seed (including
+     * a retained Linux root). Omitted slots survive loader-only recovery.
+     * Finish the ROM entry point last. */
+    for (unsigned i = slot_count(target); i-- > 0;) {
+        const Artifact *part = artifact(target,i);
         if (!part->size)
             continue;
-        const Artifact *previous = resident(&old, i);
+        if (custom && (next.preserved & (1U<<i))) continue;
+        const Artifact *previous = NULL;
+        if (custom) {
+            if (old.state == READY && (i < 3 || compatible_partition(&old,target,i)))
+                previous = artifact(&old.image,i);
+        } else previous = resident(&old, i);
         if (!force && previous && !memcmp(part, previous, sizeof(*part))) {
-            /* Revalidate an inactive boot FAT before reactivating it. Linux
-             * modifies and grows P2, so its identity is always the seed. */
-            if (i == 4 || (i == 3 && old.image.part[i].size) || verified(i, part, slots[i].start, NULL))
+            /* Revalidate an inactive boot FAT before reactivating it. P2
+             * can change at runtime, so its identity is always the seed. */
+            if ((!custom && (i == 4 || (i == 3 && old.image.part[i].size))) ||
+                verified(i, part, slots[i].start, NULL))
                 continue;
         }
         if (progress)
@@ -702,11 +912,21 @@ bool install(const Manifest *target, Fetch fetch, bool force, TransferProgress *
             return false;
         }
     }
+    for (unsigned i = 3; custom && i < PROJECT_SLOTS; ++i) {
+        if (!volume_matches(target,i,next.preserved & (1U<<i))) {
+            report_log('E', "Project filesystem geometry mismatch");
+            return false;
+        }
+    }
+    if (!commit_table(target)) {
+        report_log('E', "project partition table commit failed");
+        return false;
+    }
     if (!publish(&next, READY)) {
         report_log('E', "metadata commit failed");
         return false;
     }
-    memcpy(verified_id, target->id, 32);
+    memcpy(verified_id, manifest_id(target), 32);
     just_verified = true;
     report_log('I', "Update verified and committed");
     return true;
@@ -722,6 +942,7 @@ bool restore_local(void)
     Record recovery;
     if (!card_read(LOCAL_LBA, &recovery, 1) || !valid_record(&recovery) || recovery.state != READY)
         return false;
+    if (custom_layout(&recovery.image)) return false;
     for (unsigned i = 1; i < SLOTS; ++i)
         if (recovery.image.part[i].size)
             return false;

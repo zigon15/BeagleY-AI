@@ -25,7 +25,7 @@ typedef struct {
     uint64_t empty_polls, requests, rx_bytes, rx_usec;
     uint32_t mhz;
     uint64_t write, read, verify, retry, elapsed;
-    WriteStats files[5];
+    WriteStats files[6];
     uint32_t packets, duplicates, rejected, retries, missing, overlap_packets;
     uint64_t verified, written, read_bytes, overlap_hash;
     uint32_t chunks, bad_chunks;

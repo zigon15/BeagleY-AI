@@ -1,6 +1,7 @@
 """Wire format, bootstrap provisioning and deployment service for WKUP R5F."""
 
 import errno
+import copy
 import hashlib
 import hmac
 import ipaddress
@@ -27,6 +28,11 @@ PORT = int(CONFIG.pop("PORT"))
 LAYOUT = {k: int(v, 0) for k, v in CONFIG.items()}
 LAYOUT_TAG = f"Netboot layout: 0x{LAYOUT['DISK_ID']:08x}"
 SOURCE_TAG = "Source sd.img SHA-256: "
+DATA_TAG = "Netboot payload: RTOS data.img"
+DATA_FILE = "data.img"
+SPEC_TAG = "Netboot partitions: "
+P4_FILE = "p4.img"
+P4_OP = 9
 # Slot 4 extends to the end of the card. END_LBA only sizes the flash template.
 SLOTS = (
     ("tiboot3.bin", "RAW_LBA", "LOCAL_LBA"),
@@ -60,6 +66,37 @@ GRANT = 256
 MAX_CREDIT_PACKETS = 384
 
 
+def slot_names(data=False, custom=False):
+    """P2 has one wire identity. Linux and RTOS cannot both own it."""
+    names = tuple(file if end or not data else DATA_FILE for file, _, end in SLOTS)
+    return names + (P4_FILE,) if custom else names
+
+
+def part_index(op):
+    return 5 if op == P4_OP else op-1
+
+
+def uses_data(parts):
+    return bool(parts[4] and parts[3] and not parts[1] and not parts[2])
+
+
+def project_manifest(name, parts, spec):
+    """v6 extends the authenticated v4 prefix with P4 and three size/type/policy tuples."""
+    import flash
+    ranges = flash.project_ranges(spec, LAYOUT["PROJECT_LBA"], 0xffffffff)
+    if len(parts) != 6 or bool(parts[1]) != bool(parts[2]):
+        raise ValueError("Incomplete project partition set")
+    loaders = {slot[0]: data for slot, data in zip(SLOTS[:3], parts) if data}
+    body = b"BYAI-v06" + manifest(name, loaders)[8:48+3*ARTIFACT.size]
+    for (kind, start, size), (fixed, _, _, _), data in zip(ranges, flash.PARTITION.iter_unpack(spec), parts[3:]):
+        if bool(kind) != bool(data) or len(data) > size*512 or len(data) % 512:
+            raise ValueError("Invalid partition artifact size")
+        flash.check_volume(data[:2048],kind,start,fixed,len(data))
+        body += ARTIFACT.pack(len(data), hashlib.sha256(data).digest() if data else b"")
+    body += spec
+    return body + hashlib.sha256(body).digest()
+
+
 def read_key(path):
     key = path.read_bytes()
     if len(key) != 32:
@@ -81,11 +118,15 @@ def manifest(name, parts):
     if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,31}", name):
         raise ValueError(f"Invalid deployment name: {name}")
     body = PREFIX.pack(b"BYAI-v04", name.encode(), LAYOUT["DISK_ID"])
-    for filename, _, _ in SLOTS:
+    project_data = DATA_FILE in parts
+    if project_data and ("boot.img" not in parts or
+                         any(key in parts for key in ("tispl.bin", "u-boot.img", "rootfs.ext4"))):
+        raise ValueError("RTOS data.img requires boot.img and exclusive ownership of P2")
+    for filename, limit in zip(slot_names(project_data), LIMITS.values()):
         data = parts.get(filename, b"")
-        if (filename in parts and not data) or len(data) > LIMITS[filename]:
+        if (filename in parts and not data) or len(data) > limit:
             raise ValueError(f"Invalid size for {filename}")
-        if filename == "tiboot3.bin" and (len(data) < 512 or not data.startswith(b"\x30\x82")):
+        if filename == "tiboot3.bin" and (len(data) < 512 or data[:2] != b"\x30\x82"):
             raise ValueError("Expected a ROM boot image with an X.509 header")
         body += ARTIFACT.pack(len(data), hashlib.sha256(data).digest() if data else b"")
     return body + hashlib.sha256(body).digest()
@@ -245,16 +286,30 @@ def read_bundle(name, folder):
     if not compatible(info):
         raise ValueError(f"Incompatible or missing netboot layout in {folder}/build-info.txt; expected {LAYOUT_TAG}")
     parts = {}
-    for filename, _, _ in SLOTS:
+    project_data = DATA_TAG in info.splitlines()
+    forbidden = "rootfs.ext4" if project_data else DATA_FILE
+    if (folder / forbidden).exists() or any(line.endswith(f"  {forbidden}") for line in info.splitlines()):
+        raise ValueError("Conflicting or undeclared P2 artifact")
+    if project_data and not (folder / DATA_FILE).is_file():
+        raise ValueError("Missing RTOS data.img")
+    layouts = [line[len(SPEC_TAG):] for line in info.splitlines() if line.startswith(SPEC_TAG)]
+    if layouts and (len(layouts) != 1 or not re.fullmatch("[0-9a-f]{48}", layouts[0])):
+        raise ValueError("Malformed project layout")
+    spec = bytes.fromhex(layouts[0]) if layouts else None
+    names = slot_names(project_data, bool(spec))
+    if not spec and (folder / P4_FILE).exists():
+        raise ValueError("P4 requires a project layout")
+    for i, filename in enumerate(names):
+        limit = LIMITS["rootfs.ext4"] if spec and i >= 3 else LIMITS[SLOTS[i][0]]
         path = folder / filename
         if not path.exists() and not any(line.endswith(f"  {filename}") for line in info.splitlines()):
             continue
-        if not path.is_file() or not 0 < path.stat().st_size <= LIMITS[filename]:
+        if not path.is_file() or not 0 < path.stat().st_size <= limit:
             raise ValueError(f"Bad size: {path}")
         # Converted files are published by directory rename. A mapping pins
         # that inode for active sessions, even after the next repack. Snapshot
         # manually supplied bundles separately; they may be rewritten in place.
-        if filename == "rootfs.ext4":
+        if i >= 4:
             with path.open("rb") as src:
                 if SOURCE_TAG in info:
                     data = mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ)
@@ -269,11 +324,14 @@ def read_bundle(name, folder):
         verify_checksum(info, path, hashlib.sha256(data).hexdigest())
         parts[filename] = data
     # Converted artifacts are already final: serve exactly the bytes in build-info.
-    if "rootfs.ext4" in parts and SOURCE_TAG not in info:
+    if "rootfs.ext4" in parts and SOURCE_TAG not in info and not spec:
         if "boot.img" not in parts:
             raise ValueError("Linux rootfs.ext4 requires a boot.img with extlinux configuration")
         parts["boot.img"] = linux_boot_image(parts["boot.img"])
-    return manifest(name, parts), tuple(parts.get(file, b"") for file, _, _ in SLOTS)
+    ordered = tuple(parts.get(file, b"") for file in names)
+    if spec and (project_data != uses_data(ordered) or (ordered[1] and spec[12] != 0x83)):
+        raise ValueError("Project boot chain and P2 contents disagree")
+    return (project_manifest(name, ordered, spec) if spec else manifest(name, parts)), ordered
 
 
 class Responder:
@@ -288,6 +346,33 @@ class Responder:
         self.force, self.window, self.block_size = int(force), window, block_size
         self.inflight_kib = inflight_kib
 
+    def for_card(self, blocks):
+        if not self.desc.startswith(b"BYAI-v06"):
+            return self
+        import flash
+        spec = self.desc[288:312]
+        if not blocks:
+            raise ValueError("Custom layouts require a Boot Manager with project layout support")
+        ranges = flash.project_ranges(spec, LAYOUT["PROJECT_LBA"], blocks)
+        parts = list(self.parts)
+        for i, (kind, start, size) in enumerate(ranges):
+            seed = parts[i+3]
+            if len(seed) > size*512:
+                raise ValueError("Project image exceeds card capacity")
+            if kind == 12 and struct.unpack_from("<I", seed, 32)[0] != size:
+                parts[i+3] = memoryview(flash.grow_fat32(seed, start, size))
+        if all(a is b for a, b in zip(parts, self.parts)):
+            return self
+        instance = copy.copy(self)
+        instance.parts = tuple(parts)
+        name = self.desc[8:40].split(b"\0")[0].decode("ascii")
+        instance.desc = project_manifest(name, instance.parts, spec)
+        instance.build = instance.desc[-32:]
+        return instance
+
+    def data_op(self, op):
+        return 1 <= op <= 5 or (op == P4_OP and len(self.parts) == 6)
+
     def sign(self, data):
         mac = self.mac.copy()
         mac.update(data)
@@ -300,14 +385,14 @@ class Responder:
         if not hmac.compare_digest(packet[-32:], self.sign(body)):
             return None
         magic, session, op, build, offset, mask = HEADER.unpack(body)
-        grant = GRANT < op <= GRANT + len(self.parts)
+        grant = self.data_op(op-GRANT)
         if magic != (b"BYQ5" if grant else REQUEST):
             return None
         if op == 0:
             capacity = (mask >> 8) & 255  # KiB per receive buffer
             mode = mask & (0xff ^ STREAM)
             sample = mask >> 16
-            if (offset or any(build) or capacity not in WINDOWS
+            if ((offset and not LAYOUT["END_LBA"] <= offset <= 0xffffffff) or any(build) or capacity not in WINDOWS
                     or (sample and (mode not in (BENCHMARK, BENCHMARK | PLAIN_RX, BENCHMARK | SCRATCH | LOOP)
                                     or sample not in (64, 256, 1024)))
                     or mode not in (0, BENCHMARK, BENCHMARK | PLAIN_RX, BENCHMARK | SCRATCH,
@@ -324,18 +409,18 @@ class Responder:
                 flags |= LARGE_BLOCK
             elif self.block_size == 1344:
                 flags |= MAX_BLOCK
-            return session, op, 0, flags
+            return session, op, offset, flags
         if build != self.build:
             return None
         block = self.block_size
         if grant:
-            if not 1 <= mask <= 64 or offset % block or offset >= len(self.parts[op - GRANT - 1]):
+            if not 1 <= mask <= 64 or offset % block or offset >= len(self.parts[part_index(op-GRANT)]):
                 return None
-        elif 1 <= op <= len(self.parts):
+        elif self.data_op(op):
             # A logical window may span several 32-bit selective requests.
             if offset % block or not 0 < mask < 1 << min(self.window, 32):
                 return None
-            if offset + (mask.bit_length() - 1) * block >= len(self.parts[op - 1]):
+            if offset + (mask.bit_length() - 1) * block >= len(self.parts[part_index(op)]):
                 return None
         elif op not in (DONE, FAILED, BENCH_DONE) or offset or mask:
             return None
@@ -346,7 +431,7 @@ class Responder:
         block = self.block_size
         if op & GRANT:
             slot = op - GRANT
-            size = len(self.parts[slot - 1])
+            size = len(self.parts[part_index(slot)])
             if not transfer or transfer.block != block or not transfer.accepts(request, size):
                 return
             # Reuse the exact v4 payload/proof encoder, including final tails.
@@ -356,13 +441,13 @@ class Responder:
                 n = min(step, (stop - pos + block - 1) // block)
                 yield from self.packets((session, slot, pos, (1 << n) - 1), transfer)
             return
-        if op == 0 or op > len(self.parts):
+        if not self.data_op(op):
             packet = HEADER.pack(REPLY, session, op, self.build, 0, mask)
             if not op:
                 packet += self.desc
             yield 0, packet + self.sign(packet)
             return
-        data = self.parts[op - 1]
+        data = self.parts[part_index(op)]
         if not transfer or transfer.block != block or not transfer.accepts(request, len(data)):
             return
         chunk = transfer.window * block
@@ -395,8 +480,9 @@ def replies(request, key, desc, parts, force, window=DEFAULT_WINDOW, block_size=
 class TransferProgress:
     """Track unique payload bytes for one board's deployment session."""
 
-    def __init__(self, session, flags):
+    def __init__(self, session, flags, project_data=False):
         self.session = session
+        self.names = slot_names(project_data, True)
         self.flags = flags
         self.block = 1344 if flags & MAX_BLOCK else 1280 if flags & LARGE_BLOCK else BLOCK
         self.window = (flags >> 8) & 255
@@ -468,7 +554,7 @@ class TransferProgress:
             # A partially constructed tqdm cannot be closed safely on Ctrl-C.
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
             try:
-                bar = tqdm(desc=f"{client}: {SLOTS[op - 1][0]}", total=total, unit="B",
+                bar = tqdm(desc=f"{client}: {self.names[part_index(op)]}", total=total, unit="B",
                            unit_scale=True, dynamic_ncols=True, file=sys.stdout,
                            bar_format="{l_bar}{bar}| {n_fmt}B/{total_fmt}B [{elapsed}<{remaining}, {rate_fmt}]")
                 self.files[op] = bar, bytearray((total + self.block - 1) // self.block)
@@ -501,7 +587,7 @@ class TransferProgress:
             average = (self.last_request - self.started) / max(1, self.requests - 1)
             for op, (start, end) in self.file_times.items():
                 size = self.files[op][0].n
-                text += f"\n  {SLOTS[op-1][0]}: {size / (1<<20) / max((end-start)/1e9, 1e-9):.2f} MiB/s"
+                text += f"\n  {self.names[part_index(op)]}: {size / (1<<20) / max((end-start)/1e9, 1e-9):.2f} MiB/s"
             text += f"\n  {self.proofs} authenticated chunk hashes sent (including retries)"
             text += (f"\n  {self.requests} requests ({self.duplicate_requests} repeats), "
                      f"{self.packets} packets ({self.repeats} retransmitted, {100*self.repeats/self.packets:.2f}%)"
@@ -597,16 +683,23 @@ def serve(name, latest, network, *, pace_us=0, stats=False, batch=True, batch_si
                         if progress is not None:
                             progress.close()
                             server = latest()
-                        progress = TransferProgress(session, mask)
+                        try:
+                            if not mask & BENCHMARK:
+                                server = server.for_card(offset)
+                        except (ValueError, struct.error) as error:
+                            active.pop(peer, None)
+                            tqdm.write(f"@WARN {client}: {error}")
+                            continue
+                        progress = TransferProgress(session, mask, uses_data(server.parts))
                         progress.last_request = received
                         active[peer] = server, progress
                         tqdm.write(f"{client}: requested manifest (v{5 if mask & STREAM else 4}, "
                                     f"{progress.window} x {progress.block} bytes)")
                 elif progress is None or progress.session != session:
                     continue
-                elif op & GRANT or op <= len(server.parts):
+                elif op & GRANT or server.data_op(op):
                     op &= ~GRANT
-                    size = len(server.parts[op - 1])
+                    size = len(server.parts[part_index(op)])
                     if not progress.accepts(parsed, size):
                         continue
                     total = progress.total(size)
@@ -616,7 +709,7 @@ def serve(name, latest, network, *, pace_us=0, stats=False, batch=True, batch_si
                 ready = clock()
                 for group in packet_groups(server.packets(parsed, progress), progress.block, batch, batch_size):
                     progress.preparation += clock() - ready
-                    if (pace_us or rate_mbps) and 1 <= op <= len(server.parts) and progress.last_send is not None:
+                    if (pace_us or rate_mbps) and server.data_op(op) and progress.last_send is not None:
                         start = clock()
                         deadline = progress.last_send + (progress.delay if rate_mbps else pace_us * 1000)
                         # Sleeping for tens of microseconds overshoots significantly on Linux.

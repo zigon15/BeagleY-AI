@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import netboot
+import flash
 from projects.netboot import deploy, image
 
 TOOLS = deploy.HERE.parents[1] / "sdk/mtools/usr/bin"
@@ -76,6 +77,69 @@ class ImageTests(unittest.TestCase):
         with self.sd.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
         self.info.write_text(f"{checksum}  sd.img\n")
+
+    def add_data(self, payload):
+        with self.sd.open("r+b") as disk:
+            start = disk.seek(0, 2)//512
+            disk.write(payload)
+            disk.seek(462)
+            disk.write(struct.pack("<B3xB3xII", 0, 0xda, start, len(payload)//512))
+        self.sign()
+        self.info.write_text(self.info.read_text()+deploy.DATA_TAG+"\n")
+        return start
+
+    def test_project_data_conversion_and_standalone_expansion(self):
+        self.make_sd()
+        data = b"MODEL012"*1024
+        start = self.add_data(data)
+        desc, parts = self.prepare()
+        self.assertTrue(deploy.uses_data(parts))
+        self.assertEqual(parts[1:3], (b"", b""))
+        self.assertEqual(parts[-1], data)
+        self.assertEqual((self.cache / "data.img").read_bytes(), data)
+        self.assertFalse((self.cache / "rootfs.ext4").exists())
+        self.assertEqual(fat("mcopy", self.cache / "boot.img", "::app", "-"), APP)
+        self.assertEqual(self.prepare(), (desc, parts))
+        (self.cache / "data.img").write_bytes(b"damaged")
+        self.assertEqual(self.prepare()[1][-1], data)
+        with self.sd.open("rb") as source, tempfile.TemporaryFile() as card:
+            flash.write_project_data(source, card, 32 << 30)
+            self.assertEqual(card.tell(), 512)
+            card.seek(470)
+            self.assertEqual(struct.unpack("<II", card.read(8)), (start, (32 << 21)-start))
+            card.seek(start*512)
+            self.assertEqual(card.read(), data)
+        with self.assertRaisesRegex(ValueError, "exclusive"):
+            deploy.manifest("rtos", {"tiboot3.bin": LOADER, "boot.img": APP,
+                                     "rootfs.ext4": data, "data.img": data})
+
+    def test_project_data_requires_explicit_marker_and_valid_geometry(self):
+        self.make_sd()
+        self.info.write_text(self.info.read_text()+deploy.DATA_TAG+"\n")
+        with self.assertRaisesRegex(ValueError, "Missing RTOS"):
+            self.prepare()
+        self.add_data(bytes(4096))
+        self.sign()
+        with self.assertRaises(ValueError):
+            self.prepare()
+        for offset, value in [(466, b"\x83"), (470, struct.pack("<I", 4096)),
+                              (474, struct.pack("<I", 100000))]:
+            with self.sd.open("r+b") as disk:
+                disk.seek(offset)
+                before = disk.read(len(value))
+                disk.seek(offset)
+                disk.write(value)
+            self.sign()
+            self.info.write_text(self.info.read_text()+deploy.DATA_TAG+"\n")
+            with self.assertRaisesRegex(ValueError, "Invalid RTOS"):
+                self.prepare()
+            with self.sd.open("rb") as source, tempfile.TemporaryFile() as card:
+                with self.assertRaises(RuntimeError):
+                    flash.write_project_data(source, card, 32 << 30)
+                self.assertEqual(card.seek(0, 2), 0)
+            with self.sd.open("r+b") as disk:
+                disk.seek(offset)
+                disk.write(before)
 
     def prepare(self):
         project, source = deploy.bundles(self.root)["sample"]

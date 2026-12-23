@@ -3,7 +3,6 @@ set -euo pipefail
 export PATH="$PATH:$(realpath ../../sdk)/mtools/usr/bin"
 # Give unchanged staging trees the same on-disk identity on every repack.
 export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1735689600
-root_uuid="${PARTITION_ID#0x}-0000-4000-8000-000000000002"
 tmp=$(mktemp -d "$OUT/.package.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 root="$tmp/work/stage/rootfs"
@@ -23,16 +22,6 @@ install_wifi_firmware() {
         ./usr/lib/firmware/ti-connectivity/cc33xx{_2nd_loader,_fw,-conf}.bin
     install -Dm644 "$SDK/licenses/aarch64/cc33xx-fw/LICENCE" "$root/usr/share/doc/cc33xx-fw/copyright"
     install -Dm644 "$SDK/licenses/allarch/wireless-regdb/LICENSE" "$root/usr/share/doc/wireless-regdb/copyright"
-}
-
-fill_boot_partition() {
-    local fat="$1@@1048576" boot_mib=$2 entry
-    mformat -i "$fat" -T "$((boot_mib * 2048))" -H 2048 -F -N "$PARTITION_ID" -v BOOT ::
-    mcopy -i "$fat" "$boot/tiboot3.bin" ::
-    shopt -s dotglob
-    for entry in "$boot"/*; do
-        [[ $entry == "$boot/tiboot3.bin" ]] || mcopy -s -i "$fat" "$entry" ::
-    done
 }
 
 # Finish every requested artifact before publishing. The Makefile holds the
@@ -76,23 +65,11 @@ install_boot_firmware
 install -m 0644 "$kernel/Image" "$kernel/$DTB" "$boot/"
 
 # Keep room for the journal and package updates before the first growfs.
-read -r boot_used _ < <(du -sm "$boot")
 read -r root_used _ < <(du -sm "$root")
-boot_mib=$((boot_used + 8))
 root_mib=$(((root_used + root_used / 6 + 255) / 256 * 256))
-if ((boot_mib < 64)); then boot_mib=64; fi
 image="$tmp/sd/sd.img"
-truncate -s "$((1 + boot_mib + root_mib))M" "$image"
-sfdisk --quiet "$image" <<MBR
-label: dos
-label-id: $PARTITION_ID
-start=2048, size=$((boot_mib * 2048)), type=c, bootable
-start=$(((1 + boot_mib) * 2048)), size=$((root_mib * 2048)), type=83
-MBR
-fill_boot_partition "$image" "$boot_mib"
-E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH mkfs.ext4 -q -F -b 4096 -L rootfs -U "$root_uuid" \
-    -E "offset=$(((1 + boot_mib) * 1048576)),hash_seed=$root_uuid,lazy_itable_init=0,lazy_journal_init=0" \
-    -d "$root" "$image" "$((root_mib * 256))"
+python3 -B ../netboot/partitions.py "$image" --disk-id "$PARTITION_ID" \
+    --p1 "$boot" --p2 "$root" --root-mib "$root_mib"
 
 state=clean
 if [[ -n $(git status --porcelain) ]]; then state=dirty; fi

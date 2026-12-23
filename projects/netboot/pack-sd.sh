@@ -88,6 +88,7 @@ python3 -B deploy.py provision "$image" "$work/stage/raw/tiboot3.bin" "$work/sta
     echo "Netboot layout: $DISK_ID"
     echo "Netboot sizing: P2 at card end"
     echo "Netboot protocol: 4"
+    echo "Boot Manager manifests: 4 (legacy), 6 (project layouts)"
     echo "BeagleY-AI HS-FS WKUP R5F V2 template: P1 project $PROJECT_LBA, P2 rootfs $ROOT_LBA, P3 updater $FAT_LBA (active)"
     echo "LBAs: raw $RAW_LBA, recovery $LOCAL_LBA, metadata $META0 and $META1"
 } >> "$info"
@@ -96,6 +97,6 @@ for dir in "$work/stage/raw" "$work/stage/local"; do
     (cd "$dir" && sha256sum tiboot3.bin >> build-info.txt)
 done
 publish
-echo "Packaged netboot protocol v4: $out/sd.img (fixed P3 at LBA $FAT_LBA; select netboot in sudo ./flash.py to expand P2)"
+echo "Packaged netboot v4/v6: $out/sd.img (fixed P3 at LBA $FAT_LBA)"
 echo "Boot Manager UART 1000000 8N1: Enter boots the installed project; 'l' installs Recovery Firmware."
 echo "./netboot.py netboot serves Test Firmware on $SERVER:$PORT/udp."

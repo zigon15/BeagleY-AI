@@ -286,7 +286,7 @@ void report_metrics(void)
                  last.overlap_packets, (unsigned)(last.overlap_hash / KIB), last.mhz ? us(last.overlap) : 0);
         progress_write(line);
     }
-    static const char *const names[] = {"tiboot3.bin", "tispl.bin", "u-boot.img", "boot.img", "rootfs.ext4"};
+    static const char *const names[] = {"tiboot3.bin", "tispl.bin", "u-boot.img", "boot.img", "P2", "P4"};
     uint64_t physical = 0;
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         const WriteStats *s = &last.files[i];

@@ -386,10 +386,10 @@ static bool request(unsigned op, uint64_t offset, unsigned mask)
     Header h = {.magic = "BYQ4", .session = session, .op = op, .offset = offset, .mask = mask};
     if (op & GRANT) h.magic[3] = '5';
     if (op != MANIFEST)
-        memcpy(h.id, target.id, 32);
+        memcpy(h.id, manifest_id(&target), 32);
     memcpy(tx + DATA, &h, sizeof(h));
     sign_packet(tx + DATA, sizeof(h), tx + DATA + sizeof(h));
-    bool data = (op & ~GRANT) >= 1 && (op & ~GRANT) <= SLOTS;
+    bool data = ((op & ~GRANT) >= 1 && (op & ~GRANT) <= SLOTS) || (op & ~GRANT) == P4_OP;
     uint32_t t = stamp();
     bool sent = send_udp(sizeof(h) + 32, false, data);
     if (data) {
@@ -431,10 +431,10 @@ static unsigned reply(unsigned op, Header *h)
     const uint8_t *body = rx + DATA;
     memcpy(h, body, sizeof(*h));
     if (memcmp(h->magic, "BYR4", 4) || h->session != session || h->op != op ||
-        (op && memcmp(h->id, target.id, 32)))
+        (op && memcmp(h->id, manifest_id(&target), 32)))
         return 0;
     /* Payload is tentative until fetch() verifies the entire chunk. */
-    if (op >= 1 && op <= SLOTS)
+    if ((op >= 1 && op <= SLOTS) || op == P4_OP)
         return len - sizeof(*h);
     if (len < sizeof(*h) + 32 || !authenticated(body, len - 32))
         return 0;
@@ -528,7 +528,7 @@ static void begin_window(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t
 {
     memset(&window, 0, sizeof(window));
     window.dest = dest;
-    window.op = slot + 1;
+    window.op = slot_op(slot);
     window.offset = offset;
     window.bytes = bytes;
     window.packets = (bytes + payload - 1) / payload;
@@ -753,7 +753,7 @@ static bool fetch(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
 {
     if (!window.dest)
         begin_window(slot, offset, dest, bytes);
-    if (window.dest != dest || window.offset != offset || window.bytes != bytes || window.op != slot + 1)
+    if (window.dest != dest || window.offset != offset || window.bytes != bytes || window.op != slot_op(slot))
         return false;
     for (unsigned attempt = 0; ; ++attempt) {
         if (!fill_window())
@@ -807,10 +807,10 @@ static unsigned scratch;
 static bool receive_sample(void)
 {
     unsigned slot = 0;
-    for (unsigned i = 1; i < SLOTS; ++i)
-        if (target.part[i].size > target.part[slot].size)
+    for (unsigned i = 1; i < slot_count(&target); ++i)
+        if (artifact(&target,i)->size > artifact(&target,slot)->size)
             slot = i;
-    file_size = target.part[slot].size;
+    file_size = artifact(&target,slot)->size;
     uint32_t limit = (8U << 20) / payload * payload;
 #ifdef NETBOOT_RTOS
     if (scratch != 1) limit = (sampleMiB << 20) / payload * payload;
@@ -842,7 +842,7 @@ static bool receive_sample(void)
 #ifndef NETBOOT_RTOS
 static bool fetch_artifact(unsigned slot, uint64_t offset, uint8_t *dest, uint32_t bytes)
 {
-    file_size = target.part[slot].size;
+    file_size = artifact(&target,slot)->size;
     return fetch(slot, offset, dest, bytes);
 }
 #endif
@@ -871,17 +871,21 @@ static bool negotiate(bool benchmark, bool profile, bool *force)
             offer = (capacity << 8) | mode;
         }
 #endif
-        if (!request(MANIFEST, 0, offer)) {
+        /* Advertise capacity for card-sized FAT volumes. Legacy servers
+         * only accept a zero offset; retry those after the first offers. */
+        uint32_t capacity_offer = retry < 2 && !benchmark ? card_capacity() : 0;
+        if (!request(MANIFEST, capacity_offer, offer)) {
             report_log('E', "Manifest request failed");
             return false;
         }
         uint32_t start = milliseconds();
         while (milliseconds() - start < 500) {
             Header h;
-            if (reply(MANIFEST, &h) != sizeof(target) || h.offset)
+            unsigned bytes = reply(MANIFEST, &h);
+            if ((bytes != LEGACY_SIZE && bytes != sizeof(target)) || h.offset)
                 continue;
-            memcpy(&target, rx + DATA + sizeof(h), sizeof(target));
-            if (memcmp(h.id, target.id, 32)) {
+            memcpy(&target, rx + DATA + sizeof(h), bytes);
+            if (bytes != manifest_size(&target) || memcmp(h.id, manifest_id(&target), 32)) {
                 report_log('E', "Manifest ID mismatch");
                 return false;
             }
