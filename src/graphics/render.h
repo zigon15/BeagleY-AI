@@ -31,6 +31,9 @@ typedef struct {
     unsigned back;
     bool open;
     bool copyFailed;
+    /* Prefer the display plane for eligible fullscreen RGB images when
+     * bind is available. Paired NV12 captures use bindCapture independently. */
+    bool directScale;
     DmaQueue *dma;
     bool (*bind)(unsigned slot, FrameHandle image);
     bool (*bindCapture)(unsigned slot, FrameHandle source);

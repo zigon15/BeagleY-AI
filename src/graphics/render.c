@@ -216,13 +216,15 @@ void renderInit(Renderer *r, Surface front, Surface back, Surface third,
     r->background = background;
     r->offscreen = offscreen;
     r->back = 1;
+    r->directScale = DEFAULT_DIRECT_SCALE;
     memset(background, 0, sizeof(Surface));
     memset(offscreen, 0, sizeof(Surface));
 }
 
 static bool bindImage(Renderer *r, const Batch *f)
 {
-    if (!r->bind || !(f->flags & BEGIN_FRAME) || !(f->flags & END_FRAME) || f->commands < 2 ||
+    if (!r->directScale || !r->bind) return false;
+    if (!(f->flags & BEGIN_FRAME) || !(f->flags & END_FRAME) || f->commands < 2 ||
         f->cmd[0].op != CAMERA_VIEW || gfxBorrowsImage(&f->cmd[0]) || f->cmd[1].op != IMAGE) return false;
     const Command *cmd = &f->cmd[1];
     ImageDraw d = cmd->image;

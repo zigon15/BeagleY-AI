@@ -31,7 +31,8 @@ static void transitions(void)
     assert(!presentVsync(&p,true) && p.front == 0 && p.armed == second);
     assert(presentVsync(&p,false) && p.front == second && p.live);
     assert(presentAcquire(&p) == 0);
-    assert(presentQueue(&p,PRESENT_FIFO) == QUEUE_FULL);
+    assert(DEFAULT_PRESENT_MODE == PRESENT_FIFO && DEFAULT_PRESENT_MODE == 0);
+    assert(presentQueue(&p,DEFAULT_PRESENT_MODE) == QUEUE_FULL);
     assert(presentArm(&p) == first && p.drawing == 0);
     assert(presentQueue(&p,PRESENT_FIFO) == QUEUED);
     assert(presentVsync(&p,false) && p.front == first);

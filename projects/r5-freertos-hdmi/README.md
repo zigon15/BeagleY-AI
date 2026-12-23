@@ -77,8 +77,9 @@ threshold defaults to 50% and limits the overlay to 16 boxes.
 The [DMA queue](../../src/core/dma/transfer.h) can overlap a strided image
 copy with drawing elsewhere on the surface. Completion precedes the next
 overlapping draw and the batch acknowledgement. A timeout holds both
-buffers until reset. The optional DSS scaler pins each fullscreen snapshot
-until its replacement reaches VSync.
+buffers until reset. By default, DSS scales fullscreen 960×540 RGB snapshots
+to 1080p and holds each snapshot until its replacement reaches VSync.
+The MCU draws annotations on a separate transparent plane.
 
 On BeagleY-AI, the YOLOX Nano dashboard averaged **7.135 ms** for rendering
 and cache cleaning with DMA, versus 23.613 ms with CPU copies. In separate

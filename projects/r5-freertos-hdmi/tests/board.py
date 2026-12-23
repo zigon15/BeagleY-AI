@@ -57,7 +57,7 @@ def dashboard(port, log):
         port.timeout = previous
         if ready:
             for text in ("ai overlay on", "ai resume", "ai fullscreen off",
-                         "display direct off", "ai line 50", "mode fifo"):
+                         "display direct on", "ai line 50", "mode fifo"):
                 command(port, log, text)
 
 

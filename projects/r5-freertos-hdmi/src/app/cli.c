@@ -679,7 +679,7 @@ static void execute(enum Input command, const CommandLine *line)
         rtosPrintf("@INFO HDMI commands:\r\n"
                    "-{I} dma status|channels|stats|profile|bench, dma mode auto|cpu|dma\r\n"
                    "-{I} memory status|pools|stats, display status|planes|stats\r\n"
-                   "-{I} display direct on|off  DSS fullscreen RGB scaling (experimental)\r\n"
+                   "-{I} display direct on|off  DSS fullscreen RGB scaling (default on)\r\n"
                    "-{I} gfx status|profile|stats|bench\r\n"
                    "-{I} status   Display state, FPS and timing\r\n"
                    "-{I} clocks   Last DSS1 setup and clock readbacks\r\n"

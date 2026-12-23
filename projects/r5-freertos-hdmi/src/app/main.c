@@ -165,6 +165,7 @@ void reportDisplay(void)
                "-{I} %s, pixel clock %s, bridge %s\r\n"
                "-{I} Cached commands, batches submitted %u, consumed %u\r\n"
                "-{I} Triple buffering (%s): rendered %u, presented %u, discarded %u\r\n"
+               "-{I} Fullscreen DSS scaling %s\r\n"
                "-{I} VSync %u, repeated %u, underflows %u\r\n"
                "-{I} DSS FIFO sizes %u/%u, VID/VIDL1 underruns %u/%u, sync lost %u, last fault at VSync %u\r\n"
                "-{I} Last render + cache clean: %u us, submit to render start: %u us\r\n"
@@ -172,7 +173,8 @@ void reportDisplay(void)
                stateName(), pixel, bridge,
                MAILBOX->graphics.submitted, MAILBOX->graphics.consumed,
                MAILBOX->display.mode == PRESENT_FIFO ? "VSync-paced FIFO" : "mailbox", drawn, count, MAILBOX->display.discarded,
-                MAILBOX->display.vsyncs, MAILBOX->display.repeated, MAILBOX->display.underflows,
+               MAILBOX->directScale ? "enabled" : "disabled",
+               MAILBOX->display.vsyncs, MAILBOX->display.repeated, MAILBOX->display.underflows,
                MAILBOX->display.fifo[0],MAILBOX->display.fifo[1],
                MAILBOX->display.starvation[0],MAILBOX->display.starvation[1],
                MAILBOX->display.syncLost,MAILBOX->display.lastFault,
@@ -236,7 +238,8 @@ static void plotTask(void *arg)
     previous = ClockP_getTimeUsec();
     if (!startMonitor())
         rtosPrintf("@WARN Could not start WKUP monitor\r\n");
-    MAILBOX->display.mode = PRESENT_FIFO;
+    MAILBOX->display.mode = DEFAULT_PRESENT_MODE;
+    MAILBOX->directScale = DEFAULT_DIRECT_SCALE;
     barrier();
     MAILBOX->services = 1;
     bool cliStarted = false;

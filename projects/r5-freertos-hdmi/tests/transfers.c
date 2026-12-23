@@ -135,6 +135,7 @@ static void testRender(void)
     DmaQueue q = {.backend={start,finish,&sim,NULL},.threshold=4096};
     renderInit(&r,front,back,third,bg,off);
     r.frames = &store;
+    r.bind = bind;
     r.buffers[1].initialized = true;
     r.dma = &q;
     Batch b = {.commands=4,.flags=BEGIN_FRAME|END_FRAME};
@@ -148,11 +149,17 @@ static void testRender(void)
     b.commands = 3;
     assert(renderBatch(&r,&b) && back[WIDTH*HEIGHT/2] == UINT32_MAX);
     assert(renderBatch(&r,&b) && r.reused == 1 && q.stats.completed == 2);
-    r.bind = bind;
-    sim.independent = NULL; /* Fullscreen omits the separate chart command. */
-    b.commands = 2;
+    sim.independent = NULL;
     b.cmd[1].canvas = gfxCanvas(0,0,WIDTH,HEIGHT);
     b.cmd[1].image.dest = (ImageRect){0,0,WIDTH,HEIGHT};
+    /* Fullscreen defaults to a pinned image with a transparent overlay. */
+    assert(renderBatch(&r,&b) && !r.imageOnly && sim.loan->refs[DISPLAY_READER] == 1);
+    assert(back[WIDTH/2] == 0xffabcdef && !back[0]);
+    planeRelease(&loans,&store,1);
+    r.directScale = false;
+    assert(renderBatch(&r,&b) && !sim.loan->refs[DISPLAY_READER] && back[0] == UINT32_MAX);
+    r.directScale = true;
+    b.commands = 2;
     assert(renderBatch(&r,&b) && r.imageOnly && !back[WIDTH*HEIGHT/2]);
     assert(sim.loan->refs[DISPLAY_READER] == 1 && !bind(1,h));
     assert(frameRelease(&store,h,SUBMISSION));

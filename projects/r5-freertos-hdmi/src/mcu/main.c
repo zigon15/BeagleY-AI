@@ -212,7 +212,7 @@ static enum DisplayState renderFrames(uint32_t hz)
             if (!displayAcquire(&frame,&renderer.sample.ticks[BUFFER_WAIT]))
                 return FLIP_ERROR;
             renderer.back = frame.slot;
-            renderer.bind = MAILBOX->directScale ? displayBind : NULL;
+            renderer.directScale = MAILBOX->directScale;
             MAILBOX->graphics.queueUs = gtcToUsec(gtcLow() - MAILBOX->graphics.submitTime[slot], hz);
             /* Mailbox pacing uses first-batch acquisition. Slot ownership
              * remains with MCU until consumed advances in either mode. */
@@ -296,6 +296,7 @@ static void renderTask(void *arg)
         renderInit(&renderer,display.buffers[0],display.buffers[1],display.buffers[2],
                    (void *)BACKGROUND_BASE,(void *)OFFSCREEN_BASE);
         renderer.frames = &MAILBOX->frames;
+        renderer.bind = displayBind;
         renderer.bindCapture = displayBind;
         renderer.dma = &transfers;
         enum DisplayState result = displayStart(&display);
