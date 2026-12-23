@@ -11,14 +11,22 @@ static unsigned linuxMask;
 static Context *active;
 static bool pending;
 static Context *placement;
+static uint32_t bufferBytes;
 
 bool bindBuffers(uint8_t *source, uint8_t *destination)
 {
+    return bindBuffersSized(source, destination, CAPACITY);
+}
+
+bool bindBuffersSized(uint8_t *source, uint8_t *destination, uint32_t bytes)
+{
     if (pending || hw.quarantined || !source || !destination ||
+        !bytes || bytes > SA3UL_PACKET_MAX ||
         (((uintptr_t)source | (uintptr_t)destination) & 127U))
         return false;
     hw.source = source;
     hw.destination = destination;
+    bufferBytes = bytes;
     return true;
 }
 
@@ -82,7 +90,7 @@ bool continueHash(uint32_t bytes)
         hw.stage = "reset to restore full RX buffer";
         return false;
     }
-    if (!hw.ready || hw.retry || pending || !bytes || bytes > CAPACITY || bytes > remaining ||
+    if (!hw.ready || hw.retry || pending || !bytes || bytes > bufferBytes || bytes > remaining ||
         (bytes < remaining && bytes % 64) || (bytes >= 240 && bytes < 256)) {
         hw.stage = "invalid packet length or state";
         return false;
@@ -156,7 +164,7 @@ static bool begin(uint64_t total, uint32_t bytes, Layout layout, bool mcu,
 
 bool startHash(uint64_t total, uint32_t bytes)
 {
-    /* Linux supplies a 16-bit command length. Keep explicit flow 43 for
+    /* Linux supplies a 16-bit command length. Keep explicit flow 35 for
      * both short and long packets. MCU+ carries the full stream bit count. */
     if (total == bytes && total <= UINT16_MAX)
         return begin(total, bytes, LINUX_SHA, false, LINUX_SINGLE, availableContexts(), true, STREAM_TI);
@@ -173,7 +181,7 @@ const char *streamName(StreamMode mode)
 
 bool startStream(uint64_t total, uint32_t bytes, StreamMode mode)
 {
-    if ((unsigned)mode >= STREAM_COUNT || bytes >= total || !bytes || bytes > CAPACITY ||
+    if ((unsigned)mode >= STREAM_COUNT || bytes >= total || !bytes || bytes > bufferBytes ||
         bytes % 64 || (hw.mcuReserved && bytes > SHORT_RX))
         return false;
     return begin(total, bytes, MCU_PLUS, false, LINUX_ATTRIBUTES, availableContexts(), false, mode);
@@ -211,7 +219,7 @@ bool finishPacket(uint8_t digest[DIGEST])
 
     const Packet *rx = &trace.rx;
     /* dmaCollect already checked the physical ring. The J722S default
-     * route echoes 0x3fff in the descriptor even on RX flow 44. */
+     * route echoes 0x3fff in the descriptor even on the bulk RX flow. */
     unsigned flow = flowId(rx);
     bool validFlow = trace.options & DEFAULT_ROUTE ?
                      (flow == DEFAULT_FLOW || flow == BULK_FLOW) : flow == RX_FLOW;

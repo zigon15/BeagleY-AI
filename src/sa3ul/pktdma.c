@@ -14,8 +14,9 @@
 
 #define REG(base, off) (*(volatile uint32_t *)((uintptr_t)(base) + (off)))
 #define DMA TISCI_DEV_DMASS0_PKTDMA_0
-#define TX_RT (CSL_DMASS0_PKTDMA_TCHANRT_BASE + 28U * 0x1000U)
-#define RX_RT(i) (CSL_DMASS0_PKTDMA_RCHANRT_BASE + (22U + (i)) * 0x1000U)
+enum { TX_CHANNEL = 27, RX_CHANNEL = 20 };
+#define TX_RT (CSL_DMASS0_PKTDMA_TCHANRT_BASE + TX_CHANNEL * 0x1000U)
+#define RX_RT(i) (CSL_DMASS0_PKTDMA_RCHANRT_BASE + (RX_CHANNEL + (i)) * 0x1000U)
 #define ENABLE (1U << 31)
 #define ENGINE_STATUS (CSL_SA3_SS0_REGS_BASE + 8U)
 #define CACHE_CONTROL (CSL_SA3_SS0_REGS_BASE + 0x100U)
@@ -25,8 +26,10 @@
 enum { PEER = 0x220, SCI_TIMEOUT = 100000, DMA_TIMEOUT_MS = 250 };
 
 DmaRegion dma __attribute__((section(".sha_dma"), aligned(128)));
+/* MCU+ SA3UL main-domain PSI-L endpoints. Only request pairs through
+ * TISCI; never take over an existing pair or change ring credentials. */
 static const struct { uint32_t src, dst; } links[] = {
-    {0x101c, 0xf501}, {0x7506, 0x9016}, {0x7507, 0x9017}
+    {0x1000 + TX_CHANNEL, 0xf500}, {0x7504, 0x9000 + RX_CHANNEL}, {0x7505, 0x9001 + RX_CHANNEL}
 };
 static unsigned paired;
 static unsigned nextRx[2];
@@ -72,14 +75,14 @@ static void checkAssignments(void)
     /* TISCI returns ranges for this client, not PRIV/PRIVID. In particular
      * a valid assignment does not establish the packet security attributes. */
     static const struct { uint8_t subtype, index; } resources[] = {
-        {TISCI_RESASG_SUBTYPE_PKTDMA_SAUL_TX_1_CHAN, 28},
-        {TISCI_RESASG_SUBTYPE_PKTDMA_SAUL_RX_2_CHAN, 22},
-        {TISCI_RESASG_SUBTYPE_PKTDMA_SAUL_RX_3_CHAN, 23},
-        {TISCI_RESASG_SUBTYPE_PKTDMA_RING_SAUL_TX_1_CHAN, TX_RING},
-        {TISCI_RESASG_SUBTYPE_PKTDMA_RING_SAUL_RX_2_CHAN, RX_RING},
-        {TISCI_RESASG_SUBTYPE_PKTDMA_RING_SAUL_RX_3_CHAN, BULK_RING},
-        {TISCI_RESASG_SUBTYPE_PKTDMA_FLOW_SAUL_RX_2_CHAN, RX_FLOW},
-        {TISCI_RESASG_SUBTYPE_PKTDMA_FLOW_SAUL_RX_3_CHAN, BULK_FLOW}
+        {TISCI_RESASG_SUBTYPE_PKTDMA_SAUL_TX_0_CHAN, TX_CHANNEL},
+        {TISCI_RESASG_SUBTYPE_PKTDMA_SAUL_RX_0_CHAN, RX_CHANNEL},
+        {TISCI_RESASG_SUBTYPE_PKTDMA_SAUL_RX_1_CHAN, RX_CHANNEL + 1},
+        {TISCI_RESASG_SUBTYPE_PKTDMA_RING_SAUL_TX_0_CHAN, TX_RING},
+        {TISCI_RESASG_SUBTYPE_PKTDMA_RING_SAUL_RX_0_CHAN, RX_RING},
+        {TISCI_RESASG_SUBTYPE_PKTDMA_RING_SAUL_RX_1_CHAN, BULK_RING},
+        {TISCI_RESASG_SUBTYPE_PKTDMA_FLOW_SAUL_RX_0_CHAN, RX_FLOW},
+        {TISCI_RESASG_SUBTYPE_PKTDMA_FLOW_SAUL_RX_1_CHAN, BULK_FLOW}
     };
     hw.queried = hw.assigned = 0;
     for (unsigned i = 0; i < sizeof(resources) / sizeof(resources[0]); ++i) {
@@ -132,7 +135,7 @@ static bool ring(unsigned id, uint64_t *memory)
                         TISCI_MSG_VALUE_RM_RING_SIZE_VALID | TISCI_MSG_VALUE_RM_RING_ASEL_VALID
     };
     struct tisci_msg_rm_ring_cfg_resp resp;
-    hw.stage = id == TX_RING ? "TX ring 91" : id == RX_RING ? "RX ring 142" : "RX ring 143";
+    hw.stage = id == TX_RING ? "TX ring 83" : id == RX_RING ? "RX ring 134" : "RX ring 135";
     hw.rc = Sciclient_rmRingCfg(&req, &resp, SCI_TIMEOUT);
     return hw.rc == SystemP_SUCCESS;
 }
@@ -147,7 +150,7 @@ static bool configureFlow(unsigned index)
                         TISCI_MSG_VALUE_RM_UDMAP_FLOW_ERROR_HANDLING_VALID
     };
     struct tisci_msg_rm_udmap_flow_cfg_resp fr;
-    hw.stage = index == RX_FLOW ? "RX flow 43" : "RX flow 44";
+    hw.stage = index == RX_FLOW ? "RX flow 35" : "RX flow 36";
     hw.rc = Sciclient_rmUdmapFlowCfg(&flow, &fr, SCI_TIMEOUT);
     return hw.rc == SystemP_SUCCESS;
 }
@@ -155,22 +158,22 @@ static bool configureFlow(unsigned index)
 static bool channels(void)
 {
     struct tisci_msg_rm_udmap_tx_ch_cfg_req tx = {
-        .nav_id = DMA, .index = 28, .tx_supr_tdpkt = 1,
+        .nav_id = DMA, .index = TX_CHANNEL, .tx_supr_tdpkt = 1,
         .valid_params = TISCI_MSG_VALUE_RM_UDMAP_CH_PAUSE_ON_ERR_VALID |
                         TISCI_MSG_VALUE_RM_UDMAP_CH_TX_SUPR_TDPKT_VALID
     };
     struct tisci_msg_rm_udmap_tx_ch_cfg_resp tr;
-    hw.stage = "TX channel 28";
+    hw.stage = "TX channel 27";
     hw.rc = Sciclient_rmUdmapTxChCfg(&tx, &tr, SCI_TIMEOUT);
     if (hw.rc)
         return false;
     for (unsigned i = 0; i < 2; ++i) {
         struct tisci_msg_rm_udmap_rx_ch_cfg_req rx = {
-            .nav_id = DMA, .index = 22 + i,
+            .nav_id = DMA, .index = RX_CHANNEL + i,
             .valid_params = TISCI_MSG_VALUE_RM_UDMAP_CH_PAUSE_ON_ERR_VALID
         };
         struct tisci_msg_rm_udmap_rx_ch_cfg_resp rr;
-        hw.stage = i ? "RX channel 23" : "RX channel 22";
+        hw.stage = i ? "RX channel 21" : "RX channel 20";
         hw.rc = Sciclient_rmUdmapRxChCfg(&rx, &rr, SCI_TIMEOUT);
         if (hw.rc)
             return false;
@@ -233,6 +236,15 @@ bool dmaOpen(void)
         hw.stage = "PKTDMA in transition or reset";
         return false;
     }
+    checkAssignments();
+    if (hw.assigned != 0xff) {
+        hw.stage = "MAIN SAUL resources not assigned";
+        return false;
+    }
+    if ((REG(TX_RT, 0) | REG(RX_RT(0), 0) | REG(RX_RT(1), 0)) & ENABLE) {
+        hw.stage = "MAIN SAUL channels busy";
+        return false;
+    }
     /* No context memory is touched until an ID is allocated. Retired and
      * immutable slots may survive a clean ring close/open. */
     memset(dma.send, 0, sizeof(dma.send));
@@ -242,23 +254,18 @@ bool dmaOpen(void)
         return false;
     hw.defaultRxRc = -1;
 #ifndef SA3UL_BOOT
-    /* Production uses explicit flow 43, without diagnostic CRED reads. */
+    /* Production uses explicit flow 35, without diagnostic CRED reads. */
     if (!readCredentials())
         return false;
-    /* For 1 KiB packets Linux uses the second nonsecure egress channel's
-     * default flow (J722S k3-psil-am62p.c). Keep ring 142 for explicit flow. */
-    checkAssignments();
-    const unsigned bulkResources = (1U << 2) | (1U << 5) | (1U << 7); /* CH23, ring 143, flow 44 */
-    if ((hw.assigned & bulkResources) == bulkResources) {
-        if (ring(BULK_RING, dma.bulkReceive) && configureFlow(BULK_FLOW))
-            hw.defaultRxRc = 0;
-        else
-            hw.defaultRxRc = hw.rc;
-        hw.rc = 0;
-    }
+    /* Only the lab exercises the second egress channel's default flow. */
+    if (ring(BULK_RING, dma.bulkReceive) && configureFlow(BULK_FLOW))
+        hw.defaultRxRc = 0;
+    else
+        hw.defaultRxRc = hw.rc;
+    hw.rc = 0;
 #endif
     nextRx[0] = nextRx[1] = 0;
-    static const char *const stages[] = {"pair TX1", "pair RX2", "pair RX3"};
+    static const char *const stages[] = {"pair TX0", "pair RX0", "pair RX1"};
     for (; paired < 3; ++paired) {
         struct tisci_msg_rm_psil_pair_req req = {
             .nav_id = TISCI_DEV_DMASS0, .src_thread = links[paired].src, .dst_thread = links[paired].dst

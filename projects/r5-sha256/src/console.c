@@ -53,11 +53,11 @@ static void resourceStatus(void)
         print("-{I} Diagnostic control: %s, PRIV=%u PRIVID=%u\r\n",
               hw.txCred.state == REG_OK ? "TX ring" : "WKUP default (unverified)",
               (hw.attributes >> 8) & 3U, hw.attributes >> 16);
-        print("-{I} Hash contexts: PRIV=0 PRIVID=0, explicit RX flow 43\r\n");
-        print("-{%c} TISCI allocation (bits 0..7: CH28/22/23 rings91/142/143 flows43/44): queried=%02x assigned=%02x\r\n",
+        print("-{I} Hash contexts: PRIV=0 PRIVID=0, explicit RX flow %u\r\n", RX_FLOW);
+        print("-{%c} TISCI allocation (bits 0..7: CH27/20/21 rings83/134/135 flows35/36): queried=%02x assigned=%02x\r\n",
               hw.assigned == 0xff ? 'I' : 'W', hw.queried, hw.assigned);
         if (hw.defaultRxRc)
-            print("-{W} Default RX flow 44 unavailable (rc=%d)\r\n", hw.defaultRxRc);
+            print("-{W} Default RX flow %u unavailable (rc=%d)\r\n", BULK_FLOW, hw.defaultRxRc);
         print("-{I} Context IDs available: %u/%u\r\n",
               (unsigned)__builtin_popcount(availableContexts()), CONTEXTS);
     }
@@ -520,7 +520,7 @@ static bool benchmark(bool runSw, bool runHw)
     memset(timings, 0, sizeof(timings));
     print("-{I} Independent messages, at least 1 MiB per row; verification outside timer\r\n");
     if (runHw)
-        print("-{I} SA3UL: Linux through 65535 bytes, MCU+ above; explicit RX flow 43\r\n");
+        print("-{I} SA3UL: Linux through 65535 bytes, MCU+ above; explicit RX flow %u\r\n", RX_FLOW);
     for (unsigned i = 0; i < sizeof(sizes)/sizeof(*sizes); ++i) {
         unsigned bytes = sizes[i] * 1024, runs = (1048576 + bytes - 1) / bytes;
         uint8_t ref[DIGEST], digest[DIGEST];
@@ -564,7 +564,7 @@ static bool benchmark(bool runSw, bool runHw)
 
 static bool stream(void)
 {
-    print("-{I} MCU+ %s fragmented SHA-256, PRIV=0 PRIVID=0, explicit RX flow 43\r\n", streamName(streamMode));
+    print("-{I} MCU+ %s fragmented SHA-256, PRIV=0 PRIVID=0, explicit RX flow %u\r\n", streamName(streamMode), RX_FLOW);
     /* Submit each fragment and compute its software reference concurrently.
      * Only the final packet may supply the digest of the entire stream. */
     const uint32_t fragments[] = {1024, 42*1024, 84*1024, CAPACITY, 513};
@@ -606,6 +606,68 @@ static bool stream(void)
     if (!match(digest, expected))
         return false;
     print("-{I} Five fragments, one SHA-256 digest: %s\r\n", expected);
+    return true;
+}
+
+/* Run the same data as either one message per row or one per packet.
+ * Only time hardware submission through collection, including cache work. */
+static bool sweep(bool continuous)
+{
+    static const struct { unsigned mib, tail; } rows[] = {
+        {1, 0}, {8, 1}, {64, 55}, {256, 56}, {1024, 513}
+    };
+    print("-{I} %s, changing data checked against mbedTLS, hardware time only\r\n",
+          continuous ? streamName(streamMode) : "Independent packets");
+    for (unsigned row = 0; row < sizeof(rows)/sizeof(*rows); ++row) {
+        const unsigned total = (rows[row].mib << 20) + rows[row].tail;
+        uint64_t elapsed = 0;
+        uint8_t got[DIGEST], ref[DIGEST];
+        mbedtls_sha256_context ctx;
+        mbedtls_sha256_init(&ctx);
+        bool ok = !continuous || !mbedtls_sha256_starts_ret(&ctx, 0);
+        unsigned pos = 0;
+        while (ok && pos < total) {
+            if (cancelled()) {
+                mbedtls_sha256_free(&ctx);
+                abandonStream();
+                print("-{W} Cancelled at byte %u of %u\r\n", pos, total);
+                return true;
+            }
+            unsigned n = total - pos < CAPACITY ? total - pos : CAPACITY;
+            fill(total + pos / CAPACITY);
+            bool final = pos + n == total;
+            ok = continuous ? !mbedtls_sha256_update_ret(&ctx, input, n) &&
+                              (!final || !mbedtls_sha256_finish_ret(&ctx, ref)) : software(n, ref);
+            if (!ok)
+                break;
+            uint64_t start = nowUs();
+            ok = continuous ? (pos ? continueHash(n) : startStream(total, n, streamMode)) &&
+                              finishPacket(got) : hardware(n, got);
+            elapsed += nowUs() - start;
+            if (ok && memcmp(input, output, n)) {
+                stopAccelerator();
+                hw.stage = "sweep payload changed";
+                hw.quarantined = true;
+                ok = false;
+            }
+            if (ok && (!continuous || final) && memcmp(ref, got, DIGEST)) {
+                print("-{E} Digest mismatch\r\n");
+                ok = false;
+            }
+            if (ok)
+                pos += n;
+        }
+        mbedtls_sha256_free(&ctx);
+        if (!ok) {
+            abandonStream();
+            print("-{E} Failed at byte %u of %u\r\n", pos, total);
+            return false;
+        }
+        print("-{I} %u MiB + %u byte%s, %u digest%s verified\r\n", rows[row].mib, rows[row].tail,
+              rows[row].tail == 1 ? "" : "s",
+              continuous ? 1 : (total + CAPACITY - 1) / CAPACITY, continuous ? "" : "s");
+        rate(continuous ? "stream" : "packet", CAPACITY / 1024, total, elapsed);
+    }
     return true;
 }
 
@@ -683,9 +745,11 @@ void executeCommand(const char *s)
         print("-{I} bench    Compare both engines\r\n"
               "-{I} fragments  Compare fragment descriptors against mbedTLS\r\n"
               "-{I} stream   Fragmented SHA-256 with concurrent reference\r\n"
+              "-{I} sweep    Continuous messages through 1 GiB + 513 bytes\r\n"
+              "-{I} soak     Same sizes, independent packet digests\r\n"
               "-{I} large    Stream beyond 4 GiB\r\n"
-              "-{I} stress   Repeat until Ctrl+C\r\n"
-              "-{I} reset    Return to Boot Manager\r\n"
+              "-{I} stress   Repeat until Ctrl+C\r\n");
+        print("-{I} reset    Return to Boot Manager\r\n"
               "-{I} Up/Down history, Left/Right, Home/End, Backspace/Delete, Ctrl+U clear, Ctrl+C cancel\r\n"
               "-{I} help, ?  Show commands\r\n%s", end);
         return;
@@ -707,7 +771,7 @@ void executeCommand(const char *s)
     bool info = detail || !strcmp(s, "status"), setup = !strcmp(s, "probe");
     if (!info && !setup && !sw && !accel && !both && !small && !comparison && !diagnostic && strcmp(s, "test") &&
         strcmp(s, "stream") && strcmp(s, "large") && strcmp(s, "stress") && strcmp(s, "mcu") &&
-        strcmp(s, "fragments")) {
+        strcmp(s, "fragments") && strcmp(s, "soak") && strcmp(s, "sweep")) {
         print("@WARN Unknown command; type help\r\n");
         return;
     }
@@ -742,6 +806,8 @@ void executeCommand(const char *s)
         ok = fragmentTests();
     } else if (!strcmp(s, "stream")) {
         ok = stream();
+    } else if (!strcmp(s, "sweep") || !strcmp(s, "soak")) {
+        ok = sweep(!strcmp(s, "sweep"));
     } else if (!strcmp(s, "large")) {
         ok = large();
     } else {

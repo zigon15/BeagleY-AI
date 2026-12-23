@@ -30,15 +30,22 @@ static bool trial(StreamMode mode, const uint32_t *parts, unsigned count)
             break;
         }
     }
-    if (ok)
+    const char *failure = hw.stage;
+    if (ok) {
         ok = !mbedtls_sha256_finish_ret(&sw, expected) && !memcmp(expected, digest, DIGEST);
+        if (!ok) {
+            /* Some descriptors complete cleanly but hash each packet independently. */
+            failure = !mbedtls_sha256_ret(input, parts[count - 1], expected, 0) &&
+                      !memcmp(expected, digest, DIGEST) ? "final packet only" : "digest mismatch";
+        }
+    }
     mbedtls_sha256_free(&sw);
     if (!ok)
         abandonStream();
     print("-{%c} %-14s %6u bytes %u/%u packets  E/P=%x/%x  %s\r\n", ok ? 'I' : 'E',
           streamName(mode), (unsigned)size, i, count,
           trace.completed ? packetError(&trace.rx) : 0, trace.completed ? psFlags(&trace.rx) : 0,
-          ok ? "PASS" : i == count ? "digest mismatch" : hw.stage);
+          ok ? "PASS" : failure);
     return ok;
 }
 

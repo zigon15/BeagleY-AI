@@ -405,6 +405,27 @@ class ManagerDeploymentTests(DeploymentHarness):
                             LAYOUT["RAW_LBA"] <= lba < lba + n <= LAYOUT["LOCAL_LBA"])
         self.assertTrue(self.lib.restore_local())
 
+    def test_sa3ul_resource_route_matches_lab(self):
+        # A simulated DMA endpoint cannot detect use of the wrong PSI-L
+        # channel group. Check both board patches against the SDK RM table.
+        cfg = next((ROOT / "sdk").glob(
+            "ti-processor-sdk-rtos-*/mcu_plus_sdk*/source/drivers/sciclient/sciclient_default_boardcfg/j722s"))
+        group = [(83, 8, 0x12), (134, 8, 0x18), (134, 8, 0x19),
+                 (27, 1, 0x25), (20, 1, 0x2d), (35, 8, 0x2e), (21, 1, 0x2f), (35, 8, 0x30)]
+        for project, linked in (("netboot", "sbl-net.bin"), ("r5-sha256", "sha.bin")):
+            with self.subTest(project=project), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                shutil.copyfile(cfg / "boardcfg_sbldata_blob.bin", out / "sbl.bin")
+                subprocess.run(["python3", ROOT / "projects" / project / "board/pktdma.py", cfg, out],
+                               check=True)
+                for filename in ("boardcfg_blob.bin", "boardcfg_sbldata_blob.bin", linked):
+                    blob = (out / filename).read_bytes()
+                    for start, count, subtype in group:
+                        record = struct.pack("<HHHBB", start, count, (30 << 6) | subtype, 36, 0)
+                        self.assertEqual(blob.count(record), 1, (filename, subtype))
+                    # The second TX channel remains with the offline A53 host.
+                    self.assertEqual(blob.count(struct.pack("<HHHBB", 28, 1, (30 << 6) | 0x26, 12, 0)), 1)
+
     def test_pipeline_bursts_cross_window_boundary(self):
         self.stream.value = False
         for enabled, burst in [(True, 32), (False, 16)]:

@@ -51,7 +51,7 @@ int32_t Sciclient_rmIrqSet(const struct tisci_msg_rm_irq_set_req *r,
     if (refuse) return -1;
     assert(r->vint == 44 || r->vint == 45);
     assert(r->global_event == 529 + r->vint - 44);
-    assert(r->src_index == (r->vint == 44 ? 0x1613 : 0x162b));
+    assert(r->src_index == (r->vint == 44 ? 0x1613 : 0x1623));
     ++routed;
     return 0;
 }
@@ -97,7 +97,7 @@ int main(void)
     assert(pipeline_rx_wait() && stats.irq[RX_EVENT] == 1);
     current = 2;
     pipeline_sha_wait();
-    assert(stats.irq[SHA_EVENT] == 1 && occ[142]);
+    assert(stats.irq[SHA_EVENT] == 1 && occ[134]);
     current = 3;
     rtos_sd_wait();
     assert(stats.irq[SD_EVENT] == 1 && !(sd.NORMAL_INTR_SIG_ENA & XFER));

@@ -3,7 +3,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { CAPACITY = 128 * 1024, DIGEST = 32 };
+/* CPPI5 DESCINFO.PKTLEN occupies bits 21:0. The command label's extended
+ * authentication length does not extend the DMA packet length. */
+enum { CAPACITY = 128 * 1024, DIGEST = 32, SA3UL_PACKET_MAX = 0x3fffff };
+/* The interrupt aggregator indexes RX completions by flow. */
+enum { SA3UL_RX_FLOW = 35 };
 
 typedef enum {
     REG_UNREAD, REG_OK, REG_ABORT, REG_ALL_ONES, REG_RESERVED
@@ -26,9 +30,11 @@ typedef struct {
     bool ready, retry, quarantined, mcuReserved;
 } Accelerator;
 extern Accelerator hw;
-/* Bind aligned, DMA-accessible SRAM before submission. Keep it reserved
+/* Bind aligned, DMA-accessible memory before submission. Keep it reserved
  * through completion, or until reset on quarantine. */
 bool bindBuffers(uint8_t *source, uint8_t *destination);
+/* Explicit extent for larger DDR buffers. Both buffers must cover bytes. */
+bool bindBuffersSized(uint8_t *source, uint8_t *destination, uint32_t bytes);
 bool probe(void);
 bool startHash(uint64_t total, uint32_t bytes);
 bool continueHash(uint32_t bytes);

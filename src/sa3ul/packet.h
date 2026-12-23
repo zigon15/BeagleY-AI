@@ -4,11 +4,11 @@
 #include <string.h>
 #include "sa3ul.h"
 
-/* J722S MAIN PKTDMA nonsecure SAUL TX1, RX2/3. Both egress threads
+/* J722S MAIN PKTDMA SAUL TX0, RX0/1. Both egress threads
  * use the flow specified in the TX descriptor. See TI mcupsdk-core-k3
  * source/security/crypto/sa3ul/sa3ul.c (SA3UL_pushBuffer). */
-enum { TX_RING = 91, RX_FLOW = 43, RX_RING = 99 + RX_FLOW,
-       BULK_FLOW = 44, BULK_RING = 99 + BULK_FLOW, DEFAULT_FLOW = 0x3fff };
+enum { TX_RING = 83, RX_FLOW = SA3UL_RX_FLOW, RX_RING = 99 + RX_FLOW,
+       BULK_FLOW = RX_FLOW + 1, BULK_RING = 99 + BULK_FLOW, DEFAULT_FLOW = 0x3fff };
 /* TI Linux 6.12 sa2ul.c:sa_init_sc, sa_prepare_tx_desc and
  * k3-udma-common.c:udma_prep_slave_sg_pkt. */
 enum {
@@ -88,7 +88,8 @@ static inline void preparePacket(Packet *tx, Packet *rx, Context *sc, unsigned i
     const uint32_t host = 1U << 30, extended = 1U << 29;
     const uint32_t command = 1U << 24, destination = 1U << 30;
     /* TI sets both FRAGMENT and BYP_CMD_LBL_LEN on non-final packets.
-     * Isolate the fragment indication and the choice of length source.
+     * The TX0 group accepts this combination; TX1 returned E/P=3/3.
+     * Without bit 19 the final packet can return only its own digest.
      * No variant changes packet security or relaxes completion checks. */
     const uint32_t fragment = (mode == STREAM_CONTEXT_LENGTH ? 0 : 1U << 19) |
                               (mode == STREAM_FRAGMENT ? 0 : 1U << 31);
@@ -121,7 +122,7 @@ static inline void preparePacket(Packet *tx, Packet *rx, Context *sc, unsigned i
 static inline unsigned packetError(const Packet *rx) { return rx->flow >> 28; }
 static inline unsigned psFlags(const Packet *rx) { return (rx->flow >> 24) & 15U; }
 static inline unsigned flowId(const Packet *rx) { return rx->flow & 0x3fffU; }
-static inline unsigned packetBytes(const Packet *rx) { return rx->info & 0x3fffffU; }
+static inline unsigned packetBytes(const Packet *rx) { return rx->info & SA3UL_PACKET_MAX; }
 static inline unsigned psWords(const Packet *rx) { return (rx->info >> 22) & 63U; }
 
 /* A correctly sized trailer can be inspected on a failed packet. Its

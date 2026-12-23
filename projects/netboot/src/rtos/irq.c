@@ -104,7 +104,7 @@ void pipeline_open(void)
     stats = (PipelineStats){0};
     if (useIrq) {
         stats.routed[RX_EVENT] = setup(&events[RX_EVENT], RX_EVENT, 19, 68);
-        stats.routed[SHA_EVENT] = hw.ready && setup(&events[SHA_EVENT], SHA_EVENT, 43, 69);
+        stats.routed[SHA_EVENT] = hw.ready && setup(&events[SHA_EVENT], SHA_EVENT, SA3UL_RX_FLOW, 69);
         stats.routed[SD_EVENT] = setup(&events[SD_EVENT], SD_EVENT, 0, 162);
     }
     report_log('I', "Ethernet: %s, SHA: %s, SD: %s",

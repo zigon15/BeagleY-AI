@@ -23,7 +23,7 @@ static unsigned placements, submissions, completions;
 static bool rejectOcm, inaccessible;
 static unsigned diagCount, diagIds[CONTEXTS], diagOptions[CONTEXTS];
 static bool recording, damagePayload, badRoute;
-static bool replay, resolvedFlow, wrongExplicitFlow, mutateContext, rejectFragments;
+static bool replay, resolvedFlow, wrongExplicitFlow, mutateContext, rejectFragments, lastOnly;
 static unsigned pinned, longMessages, fragments;
 
 void print(const char *fmt, ...)
@@ -142,8 +142,8 @@ void dmaSubmit(unsigned index, uint32_t bytes)
     assert(hw.ready && !pending && bytes && bytes <= CAPACITY && bytes <= left);
     assert(sc.word[2] == (trace.options & LINUX_ATTRIBUTES ? 0 : inaccessible ? 0xd40000 : 0xd40100));
     assert(tx.address == (uintptr_t)input && rx.address == (uintptr_t)output);
-    assert(tx.flow == (trace.options & DEFAULT_ROUTE ? 0x3fff : 43) && tx.ret == 91);
-    assert(tx.ps[0] == (trace.options & DEFAULT_DEST ? 0xffff0000U : 0x008e0000U));
+    assert(tx.flow == (trace.options & DEFAULT_ROUTE ? 0x3fff : 35) && tx.ret == 83);
+    assert(tx.ps[0] == (trace.options & DEFAULT_DEST ? 0xffff0000U : 0x00860000U));
     uint32_t control = trace.options & EVICT_ONLY ? 0x49010000U : 0x49030000U;
     unsigned fragment = trace.mode == STREAM_FRAGMENT ? 0x49080000U :
                         trace.mode == STREAM_CONTEXT_LENGTH ? 0xc9000000U : 0xc9080000U;
@@ -191,6 +191,8 @@ bool dmaCollect(unsigned index, uint32_t bytes)
         uint8_t result[DIGEST];
         assert(!mbedtls_sha256_finish_ret(&ctx, result));
         mbedtls_sha256_free(&ctx);
+        if (lastOnly)
+            assert(!mbedtls_sha256_ret(input, pending, result, 0));
         result[0] ^= corrupt;
         rx.info |= (1U << 29) | ((shortTrailer ? 7U : 8U) << 22);
         for (unsigned i = 0; i < DIGEST; ++i)
@@ -214,8 +216,8 @@ static void command(const char *s, const char *contains);
 static void testComparison(const char *mode)
 {
     inaccessible = true;
-    command("probe\r", "Ring 91 CRED=read aborted (DFSR status=0x8)");
-    assert(strstr(logbuf, "Ring 142 CRED=0xffffffff (invalid readback)"));
+    command("probe\r", "Ring 83 CRED=read aborted (DFSR status=0x8)");
+    assert(strstr(logbuf, "Ring 134 CRED=0xffffffff (invalid readback)"));
     assert(strstr(logbuf, "WKUP default (unverified)"));
     hw.rxCred = (RegisterRead){0x101, 0, REG_RESERVED};
     command("status\r", "reserved bits set");
@@ -357,7 +359,7 @@ static void testReuse(void)
     unsigned id = pinned;
     Context original = dma.sc[id - 0x80U];
     command("mcu\r", "MCU+ 1 KiB context passed");
-    assert(longMessages == 8 && trace.layout == MCU_PLUS && trace.tx.flow == 43);
+    assert(longMessages == 8 && trace.layout == MCU_PLUS && trace.tx.flow == 35);
     command("stream\r", "Five fragments");
     assert(fragments == 5);
     command("hw\r", "SA3UL   128 KiB");
@@ -442,6 +444,27 @@ static void testQuarantine(const char *mode)
 int main(int argc, char **argv)
 {
     assert(bindBuffers(input, output));
+    assert(!bindBuffersSized(input, output, 0));
+    assert(!bindBuffersSized(input, output, 1U << 22));
+    if (argc == 2 && !strcmp(argv[1], "sweep")) {
+        command("help\r", "sweep");
+        assert(strstr(logbuf, "soak") && strstr(logbuf, "Up/Down"));
+        cancelAt = 8 + 65 + 1;
+        command("soak\r", "8 MiB + 1 byte, 65 digests verified");
+        assert(strstr(logbuf, "Cancelled at byte 0") && hw.digests == 73);
+        command("sweep\r", "8 MiB + 1 byte, 1 digest verified");
+        assert(hw.digests == 75 && fragments == 73);
+        cancelAt = 0;
+        lastOnly = true;
+        command("fragments\r", "final packet only");
+        assert(strstr(logbuf, "fragments failed") && !strstr(logbuf, "Selected"));
+        command("sweep\r", "Digest mismatch");
+        lastOnly = false;
+        errorFlags = 0x33000000U;
+        command("sweep\r", "Failed at byte 0 of 1048576");
+        assert(hw.retry && !hw.quarantined);
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "fragment-failure")) {
         errorFlags = 0x33000000U;
         command("fragments\r", "fragments failed");
@@ -506,7 +529,7 @@ int main(int argc, char **argv)
     errorFlags = 0xff000000U;
     command("test\r", "1 KiB DMA round trip failed");
     assert(hw.retry && !hw.quarantined && hw.ready);
-    assert(strstr(logbuf, "info=0x62000400 flags=0xff00002b"));
+    assert(strstr(logbuf, "info=0x62000400 flags=0xff000023"));
     assert(strstr(logbuf, "PKTERROR=0xf PSFLAGS=0xf"));
     assert(strstr(logbuf, "Returned payload: match"));
     assert(strstr(logbuf, "Untrusted ") && strstr(logbuf, "(match)"));

@@ -1,37 +1,26 @@
 # R5 SHA-256
 
 This SRAM-only WKUP R5F firmware compares the AM67A SA3UL authentication
-engine with mbedTLS. It checks known digests, fragmented transfers and a
-stream crossing 4 GiB. The accelerator uses nonsecure packet DMA resources
-assigned solely in this image. The Boot Manager and recovery image remain
-independent of the experiment.
+engine with mbedTLS. It tests known digests, independent messages and
+continuous streams. The lab and the Boot Manager both use the first MAIN
+PKTDMA SAUL channel group, assigned to the WKUP R5F while the A53s are idle.
 
-On the BeagleY-AI, a 1 KiB message matched mbedTLS with TI's Linux
-context format, nonsecure PRIV=0 and PRIVID=0, and explicit RX flow 43.
-The default route returned the same digest with the flow tag 0x3fff.
-The firmware reuses an immutable Linux context for single packets up to
-65,535 bytes. Larger packets use the MCU+ format with a 64-bit bit count.
-For eight independent 128 KiB messages the 800 MHz WKUP R5F measured
-122.97 MiB/s with SA3UL and 21.52 MiB/s with mbedTLS. The 84 KiB
-netboot window measured 117.25 MiB/s with SA3UL.
+On BeagleY-AI, TX1 with RX2/3 rejected the first fragment with packet
+error 3. Clearing the fragment flag produced a clean completion but only
+the last packet's digest in a two-packet test. With TX0, RX0/1 and flow 35,
+TI's original descriptors passed. The driver keeps PRIV and PRIVID at zero
+and leaves the HSM and DMA credential registers alone.
 
-The original fragmented operation returned packet error 3 on the first
-fragment. The lab compares five descriptor variants on small messages,
-equal fragments and a short final packet. Each must match mbedTLS for the
-whole message before selection for further streaming tests.
+The 800 MHz WKUP R5F verified a single **4 GiB + 128 KiB** message against
+an independent SHA-256 vector in **32.117 s (127.53 MiB/s)**. Timing runs
+from the first submission through collection of the last of 32,769 packets,
+including cache maintenance and polling. Data preparation, digest comparison
+and UART output are excluded.
 
-The descriptor diagnostic separates context ID parity from submission order
-and checks TI Linux eviction, destination and flow conventions against
-mbedTLS. TISCI resource assignments identify allocated rings and channels.
-Packet privilege attributes remain unverified when ring credentials are
-unreadable. The diagnostic leaves those registers unchanged.
+Five other streams of changing data, from 1 MiB through 1 GiB + 513 bytes,
+matched mbedTLS. Each stream uses one MCU+ context with a 64-bit bit count.
+Independent messages up to 65,535 bytes reuse an immutable Linux context.
 
-The SRAM placement experiment reserves the last 3 KiB of the receive
-buffer for MCU contexts until reset. A rejected packet remains a failure
-even when its trailer matches the software digest.
-After both DMA descriptors return and both rings drain, the next attempt
-uses a fresh context. Ambiguous completions require a reset.
-
-Throughput covers each hash call through digest completion, including
-context setup or reuse, DMA submission, cache maintenance and polling.
-Input generation, reference checks and UART reporting are outside the timer.
+The driver verifies all eight TISCI resource assignments before configuring
+DMA. A rejected packet retires its context. Ambiguous completions require
+a reset.

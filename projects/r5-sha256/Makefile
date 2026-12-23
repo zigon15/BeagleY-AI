@@ -79,6 +79,7 @@ test:
 	$(HOST)/test fragments
 	$(HOST)/test fragment-reject
 	$(HOST)/test fragment-failure
+	$(HOST)/test sweep
 
 clean:
 	flock "$(CURDIR)" rm -rf -- "$(OUT)"
