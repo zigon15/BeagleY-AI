@@ -1,0 +1,11 @@
+debug_log.enableCssLog = false;
+debug_log.uartLog.$name = "CONFIG_CONSOLE_UART";
+debug_log.uartLog.intrEnable = "ENABLE";
+debug_log.uartLog.rxTrigLvl = "1";
+debug_log.uartLog.readMode = "CALLBACK";
+debug_log.uartLog.readCallbackFxn = "cliRxDone";
+debug_log.uartLog.useMcuDomainPeripherals = false;
+debug_log.uartLog.useWakeupDomainPeripherals = false;
+debug_log.uartLog.UART.$assign = "USART0";
+debug_log.uartLog.UART.RXD.$assign = "UART0_RXD";
+debug_log.uartLog.UART.TXD.$assign = "UART0_TXD";

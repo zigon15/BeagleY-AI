@@ -1,0 +1,2 @@
+debug_log.enableCssLog = false;
+debug_log.enableUartLog = false;

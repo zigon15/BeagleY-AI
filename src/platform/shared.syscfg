@@ -1,0 +1,6 @@
+const shared = mpu_armv7.addInstance();
+shared.$name = "CHANNELS";
+shared.baseAddr = 0xb0000000;
+shared.size = 16;
+shared.attributes = "NonCached";
+shared.allowExecute = false;

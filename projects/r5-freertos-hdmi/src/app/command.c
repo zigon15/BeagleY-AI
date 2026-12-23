@@ -92,14 +92,34 @@ static enum Input parse(CommandLine *line)
         if (line->count < HISTORY) ++line->count;
     }
     if (!strcmp(s,"help") || !strcmp(s,"?")) return HELP;
-    if (!strcmp(s,"status")) return STATUS;
+    if (!strcmp(s,"status") || !strcmp(s,"gfx status") || !strcmp(s,"display status") ||
+        !strcmp(s,"display stats")) return STATUS;
+    if (!strcmp(s,"display planes")) return DISPLAY_PLANES;
+    if (!strcmp(s,"display direct on") || !strcmp(s,"display direct off")) {
+        line->value = !strcmp(s,"display direct on");
+        return DISPLAY_DIRECT;
+    }
+    if (!strcmp(s,"dma status") || !strcmp(s,"dma stats") ||
+        !strcmp(s,"dma profile") || !strcmp(s,"dma channels")) return DMA_REPORT;
+    if (!strcmp(s,"dma bench")) return DMA_BENCH;
+    if (!strcmp(s,"memory status") || !strcmp(s,"memory stats") ||
+        !strcmp(s,"memory pools")) return MEMORY_REPORT;
+    if (!strncmp(s,"dma mode ",9)) {
+        const char *modes[] = {"auto","cpu","dma"};
+        for (unsigned i = 0; i < 3; ++i)
+            if (!strcmp(s+9,modes[i])) {
+                line->value = i;
+                return DMA_MODE;
+            }
+        return UNKNOWN;
+    }
     if (!strcmp(s,"clocks")) return CLOCKS;
     if (!strcmp(s,"monitor") || !strcmp(s,"tasks")) return MONITOR;
     if (!strcmp(s,"retry")) return RETRY;
     if (!strcmp(s,"reset")) return RESET_BOOT;
-    if (!strcmp(s,"profile")) return PROFILE;
-    if (!strcmp(s,"stats")) return STATS_CMD;
-    if (!strcmp(s,"bench") || !strcmp(s,"bench cached")) return BENCH_CMD;
+    if (!strcmp(s,"profile") || !strcmp(s,"gfx profile")) return PROFILE;
+    if (!strcmp(s,"stats") || !strcmp(s,"gfx stats")) return STATS_CMD;
+    if (!strcmp(s,"bench") || !strcmp(s,"bench cached") || !strcmp(s,"gfx bench")) return BENCH_CMD;
     if (!strcmp(s,"mode mailbox")) return MODE_MAILBOX;
     if (!strcmp(s,"mode fifo")) return MODE_FIFO;
     if (!strcmp(s,"demo plots")) return DEMO_PLOTS;

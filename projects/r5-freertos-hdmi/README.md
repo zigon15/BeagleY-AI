@@ -5,14 +5,14 @@ current on separate Y axes, an 8,192-sample transient and two low-pass
 responses on a logarithmic frequency axis. The data is synthetic. Both
 R5Fs run FreeRTOS, with no Linux, C75 application or hardware GPU.
 
-The [plotting library](src/app/plot.h) fits axes and labels to each canvas.
+The [plotting library](../../src/plot/plot.h) fits axes and labels to each canvas.
 It draws filled or stepped histograms from samples or precomputed counts.
 For dense traces it keeps the extrema in each pixel column, preserving
 short spikes. WKUP publishes drawing commands through two cacheable DDR
 slots. The MCU invalidates each slot before reading it. Ownership counters
 live separately in uncached memory.
 
-The [renderer](src/mcu/render.c) draws cropped, scaled and flipped images
+The [renderer](../../src/graphics/render.c) draws cropped, scaled and flipped images
 and tracks modified spans separately for three 1080p framebuffers.
 Each 16-pixel span stores a uniform RGB value or
 references the original background. The MCU prefetches mixed spans and
@@ -27,7 +27,7 @@ The optional CSI0 path targets a Raspberry Pi Camera V2 (IMX219) at
 it to NV12. DSS1 scales the video underneath a transparent graphics plane.
 Even at native resolution, NV12 needs 2× chroma upsampling on both axes.
 The five-tap filters preserve neutral gray at each interpolation phase.
-The display and RGB dashboard borrow the same [frames](src/shared/frame.h).
+The display and RGB dashboard borrow the same [frames](../../src/media/frame.h).
 Each frame carries its source ID and DMA completion timestamp. Readers can
 hold an older frame while capture continues; a full pool skips conversion.
 WKUP samples 8,160 pixels per new frame for the 256-bin RGB histograms

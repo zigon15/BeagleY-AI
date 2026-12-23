@@ -63,7 +63,7 @@ static void ownership(void)
     assert(!frameBytes((FrameInfo){5,4,10,YUYV,0,0}));
     assert(!frameBytes((FrameInfo){6,5,6,NV12,0,0}));
     assert(!frameBytes((FrameInfo){4,4,7,RGB565,0,0}));
-    store->bank[VIDEO].sequence = UINT32_MAX-3;
+    store->bank[VIDEO].sequence = UINT32_MAX-(VIDEO_SLOTS-1);
     FrameHandle first = publish(VIDEO,f,1);
     assert(videoArm(&v,store,true,true) && videoVsync(&v,store,false));
     FrameHandle ml = frameAcquireLatest(store,VIDEO,INFERENCE);
@@ -76,6 +76,11 @@ static void ownership(void)
     FrameHandle app = frameAcquireLatest(store,VIDEO,APPLICATION);
     assert(app.generation == third.generation);
     FrameHandle fourth = publish(VIDEO,f,4);
+    FrameHandle extra[VIDEO_SLOTS];
+    for (unsigned i = 4; i < VIDEO_SLOTS; ++i) {
+        extra[i] = frameBegin(store,VIDEO,f);
+        assert(extra[i].generation);
+    }
     assert(!videoVsync(&v,store,true) && !videoArm(&v,store,true,true));
     assert(!frameBegin(store,VIDEO,f).generation);
     assert(videoVsync(&v,store,false) && v.front.generation == second.generation);
@@ -85,6 +90,7 @@ static void ownership(void)
     FrameHandle next = frameBegin(store,VIDEO,f);
     assert(next.slot == ml.slot && !frameInfo(store,ml) && !frameRetain(store,ml,APPLICATION));
     assert(frameCancel(store,next) && !frameCancel(store,next));
+    for (unsigned i = 4; i < VIDEO_SLOTS; ++i) assert(frameCancel(store,extra[i]));
     assert(videoArm(&v,store,true,false) && videoVsync(&v,store,false));
     assert(v.front.generation == fourth.generation); /* skip superseded third */
     assert(!videoArm(&v,store,true,false));
@@ -94,7 +100,7 @@ static void ownership(void)
     assert(videoArm(&v,store,false,true));
     assert(!videoVsync(&v,store,true) && v.front.generation);
     videoReset(&v,store);
-    for (unsigned i = 0; i < FRAME_SLOTS; ++i)
+    for (unsigned i = 0; i < VIDEO_SLOTS; ++i)
         for (unsigned j = 0; j < READER_COUNT; ++j)
             assert(!store->bank[VIDEO].slots[i].refs[j]);
 }
@@ -177,8 +183,8 @@ static void pipeline(void)
     }
     assert(frameRelease(store,held,INFERENCE));
     videoReset(&v,store);
-    FrameHandle readers[FRAME_SLOTS];
-    for (unsigned i = 0; i < FRAME_SLOTS; ++i) {
+    FrameHandle readers[VIDEO_SLOTS];
+    for (unsigned i = 0; i < VIDEO_SLOTS; ++i) {
         publish(RAW_CAPTURE,rawFormat,121+i);
         assert(!processLatest(store,&box.camera,convert));
         readers[i] = frameAcquireLatest(store,VIDEO,INFERENCE);
@@ -186,13 +192,13 @@ static void pipeline(void)
     assert(!box.camera.skipped);
     publish(RAW_CAPTURE,rawFormat,125);
     assert(!processLatest(store,&box.camera,convert) && box.camera.skipped == 1);
-    for (unsigned i = 0; i < FRAME_SLOTS; ++i)
+    for (unsigned i = 0; i < VIDEO_SLOTS; ++i)
         assert(frameRelease(store,readers[i],INFERENCE));
     uint32_t before = store->bank[VIDEO].latest;
     assert(processLatest(store,&box.camera,timeout) == -42);
     assert(store->bank[VIDEO].latest == before);
     unsigned writing = 0, reading = 0;
-    for (unsigned i = 0; i < FRAME_SLOTS; ++i) {
+    for (unsigned i = 0; i < VIDEO_SLOTS; ++i) {
         writing += store->bank[VIDEO].slots[i].writing;
         reading += store->bank[RAW_CAPTURE].slots[i].refs[PROCESSOR];
     }

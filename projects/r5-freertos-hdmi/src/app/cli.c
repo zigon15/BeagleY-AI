@@ -1,10 +1,12 @@
 #include "command.h"
 #include "pattern.h"
 #include "rgb.h"
+#include "scenes.h"
 #include "boot.h"
 #include "ipc.h"
 #include "rtosprint.h"
 #include "gtc_time.h"
+#include "memory_layout.h"
 #include "ti_drivers_open_close.h"
 #include <kernel/dpl/SemaphoreP.h>
 #include <kernel/nortos/dpl/common/printf.h>
@@ -18,16 +20,16 @@ static bool measure(enum Measurement kind)
 {
     static uint32_t next;
     if (++next == 0) ++next;
-    MAILBOX->measurement = kind;
+    MAILBOX->measures.measurement = kind;
     barrier();
-    MAILBOX->profileRequest = next;
+    MAILBOX->measures.profileRequest = next;
     TickType_t start = xTaskGetTickCount();
-    while (MAILBOX->profileDone != next && MAILBOX->state == RUNNING &&
+    while (MAILBOX->measures.profileDone != next && MAILBOX->state == RUNNING &&
            xTaskGetTickCount() - start < pdMS_TO_TICKS(15000))
         vTaskDelay(pdMS_TO_TICKS(5));
-    MAILBOX->profileRequest = 0;
+    MAILBOX->measures.profileRequest = 0;
     barrier();
-    return MAILBOX->profileDone == next;
+    return MAILBOX->measures.profileDone == next;
 }
 
 static void reportStats(const Profile *p)
@@ -52,6 +54,8 @@ static void reportProfile(const Profile *p)
         [QUEUE_WAIT]="First batch in queue",
         [RESTORE]="Background restore", [STROKES]="Line rasterization",
         [GLYPHS]="Text rasterization", [RECTANGLES]="Clear / cache / blit",
+        [IMAGE_COPY]="Image copy / submit", [IMAGE_SCALE]="Image scaling",
+        [DMA_WAIT]="DMA completion wait",
         [CLEAN]="Data cache clean", [RENDER_TIME]="Render + clean",
         [BUFFER_WAIT]="Buffer / FIFO wait", [READY_WAIT]="Ready to VSync",
         [TOTAL_TIME]="Signal start to VSync"
@@ -87,7 +91,7 @@ static void reportProfile(const Profile *p)
                "-{I} Presented %u (last two rows), discarded %u, repeated %u, underflows %u\r\n"
                "-{I} First to last presentation: %u.%u fps\r\n"
                "%s-{I} Stage                          Min       Avg       P95       P99       Max\r\n"
-               "%s-COMPLETE\r\n\r\n", MAILBOX->mode == PRESENT_FIFO ? "FIFO" : "mailbox",
+               "%s-COMPLETE\r\n\r\n", MAILBOX->display.mode == PRESENT_FIFO ? "FIFO" : "mailbox",
                p->count,p->shown,p->dropped,
                p->repeats,p->underflows,fps/10,fps%10,rgb,rows);
 }
@@ -143,7 +147,8 @@ static void cameraStatus(void)
         "stream on","DMA timeout","DMA refill","VISS processing","VISS color configuration",
         "H3A statistics","exposure / gain","defect correction",
         [VISS_SUBMIT]="VISS submit", [VISS_WAIT]="VISS completion wait",
-        [VISS_DEQUEUE]="VISS dequeue", [VISS_EVENT]="VISS error interrupt"
+        [VISS_DEQUEUE]="VISS dequeue", [VISS_EVENT]="VISS error interrupt",
+        [VISS_CLOSE]="VISS close; reset required", [VISS_CALLBACK]="VISS error callback registration"
     };
     CameraReport *c = &MAILBOX->camera;
     unsigned s = c->state, i = c->stage, fps = c->fps10;
@@ -196,7 +201,7 @@ static void videoStatus(void)
         rtosPrintf("@WARN Display unavailable\r\n");
         return;
     }
-    VideoReport *r = &MAILBOX->video;
+    VideoReport *r = &MAILBOX->display.video;
     uint32_t ticket = r->request+1;
     r->request = ticket;
     for (unsigned n = 0; n < 50 && r->done != ticket; ++n)
@@ -273,7 +278,7 @@ static void cameraCommand(enum Input cmd, unsigned value)
             return;
         }
         uint32_t count = c->captured, shown = c->shown, errors = c->errors;
-        uint32_t skipped = c->skipped, under = MAILBOX->underflows;
+        uint32_t skipped = c->skipped, under = MAILBOX->display.underflows;
         uint32_t total, endTotal;
         uint32_t converted = ispTotals(c,&total);
         uint64_t start = ClockP_getTimeUsec();
@@ -290,7 +295,7 @@ static void cameraCommand(enum Input cmd, unsigned value)
                    n >= 120 ? 'I' : 'W',n,elapsed,rate/10,rate%10,c->shown-shown,
                    processed,processed ? (endTotal-total)/processed : 0,
                    c->dpcActive ? "on" : "off",noiseName(c->noiseLevel),
-                   c->skipped-skipped,c->errors-errors,MAILBOX->underflows-under);
+                   c->skipped-skipped,c->errors-errors,MAILBOX->display.underflows-under);
         return;
     }
     if (cmd != CAM_STATUS) {
@@ -321,12 +326,9 @@ static void cameraCommand(enum Input cmd, unsigned value)
             return;
         }
         uint32_t ticket = c->request+1;
-        c->value = value;
-        c->action = action;
-        barrier();
-        c->request = ticket;
+        if (!cameraRequest(c,action,value,notifyCamera)) return;
         for (unsigned n = 0; n < 300 && (c->done != ticket || c->state == CAMERA_STARTING); ++n) {
-            if (c->done != ticket && n%20 == 0) notifyCamera();
+            if (n && c->done != ticket && n%20 == 0) notifyCamera();
             vTaskDelay(pdMS_TO_TICKS(10));
         }
         barrier();
@@ -346,11 +348,104 @@ static void cameraCommand(enum Input cmd, unsigned value)
     cameraStatus();
 }
 
-static void execute(enum Input command, unsigned value)
+static void transferReport(void)
 {
+    TransferChannel *ch = &MAILBOX->transfers;
+    TransferChannel copy;
+    uint32_t hz = gtcFrequency();
+    for (unsigned tries = 0; tries < 8; ++tries) {
+        uint32_t seq = ch->sequence;
+        if (seq & 1) continue;
+        barrier();
+        copy = *ch;
+        barrier();
+        if (seq != ch->sequence) continue;
+        DmaStats *s = &copy.stats;
+        BcdmaProfile *p = &copy.profile;
+        rtosPrintf("@INFO Block transfers:\r\n"
+            "-{I} BCDMA0 %s, channel %u, mode %s, queue %u/%u, interrupts %u\r\n"
+            "-{I} Submitted %u, completed %u (%u MiB), CPU %u (%u MiB), reused %u\r\n"
+            "-{I} Auto threshold %u bytes (4294967295 disables acceleration)\r\n"
+            "-{I} Busy %u, rejected %u, faults %u; CSI BCDMA1, VISS UTC\r\n"
+            "-{I} Cumulative us (32-bit tick counters): prepare %u, cache %u, submit %u, wait %u\r\n"
+            "-COMPLETE\r\n\r\n",p->available ? "available" : "offline",p->channel,
+            copy.policy == TRANSFER_CPU ? "cpu" : copy.policy == TRANSFER_DMA ? "dma" : "auto",
+            copy.pending,DMA_DEPTH,p->irqCount,s->submitted,s->completed,(unsigned)(s->bytes>>20),
+            s->cpu,(unsigned)(s->cpuBytes>>20),copy.reused,copy.threshold,s->busy,s->rejected,s->faults,
+            (unsigned)gtcToUsec(p->prepareTicks,hz),(unsigned)gtcToUsec(p->cacheTicks,hz),
+            (unsigned)gtcToUsec(p->submitTicks,hz),(unsigned)gtcToUsec(p->waitTicks,hz));
+        return;
+    }
+    rtosPrintf("@WARN DMA counters busy\r\n");
+}
+
+static void transferBench(void)
+{
+    TransferChannel *ch = &MAILBOX->transfers;
+    if (MAILBOX->state != RUNNING || ch->request != ch->done) {
+        rtosPrintf("@WARN Render task unavailable or busy\r\n");
+        return;
+    }
+    uint32_t ticket = ++ch->request;
+    TickType_t start = xTaskGetTickCount();
+    while (ch->done != ticket && MAILBOX->state == RUNNING &&
+           xTaskGetTickCount()-start < pdMS_TO_TICKS(15000)) vTaskDelay(pdMS_TO_TICKS(5));
+    barrier();
+    if (ch->done != ticket || ch->verified != DMA_SIZES) {
+        rtosPrintf("@ERROR Transfer benchmark failed or timed out\r\n");
+        return;
+    }
+    char text[DMA_SIZES*80+1];
+    size_t pos = 0;
+    for (unsigned i = 0; i < DMA_SIZES; ++i) {
+        char value[16] = "fallback";
+        if (ch->dmaUs[i] != UINT32_MAX) snprintf(value,sizeof(value),"%u",ch->dmaUs[i]);
+        int n = snprintf(text+pos,sizeof(text)-pos,"-{I} %8u bytes: CPU %u, DMA %s\r\n",
+                         transferSizes[i],ch->cpuUs[i],value);
+        if (n <= 0 || (size_t)n >= sizeof(text)-pos) return;
+        pos += n;
+    }
+    rtosPrintf("@TASK Verified copies, median of 3 from submission to DDR completion (us):\r\n%s-COMPLETE\r\n\r\n",text);
+}
+
+static void memoryReport(void)
+{
+    unsigned writers = 0, loans = 0, held[BANK_COUNT] = {0};
+    for (unsigned b = 0; b < BANK_COUNT; ++b) {
+        FramePool *pool = &MAILBOX->frames.bank[b];
+        for (unsigned i = 0; i < frameBankSlots(b); ++i) {
+            FrameSlot *slot = &pool->slots[i];
+            bool used = slot->writing || (pool->latest && slot->generation == pool->latest);
+            writers += slot->writing;
+            for (unsigned j = 0; j < READER_COUNT; ++j) {
+                unsigned refs = slot->refs[j];
+                loans += refs;
+                used |= refs != 0;
+            }
+            held[b] += used;
+        }
+    }
+    rtosPrintf("@INFO DDR snapshot:\r\n"
+        "-{I} Layout %s, mailbox %u/65536 B, scanout %u x %u MiB\r\n"
+        "-{I} Occupied slots: assets %u/%u, raw %u/%u, video %u/%u, result %u/%u\r\n"
+        "-{I} Writers %u, outstanding loans %u, camera skips %u\r\n"
+        "-COMPLETE\r\n\r\n",platformMemoryValid() ? "valid" : "invalid",(unsigned)sizeof(Mailbox),
+        SCANOUT_BUFFERS,SURFACE_BYTES>>20,
+        held[ASSETS],FRAME_SLOTS,held[RAW_CAPTURE],FRAME_SLOTS,held[VIDEO],VIDEO_SLOTS,
+        held[PROCESSED_IMAGE],FRAME_SLOTS,writers,loans,
+        MAILBOX->camera.skipped);
+}
+
+static void execute(enum Input command, const CommandLine *line)
+{
+    unsigned value = line->value;
     switch (command) {
     case HELP:
         rtosPrintf("@INFO HDMI commands:\r\n"
+                   "-{I} dma status|channels|stats|profile|bench, dma mode auto|cpu|dma\r\n"
+                   "-{I} memory status|pools|stats, display status|planes|stats\r\n"
+                   "-{I} display direct on|off  DSS fullscreen RGB scaling (experimental)\r\n"
+                   "-{I} gfx status|profile|stats|bench\r\n"
                    "-{I} status   Display state, FPS and timing\r\n"
                    "-{I} clocks   Last DSS1 setup and clock readbacks\r\n"
                    "-{I} monitor  One RTOS snapshot from each R5F\r\n"
@@ -380,6 +475,22 @@ static void execute(enum Input command, unsigned value)
                    "-{I} help     Show these commands\r\n-COMPLETE\r\n\r\n");
         break;
     case STATUS: reportDisplay(); break;
+    case DMA_MODE:
+        MAILBOX->transfers.policy = value;
+        rtosPrintf("@INFO Transfer mode %s requested for next frame\r\n",
+                   value == TRANSFER_CPU ? "cpu" : value == TRANSFER_DMA ? "dma" : "auto");
+        break;
+    case DMA_BENCH: transferBench(); break;
+    case DMA_REPORT: transferReport(); break;
+    case MEMORY_REPORT: memoryReport(); break;
+    case DISPLAY_DIRECT:
+        MAILBOX->directScale = value;
+        rtosPrintf("@INFO Fullscreen DSS scaling %s\r\n",value ? "enabled" : "disabled");
+        break;
+    case DISPLAY_PLANES:
+        rtosPrintf("@INFO DSS1: %u active planes, %ux%u, %u underflows\r\n",
+                   MAILBOX->display.planes,WIDTH,HEIGHT,MAILBOX->display.underflows);
+        break;
     case CLOCKS: reportClocks(); break;
     case MONITOR: reportMonitors(); break;
     case DEMO_PLOTS: MAILBOX->scene = PLOTS; break;
@@ -409,13 +520,13 @@ static void execute(enum Input command, unsigned value)
         else if (!measure(command == BENCH_CMD ? BENCHMARK : command == PROFILE ? LIVE_PROFILE : COUNTERS))
             rtosPrintf("@WARN Profile interrupted or timed out\r\n");
         else if (command == STATS_CMD)
-            reportStats(&MAILBOX->profile);
+            reportStats(&MAILBOX->measures.profile);
         else
-            reportProfile(&MAILBOX->profile);
+            reportProfile(&MAILBOX->measures.profile);
         break;
     case MODE_FIFO:
     case MODE_MAILBOX:
-        MAILBOX->mode = command == MODE_FIFO ? PRESENT_FIFO : PRESENT_MAILBOX;
+        MAILBOX->display.mode = command == MODE_FIFO ? PRESENT_FIFO : PRESENT_MAILBOX;
         rtosPrintf("@INFO Presentation mode: %s\r\n", command == MODE_FIFO ? "FIFO" : "mailbox");
         break;
     case RESET_BOOT: resetToBootManager(); break;
@@ -431,6 +542,7 @@ static void execute(enum Input command, unsigned value)
 
 static void cliTask(void *args)
 {
+    portTASK_USES_FLOATING_POINT();
     UART_Handle uart = args;
     CommandLine line = {0};
     rtosPrintf("@INFO UART console ready. Type help and press Enter.\r\nhdmi> ");
@@ -466,7 +578,7 @@ static void cliTask(void *args)
                 rtosPrintf("\r\033[2Khdmi> %s", line.bytes);
         } else {
             rtosPrintf("\r\n");
-            execute(result,line.value);
+            execute(result,&line);
             rtosPrintf("hdmi> ");
         }
     }

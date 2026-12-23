@@ -1,0 +1,16 @@
+const bus = scripting.addModule("/drivers/i2c/i2c", {}, false).addInstance();
+bus.$name = "HDMI_I2C";
+bus.useMcuDomainPeripherals = false;
+bus.useWakeupDomainPeripherals = false;
+bus.bitRate = "100KHZ";
+bus.I2C.$assign = "I2C1";
+bus.I2C.SCL.$assign = "I2C1_SCL";
+bus.I2C.SDA.$assign = "I2C1_SDA";
+
+const reset = scripting.addModule("/drivers/gpio/gpio", {}, false).addInstance();
+reset.$name = "HDMI_RESET";
+reset.useMcuDomainPeripherals = true;
+reset.pinDir = "OUTPUT";
+reset.defaultValue = "0";
+reset.MCU_GPIO.$assign = "MCU_GPIO0";
+reset.MCU_GPIO.gpioPin.$assign = "MCU_MCAN0_TX";

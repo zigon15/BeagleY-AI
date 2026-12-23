@@ -73,7 +73,12 @@ static void checkPixel(const VideoReport *s, unsigned x, unsigned y, uint32_t rg
 int main(void)
 {
     videoColorInit(&vid);
+    scaleOpaqueRgb(&vid);
+    assert(vid.PICTURE_SIZE == ((HEIGHT/2-1)<<16 | (WIDTH/2-1)));
+    assert(vid.FIRH == 1U<<20 && vid.FIRV == 1U<<20);
+    assert(!(vid.ATTRIBUTES & CSL_DSS_VID_ATTRIBUTES_COLORCONVENABLE_MASK));
     scale(WIDTH,HEIGHT,512,512);
+    assert(vid.PICTURE_SIZE == ((HEIGHT-1)<<16 | (WIDTH-1)));
     scale(1280,720,404,404);
     scale(960,540,290,290);
     scale(1279,HEIGHT,290,512);

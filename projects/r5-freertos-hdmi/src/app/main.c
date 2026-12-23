@@ -34,7 +34,7 @@ static struct {
 static void collect(void)
 {
     for (unsigned i = 0; i < BATCH_SLOTS; ++i) {
-        if (!loans[i].count || !sequenceReached(MAILBOX->consumed,loans[i].sequence)) continue;
+        if (!loans[i].count || !sequenceReached(MAILBOX->graphics.consumed,loans[i].sequence)) continue;
         barrier();
         while (loans[i].count)
             frameRelease(&MAILBOX->frames,loans[i].handles[--loans[i].count],SUBMISSION);
@@ -45,8 +45,8 @@ static bool submitBatch(void *context, const Batch *b)
 {
     FrameSample *sample = context;
     uint32_t before = gtcLow();
-    uint32_t next = MAILBOX->submitted + 1;
-    if (!waitForSequence(&MAILBOX->consumed, next - BATCH_SLOTS))
+    uint32_t next = MAILBOX->graphics.submitted + 1;
+    if (!waitForSequence(&MAILBOX->graphics.consumed, next - BATCH_SLOTS))
         return false;
     uint32_t copying = gtcLow();
     unsigned slot = (next-1) % BATCH_SLOTS;
@@ -54,7 +54,7 @@ static bool submitBatch(void *context, const Batch *b)
     if (graphics.frames) {
         if (graphics.frames != &MAILBOX->frames) return false;
         for (unsigned i = 0; i < b->commands; ++i) {
-            if (b->cmd[i].op != IMAGE) continue;
+            if (!gfxBorrowsImage(&b->cmd[i])) continue;
             FrameHandle h = b->cmd[i].image.frame;
             if (!frameRetain(graphics.frames,h,SUBMISSION)) {
                 while (loans[slot].count)
@@ -80,14 +80,14 @@ static bool submitBatch(void *context, const Batch *b)
             - sample->ticks[RING_WAIT] - sample->ticks[SUBMIT];
         sample->ticks[RING_WAIT] += copying - before;
         sample->ticks[SUBMIT] += gtcLow() - copying;
-        MAILBOX->sample[slot] = *sample;
+        MAILBOX->graphics.sample[slot] = *sample;
     } else {
-        MAILBOX->sample[slot].ticket = 0;
-        MAILBOX->sample[slot].diagnostics = false;
+        MAILBOX->graphics.sample[slot].ticket = 0;
+        MAILBOX->graphics.sample[slot].diagnostics = false;
     }
-    MAILBOX->submitTime[slot] = gtcLow();
+    MAILBOX->graphics.submitTime[slot] = gtcLow();
     barrier();
-    MAILBOX->submitted = next;
+    MAILBOX->graphics.submitted = next;
     notifyPeer();
     return true;
 }
@@ -97,7 +97,7 @@ static const char *stateName(void)
     static const char *const names[] = {
         "waiting for MCU", "MCU startup", "DSS scanout", "running", "DSS clock error",
         "DSS startup error", "I2C1 error", "unexpected bridge ID", "unstable DPI input",
-        "invalid graphics command", "page flip timeout", "MCU IPC, monitor or timer unavailable"
+        "invalid graphics command", "page flip timeout", "MCU IPC, monitor, timer or preview DMA failure"
     };
     unsigned state = MAILBOX->state;
     return state < sizeof(names)/sizeof(names[0]) ? names[state] : "unknown";
@@ -116,7 +116,7 @@ void reportClocks(void)
         rtosPrintf("@WARN No completed DSS1 clock report yet\r\n");
         return;
     }
-    const ClockReport *r = &MAILBOX->clocks;
+    const ClockReport *r = &MAILBOX->display.clocks;
     char rows[MAX_CLOCK_STEPS * 112 + 96] = {0};
     size_t used = 0;
     for (unsigned i = 0; i < r->count && i < MAX_CLOCK_STEPS; ++i) {
@@ -146,19 +146,19 @@ void reportDisplay(void)
 {
     static uint32_t frames, renders;
     uint64_t now = ClockP_getTimeUsec();
-    uint32_t count = MAILBOX->presented;
-    uint32_t drawn = MAILBOX->rendered;
+    uint32_t count = MAILBOX->display.presented;
+    uint32_t drawn = MAILBOX->display.rendered;
     unsigned render10 = now > previous ?
         (drawn - renders) * 10000000ULL / (now - previous) : 0;
     unsigned fps10 = now > previous ?
         (count - frames) * 10000000ULL / (now - previous) : 0;
     char pixel[24] = "unavailable";
     char bridge[72] = "not probed";
-    if (haveReport() && MAILBOX->clocks.pixelRead)
-        snprintf(pixel, sizeof(pixel), "%u Hz", MAILBOX->clocks.pixelHz);
-    if (MAILBOX->bridgeId)
+    if (haveReport() && MAILBOX->display.clocks.pixelRead)
+        snprintf(pixel, sizeof(pixel), "%u Hz", MAILBOX->display.clocks.pixelHz);
+    if (MAILBOX->display.bridgeId)
         snprintf(bridge, sizeof(bridge), "ID 0x%08x, startup status 0x%02x",
-                 MAILBOX->bridgeId, MAILBOX->bridgeStatus);
+                 MAILBOX->display.bridgeId, MAILBOX->display.bridgeStatus);
     else if (MAILBOX->state == I2C_ERROR || MAILBOX->state == BRIDGE_ERROR)
         snprintf(bridge, sizeof(bridge), "ID unavailable");
     rtosPrintf("@INFO HDMI 1920x1080:\r\n"
@@ -169,10 +169,10 @@ void reportDisplay(void)
                "-{I} Last render + cache clean: %u us, submit to render start: %u us\r\n"
                "-{I} Render %u.%u fps, presentation %u.%u fps over %u ms\r\n-COMPLETE\r\n\r\n",
                stateName(), pixel, bridge,
-               MAILBOX->submitted, MAILBOX->consumed,
-               MAILBOX->mode == PRESENT_FIFO ? "VSync-paced FIFO" : "mailbox", drawn, count, MAILBOX->discarded,
-               MAILBOX->vsyncs, MAILBOX->repeated, MAILBOX->underflows,
-               MAILBOX->renderUs, MAILBOX->queueUs, render10/10, render10%10, fps10/10, fps10%10,
+               MAILBOX->graphics.submitted, MAILBOX->graphics.consumed,
+               MAILBOX->display.mode == PRESENT_FIFO ? "VSync-paced FIFO" : "mailbox", drawn, count, MAILBOX->display.discarded,
+               MAILBOX->display.vsyncs, MAILBOX->display.repeated, MAILBOX->display.underflows,
+               MAILBOX->graphics.renderUs, MAILBOX->graphics.queueUs, render10/10, render10%10, fps10/10, fps10%10,
                (unsigned)((now - previous)/1000));
     previous = now;
     frames = count;
@@ -209,7 +209,7 @@ static bool startDisplay(void)
         return false;
     }
     rtosPrintf("@INFO DSS1 to IT66122, 1920x1080 at 60 Hz, pixel clock %u Hz\r\n",
-               MAILBOX->clocks.pixelHz);
+               MAILBOX->display.clocks.pixelHz);
     return true;
 }
 
@@ -218,11 +218,11 @@ static void plotTask(void *arg)
     (void)arg;
     portTASK_USES_FLOATING_POINT();
     configureConsoleUart();
-    Drivers_open();
+    Drivers_uartOpen();
     Sciserver_TirtosCfgPrms_t server = {
         .hiTaskStack = highStack, .loTaskStack = lowStack, .taskStackSize = sizeof(highStack)
     };
-    if (Board_driversOpen() != SystemP_SUCCESS ||
+    if (MAILBOX->abi != PLATFORM_ABI || Board_driversOpen() != SystemP_SUCCESS ||
         Sciserver_tirtosInitPrms_Init(&server) != SystemP_SUCCESS ||
         Sciserver_tirtosInit(&server) != SystemP_SUCCESS ||
         Sciclient_abiCheck() != SystemP_SUCCESS || !listenForFrames() || !gtcFrequency()) {
@@ -232,7 +232,7 @@ static void plotTask(void *arg)
     previous = ClockP_getTimeUsec();
     if (!startMonitor())
         rtosPrintf("@WARN Could not start WKUP monitor\r\n");
-    MAILBOX->mode = PRESENT_FIFO;
+    MAILBOX->display.mode = PRESENT_FIFO;
     barrier();
     MAILBOX->services = 1;
     bool cliStarted = false;
@@ -251,24 +251,24 @@ static void plotTask(void *arg)
             plotStatus = PLOTTING;
             /* Each new display session starts with no outstanding frames.
              * Commands can span multiple batches; only END_FRAME counts. */
-            uint32_t submittedFrames = MAILBOX->retired;
+            uint32_t submittedFrames = MAILBOX->display.retired;
             uint32_t active = 0, index = 0;
             for (;;) {
                 uint32_t ms = (ClockP_getTimeUsec() - start) / 1000;
-                uint32_t first = MAILBOX->submitted + 1;
-                uint32_t ticket = MAILBOX->profileRequest;
+                uint32_t first = MAILBOX->graphics.submitted + 1;
+                uint32_t ticket = MAILBOX->measures.profileRequest;
                 if (ticket != active) {
                     active = ticket;
                     index = 0;
                 }
-                bool bench = ticket && MAILBOX->measurement == BENCHMARK;
+                bool bench = ticket && MAILBOX->measures.measurement == BENCHMARK;
                 /* Replay the same signal phases after warming all surfaces. */
                 if (bench) ms = index*1000/60;
                 unsigned warm = bench ? WARMUP_FRAMES : 0;
                 bool measure = ticket && index >= warm && index < warm+PROFILE_FRAMES;
                 if (ticket) ++index;
                 FrameSample sample = {.ticket=measure ? ticket : 0,
-                    .diagnostics=measure && MAILBOX->measurement == COUNTERS, .start=gtcLow()};
+                    .diagnostics=measure && MAILBOX->measures.measurement == COUNTERS, .start=gtcLow()};
                 unsigned scene = MAILBOX->scene;
                 bool changed = scene != lastScene;
                 if (scene == PLOTS && changed && lastScene != UINT32_MAX &&
@@ -277,6 +277,7 @@ static void plotTask(void *arg)
                     break;
                 sample.ticks[SIGNAL] = gtcLow() - sample.start;
                 gfxBegin(&graphics, submitBatch, &sample);
+                if (changed) graphics.batch.flags |= RESET_TARGETS;
                 bool drawn = scene == PLOTS ? demoDraw(&graphics) :
                     drawScene(&graphics,MAILBOX,scene,changed,ms,
                               (SceneClock){hz,gtcLow,measure ? &sample : NULL});
@@ -288,16 +289,16 @@ static void plotTask(void *arg)
                 ++submittedFrames;
                 /* FIFO samples on the confirmed VSync for the preceding
                  * frame. Mailbox can replace a ready frame before VSync. */
-                if (MAILBOX->mode == PRESENT_FIFO) {
-                    if (!waitForSequence(&MAILBOX->retired,fifoFence(submittedFrames)))
+                if (MAILBOX->display.mode == PRESENT_FIFO) {
+                    if (!waitForSequence(&MAILBOX->display.retired,fifoFence(submittedFrames)))
                         break;
-                } else if (!waitForSequence(&MAILBOX->startedBatch,first)) {
+                } else if (!waitForSequence(&MAILBOX->graphics.startedBatch,first)) {
                     break;
                 }
             }
         }
         rtosPrintf("@ERROR Plot stopped: %s, batches submitted %u, frames presented %u\r\n",
-                   stateName(), MAILBOX->submitted, MAILBOX->presented);
+                   stateName(), MAILBOX->graphics.submitted, MAILBOX->display.presented);
         plotStatus = STOPPED;
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }

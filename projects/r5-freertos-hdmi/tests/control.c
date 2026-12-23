@@ -6,7 +6,7 @@
 #include "boot.h"
 #include "command.h"
 #include "camera_controls.h"
-#include "display.h"
+#include "dss_clock.h"
 
 static void testInput(void)
 {
@@ -59,6 +59,15 @@ static void testEditor(void)
     assert(keys(&l,"mode mailbox\r") == MODE_MAILBOX);
     assert(keys(&l,"stats\r") == STATS_CMD && keys(&l,"bench\r") == BENCH_CMD);
     assert(keys(&l,"bench cached\r") == BENCH_CMD);
+    assert(keys(&l,"DMA MODE CPU\r") == DMA_MODE && l.value == 1);
+    assert(keys(&l,"dma mode dma\r") == DMA_MODE && l.value == 2);
+    assert(keys(&l,"dma mode auto\r") == DMA_MODE && l.value == 0);
+    assert(keys(&l,"dma mode junk\r") == UNKNOWN);
+    assert(keys(&l,"dma profile\r") == DMA_REPORT && keys(&l,"dma channels\r") == DMA_REPORT);
+    assert(keys(&l,"dma bench\r") == DMA_BENCH && keys(&l,"gfx bench\r") == BENCH_CMD);
+    assert(keys(&l,"display planes\r") == DISPLAY_PLANES && keys(&l,"memory pools\r") == MEMORY_REPORT);
+    assert(keys(&l,"display direct on\r") == DISPLAY_DIRECT && l.value);
+    assert(keys(&l,"display direct off\r") == DISPLAY_DIRECT && !l.value);
     assert(keys(&l,"Camera probe\r") == CAM_PROBE);
     assert(keys(&l,"camera start\r") == CAM_START && keys(&l,"camera stop\r") == CAM_STOP);
     assert(keys(&l,"camera raw\r") == CAM_RAW && keys(&l,"camera test\r") == CAM_TEST);
