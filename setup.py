@@ -5,6 +5,7 @@
 # ///
 
 import hashlib
+import json
 import lzma
 import shutil
 import stat
@@ -155,6 +156,37 @@ def prepare_updater_tools() -> None:
     # Populate uv's script environment without starting the host or any service.
     subprocess.run(["uv", "run", "--script", SDK_DIR.parent / "netboot.py", "--help"],
                    stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["uv", "run", "--script",
+                    SDK_DIR.parent / "projects/r5-freertos-hdmi/tests/board.py", "--help"],
+                   stdout=subprocess.DEVNULL, check=True)
+
+
+def tidl_assets(release: Path) -> list[Path]:
+    """Select the AM67A DSP runtime, PC test bench and compiled model archive."""
+    tidl = release / "c7x-mma-tidl"
+    assets = [release / "tisdk-adas-image-j722s-evm.tar.xz",
+              release / "ivision/ivision.h", release / "ivision/ti/xdais/ialg.h",
+              tidl / "arm-tidl/rt/inc/itidl_ti.h", tidl / "arm-tidl/rt/inc/itidl_io.h",
+              tidl / "ti_dl/test/PC_dsp_test_dl_algo.out",
+              tidl / "ti_dl/test/testvecs/config/import/device_config.cfg",
+              tidl / "ti_dl/utils/perfsim/ti_cnnperfsim.out"]
+    assets.extend(tidl / "ti_dl/utils/tidlModelImport/out" / name for name in
+                  ("tidl_model_import.out", "tidl_model_import.so", "tidl_model_custom_import.so",
+                   "tidl_model_import_onnx.so"))
+    assets.extend(tidl / "ti_dl/lib/J722S/dsp/algo/release" / name for name in
+                  ("tidl_algo.lib", "tidl_priv.lib", "tidl_kernels.lib", "tidl_ref.lib"))
+    assets.extend(release / "mmalib_11_02_00_06/lib/C7524/release" / name for name in
+                  ("mmalib_C7524.lib", "mmalib_cn_C7524.lib", "common_C7524.lib"))
+    return assets
+
+
+def prepare_hdmi_models() -> None:
+    """Download pinned AM67A networks, the FastDepth source model and test images."""
+    manifest = SDK_DIR.parent / "projects/r5-freertos-hdmi/board/assets.json"
+    for source, filename, digest in json.loads(manifest.read_text()).values():
+        if not source.startswith("https://"):
+            source = f"https://software-dl.ti.com/jacinto7/esd/modelzoo/{source}/modelartifacts/AM67A/8bits/"
+        download_verified(SDK_DIR / "hdmi-models" / filename, source + filename, digest)
 
 
 def prepare_rtos_sdk() -> None:
@@ -162,7 +194,9 @@ def prepare_rtos_sdk() -> None:
     release = "ti-processor-sdk-rtos-j722s-evm-11_02_00_10"
     component = Path(release) / "mcu_plus_sdk_j722s_11_02_00_18"
     assets = [Path(release) / "SRVDEPS/include/stb/stb_truetype.h",
+              Path(release) / "SRVDEPS/include/stb/stb_image.h",
               Path(release) / "psdk_rtos/docs/user_guide/_static/fonts/Lato-Regular.ttf"]
+    assets.extend(tidl_assets(Path(release)))
     tuning = Path(release) / "imaging/sensor_drv/src/imx219/dcc_xmls/linear_10b"
     assets.extend(tuning / file for file in (
         "IMX219_flxd_cfa.xml", "lut_remap_10bto16b.txt", "lut_remap_16bto10b.txt",
@@ -213,6 +247,7 @@ def prepare_rtos_sdk() -> None:
         "109a685aa4c72b50c69eba72323f59954816df348e74bf28b3e9afaa9efb3659",
     )
     prepare_fat_tools()
+    prepare_hdmi_models()
 
 
 def extract_and_install_sdk() -> None:
@@ -266,6 +301,7 @@ def main() -> None:
             questionary.Choice("Cache WKUP network updater host tools (Debian/Ubuntu)",
                                value=prepare_updater_tools),
             questionary.Choice("Prepare standalone R5 SDK (netboot and FreeRTOS projects)", value=prepare_rtos_sdk),
+            questionary.Choice("Download HDMI model demos and reference images", value=prepare_hdmi_models),
         ],
     ).unsafe_ask()
     if extract_and_install_sdk in stages and download_and_verify_sdk not in stages:

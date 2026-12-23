@@ -7,6 +7,7 @@
 #include "command.h"
 #include "camera_controls.h"
 #include "dss_clock.h"
+#include "vision.h"
 
 static void testInput(void)
 {
@@ -68,6 +69,29 @@ static void testEditor(void)
     assert(keys(&l,"display planes\r") == DISPLAY_PLANES && keys(&l,"memory pools\r") == MEMORY_REPORT);
     assert(keys(&l,"display direct on\r") == DISPLAY_DIRECT && l.value);
     assert(keys(&l,"display direct off\r") == DISPLAY_DIRECT && !l.value);
+    assert(keys(&l,"demo faces\r") == DEMO_VISION && l.value == FACES);
+    assert(keys(&l,"demo classify\r") == DEMO_VISION && l.value == CLASSIFY);
+    assert(keys(&l,"demo pose\r") == DEMO_VISION && l.value == POSE);
+    assert(keys(&l,"demo tracking\r") == DEMO_VISION && l.value == TRACKING);
+    assert(keys(&l,"demo depth\r") == DEMO_VISION && l.value == DEPTH);
+    assert(keys(&l,"DEMO POSE6D\r") == DEMO_VISION && l.value == POSE6D);
+    assert(keys(&l,"ai freeze\r") == AI_FREEZE && l.value);
+    assert(keys(&l,"ai resume\r") == AI_FREEZE && !l.value);
+    assert(keys(&l,"ai fullscreen on\r") == AI_FULLSCREEN && l.value);
+    assert(keys(&l,"ai grid on\r") == AI_GRID && l.value);
+    assert(keys(&l,"ai grid off\r") == AI_GRID && !l.value);
+    assert(keys(&l,"ai grid 1\r") == UNKNOWN && keys(&l,"ai alignment\r") == AI_ALIGNMENT);
+    assert(keys(&l,"ai overlay off\r") == AI_OVERLAY && !l.value);
+    assert(keys(&l,"ai pixelate on\r") == AI_PIXELATE && l.value);
+    assert(keys(&l,"ai contours on\r") == AI_CONTOURS && l.value);
+    assert(keys(&l,"ai palette gray\r") == AI_PALETTE && l.value);
+    assert(keys(&l,"ai palette color\r") == AI_PALETTE && !l.value);
+    assert(keys(&l,"ai line 77\r") == AI_LINE && l.value == 77);
+    assert(keys(&l,"ai line 100\r") == UNKNOWN && keys(&l,"ai line 0\r") == UNKNOWN);
+    assert(keys(&l,"ai lens 432 415 320 180\r") == AI_LENS && l.lens[3] == 180);
+    assert(keys(&l,"ai lens 432 415 320 360\r") == UNKNOWN);
+    assert(keys(&l,"ai lens default\r") == AI_LENS && !l.lens[0]);
+    assert(keys(&l,"ai cache\r") == AI_MODELS);
     assert(keys(&l,"Camera probe\r") == CAM_PROBE);
     assert(keys(&l,"camera start\r") == CAM_START && keys(&l,"camera stop\r") == CAM_STOP);
     assert(keys(&l,"camera raw\r") == CAM_RAW && keys(&l,"camera test\r") == CAM_TEST);
@@ -111,6 +135,18 @@ static void testEditor(void)
     assert(keys(&l,"camera meter raw\r") == CAM_METER && !l.value);
     assert(keys(&l,"demo dashboard\r") == DEMO_CAMERA && keys(&l,"demo plots\r") == DEMO_PLOTS);
     assert(keys(&l,"demo camera\r") == DEMO_CAMERA && keys(&l,"demo preview\r") == DEMO_PREVIEW);
+    assert(keys(&l,"Demo Segmentation\r") == AI_START && keys(&l,"ai start\r") == AI_START);
+    assert(keys(&l,"DeMo YoLo\r") == DEMO_YOLO && keys(&l,"demo yolo extra\r") == UNKNOWN);
+    assert(keys(&l,"ai stop\r") == AI_STOP && keys(&l,"ai status\r") == AI_STATUS);
+    assert(keys(&l,"AI bench\r") == AI_BENCH && keys(&l,"ai profile\r") == AI_PROFILE);
+    assert(keys(&l,"ai stats\r") == AI_STATS && keys(&l,"ai reset\r") == UNKNOWN);
+    assert(keys(&l,"ai models\r") == AI_MODELS);
+    assert(keys(&l,"AI Threshold 20\r") == AI_THRESHOLD && l.value == 20);
+    assert(keys(&l,"ai threshold\r") == AI_THRESHOLD && !l.value);
+    assert(keys(&l,"ai threshold 1\r") == AI_THRESHOLD && l.value == 1);
+    assert(keys(&l,"ai threshold 100\r") == AI_THRESHOLD && l.value == 100);
+    assert(keys(&l,"ai threshold 0\r") == UNKNOWN && keys(&l,"ai threshold 101\r") == UNKNOWN);
+    assert(keys(&l,"ai threshold 25x\r") == UNKNOWN && keys(&l,"ai threshold -5\r") == UNKNOWN);
     assert(keys(&l,"render base\r") == UNKNOWN && keys(&l,"bench base\r") == UNKNOWN);
     assert(keys(&l,"reset\033[8~\003") == EMPTY);
     assert(keys(&l,"\033[99~\r") == EMPTY);

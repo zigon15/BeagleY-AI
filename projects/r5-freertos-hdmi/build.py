@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 
-parser = argparse.ArgumentParser(description="Build both R5F images and package the standalone HDMI card.")
+parser = argparse.ArgumentParser(description="Build both R5Fs and C75 with DeepLab and package the HDMI card.")
 parser.add_argument("target", choices=["sd"], nargs="?", default="sd")
 parser.add_argument("-j", "--jobs", nargs="?", const="", metavar="N", help="parallel Make jobs")
 argv = sys.argv[1:]

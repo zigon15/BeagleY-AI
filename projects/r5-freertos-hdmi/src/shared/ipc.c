@@ -35,6 +35,12 @@ void notifyCamera(void)
     (void)IpcNotify_sendMsg(PEER,FRAME_CLIENT,CAMERA_WAKE,0);
 }
 
+void notifyAi(void)
+{
+    __asm__ volatile ("dsb sy" ::: "memory");
+    (void)IpcNotify_sendMsg(CSL_CORE_ID_C75SS0_0,AI_CLIENT,0,0);
+}
+
 bool listenForFrames(void)
 {
     return SemaphoreP_constructBinary(&doorbell, 0) == SystemP_SUCCESS &&

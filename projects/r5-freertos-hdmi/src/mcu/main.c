@@ -47,6 +47,14 @@ static bool verifyBackend(DmaBackend backend)
     return true;
 }
 
+static void newVideo(void *arg, FrameStore *frames, unsigned bank)
+{
+    (void)arg;
+    (void)frames;
+    (void)bank;
+    if (inferenceScene(MAILBOX->scene)) notifyAi();
+}
+
 static void captured(uint32_t stamp, uint32_t now)
 {
     ++MAILBOX->camera.shown;
@@ -54,7 +62,7 @@ static void captured(uint32_t stamp, uint32_t now)
 }
 
 /* Only the render task drives the block-copy channel. Scratch memory is
- * disjoint from live surfaces, capture slots and images. */
+ * disjoint from live surfaces, capture slots, TIDL and the immutable cache. */
 static bool benchmarkStep(TransferChannel *ch, uint32_t hz)
 {
     /* Interleave trials with presentation. A complete 8 MiB CPU/DMA matrix
@@ -120,6 +128,7 @@ static void updateDma(uint32_t hz)
     ch->pending = transfers.count;
     ch->threshold = transfers.threshold;
     ch->reused = renderer.reused;
+    MAILBOX->previewCopies = renderer.imageCopies;
     barrier();
     ++ch->sequence;
 }
@@ -131,7 +140,24 @@ static FrameSample timing[SCANOUT_BUFFERS];
  * profile. Publish after all 120 frames have a known presentation outcome. */
 static void resolve(unsigned slot, uint32_t now, bool shown)
 {
+    static uint32_t lastMask;
     const FrameSample *s = &timing[slot];
+    if (shown && s->paired) {
+        if (MAILBOX->display.sourceId != s->imageId) ++MAILBOX->pairErrors;
+        MAILBOX->pairedId = s->imageId;
+        ++MAILBOX->pairedShown;
+    }
+    if (shown && !s->indexed && s->imageId && s->imageId != MAILBOX->yoloSource) {
+        MAILBOX->yoloSource = s->imageId;
+        MAILBOX->yoloLatencyUs = gtcToUsec(now-s->captureTime,gtcFrequency());
+        ++MAILBOX->yoloShown;
+    }
+    if (shown && s->indexed && s->imageGeneration && s->imageGeneration != lastMask) {
+        lastMask = s->imageGeneration;
+        MAILBOX->maskSource = s->imageId;
+        MAILBOX->maskLatencyUs = gtcToUsec(now-s->captureTime,gtcFrequency());
+        ++MAILBOX->masksShown;
+    }
     Profile *p = &MAILBOX->measures.profile;
     if (s->ticket && s->ticket == MAILBOX->measures.profileRequest && profileResolve(p,s,now,shown)) {
         p->vsyncs = MAILBOX->display.vsyncs-p->vsyncs;
@@ -250,6 +276,7 @@ static void renderTask(void *arg)
             ++transfers.stats.faults;
         }
     }
+    cameraSubscribe(&camera,(FrameConsumer){newVideo,NULL,1});
     if (!cameraTaskStart(&camera)) MAILBOX->camera.state = CAMERA_FAILED;
     DisplayConfig display = {.channel=&MAILBOX->display,.frames=&MAILBOX->frames,
         .buffers={(void *)FRONT_BASE,(void *)BACK_BASE,(void *)THIRD_BASE},

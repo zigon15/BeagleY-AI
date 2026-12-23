@@ -9,6 +9,6 @@ const ipc = scripting.addModule("/drivers/ipc/ipc");
 ipc.enableLinuxIpc = false;
 ipc.vringAllocationPDK = false;
 ipc.main_r5fss0_0 = "NONE";
-ipc.c75ss0_0 = "NONE";
+ipc.c75ss0_0 = "notify";
 ipc.c75ss1_0 = "NONE";
 ipc[peer] = "notify";

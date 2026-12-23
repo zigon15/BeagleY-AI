@@ -1,0 +1,10 @@
+{
+  "faces": ["11_02_00", "od-8410_onnxrt_widerface_edgeai-mmdet_yolox_tiny_lite_416x416_20220318_model_onnx.tar.gz", "cb3973095fd9f73c99b55b6fc4ece9ad7ef52fe73c0d9b5c88b90fadd35064ff"],
+  "classify": ["11_02_00", "cl-6360_onnxrt_imagenet1k_fbr-pycls_regnetx-200mf_onnx.tar.gz", "878d0614961b290112eca785c5d7f4d4e7c30ec77b378f8db5732fb7a25f312d"],
+  "pose": ["11_02_00", "kd-7060_onnxrt_coco_edgeai-yolox_yolox_s_pose_ti_lite_640_20220301_model_onnx.tar.gz", "c7c89d3bfba49f287023885c83ffc7c99023a431ca5964db9203286a3c7cdad2"],
+  "depth": ["11_01_00", "de-7300_onnxrt_nyudepthv2_fast-depth_fast-depth_onnx.tar.gz", "0e8b82e49908029de38ac3ffcfbe77c80eaa066ed3df805ecb12a569cfcc6e75"],
+  "pose6d": ["11_02_00", "6dpose-7200_onnxrt_ycbv_edgeai-yolox_yolox_s_object_pose_ti_lite_640x480_57p75_onnx.tar.gz", "c3a27e4e701c360f23786dcdb088eeaba949918d28988cca159547e1c2383532"],
+  "human": ["https://raw.githubusercontent.com/ultralytics/assets/main/im/", "bus.jpg", "c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63"],
+  "portrait": ["https://raw.githubusercontent.com/ultralytics/assets/main/im/", "zidane.jpg", "16d73869e3267a7d4ed00de8e860833bd1657c1b252e94c0c348277adc7b6edb"],
+  "objects": ["https://raw.githubusercontent.com/NVlabs/PoseCNN-PyTorch/master/data/demo/", "000000-color.png", "fa93b549c2d00638acc0c8d24f342f0da2b451c8f501ac07d9d6dd43d4ebfb62"]
+}

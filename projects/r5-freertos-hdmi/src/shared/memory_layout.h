@@ -13,6 +13,8 @@ enum { SURFACE_BYTES = 0x800000, BENCH_BYTES = 0x800000 };
 #define FRAME_CAPACITIES {0x400000,0x400000,0x400000,0x400000}
 #define BENCH_SOURCE 0xc1000000U
 #define BENCH_DEST 0xc1800000U
+#define TIDL_CACHED ((Arena){0xd0000000U,0xd4000000U})
+#define TIDL_UNCACHED ((Arena){0xd4000000U,0xdc000000U})
 
 static inline bool platformMemoryValid(void)
 {
@@ -23,8 +25,10 @@ static inline bool platformMemoryValid(void)
         {OFFSCREEN_BASE,SURFACE_BYTES,128,3},
         {0xb4000000,0x1000000,128,3}, {0xb5000000,0x1000000,128,3},
         {0xb6000000,0x2000000,128,3}, {0xb8000000,0x1000000,128,3},
+        {0xb9000000,0x8000000,4096,3},
         {BENCH_SOURCE,BENCH_BYTES,128,3}, {BENCH_DEST,BENCH_BYTES,128,3},
         {0xc2000000,0x1000000,128,3},
+        {0xd0000000,0x4000000,128,3}, {0xd4000000,0x8000000,128,MEMORY_DEVICE}
     };
     return regionsValid(regions,sizeof(regions)/sizeof(*regions));
 }

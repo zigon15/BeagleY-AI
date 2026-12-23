@@ -7,6 +7,8 @@
 #include "pattern.h"
 #include "color.h"
 #include "cpu.h"
+#include "segment.h"
+#include "detect.h"
 
 static Mailbox box;
 static Surface a,b,c,background,offscreen;
@@ -158,9 +160,260 @@ static void preview(const char *path, const uint8_t *p)
             assert(traces[core][j] > 100);
 }
 
+static void segmentation(const char *path)
+{
+    uint8_t labels[AI_OUTPUT*AI_OUTPUT];
+    FILE *file = fopen(path,"rb");
+    assert(file && fread(labels,1,sizeof(labels),file) == sizeof(labels) && !fclose(file));
+    assert(maskChecksum(labels) == AI_BAR_CHECKSUM);
+    FrameStore *frames = &box.frames;
+    FrameInfo format = {AI_OUTPUT,AI_OUTPUT,AI_OUTPUT*4,ARGB8888,0,0};
+    FrameHandle h = frameBegin(frames,AI_IMAGE,format);
+    uint32_t *pixels = (uint32_t *)framePixels(h);
+    assert(colorMask(pixels,labels));
+    box.ai.state = AI_INIT;
+    gfxBegin(&g,submit,NULL);
+    assert(drawScene(&g,&box,SEGMENTATION,true,0,(SceneClock){0}) && gfxPresent(&g));
+    assert(r.buffers[r.back].pixels[WIDTH*600] == 0xff111820);
+    assert(framePublishCpu(frames,h,42,50));
+    box.ai.state = AI_RUN;
+    for (unsigned i = 1; i <= 56; ++i) {
+        if (i%4 == 0) {
+            FrameHandle next = frameBegin(frames,AI_IMAGE,format);
+            uint32_t *updated = (uint32_t *)framePixels(next);
+            memcpy(updated,pixels,frameBytes(format));
+            updated[i*AI_OUTPUT+i] ^= 0x00ffff00;
+            updated[i*AI_OUTPUT+i+3] ^= 0x0000ffff;
+            assert(framePublishCpu(frames,next,42+i,50+i));
+            h = next;
+            pixels = updated;
+        }
+        box.ai.sample[i&1] = (AiSample){.id=42,.prepUs=1400+i*10,.inferenceUs=20000+i*80,.fps10=300};
+        box.ai.count = i;
+        box.graphics.renderUs = 7700+i*60;
+        CpuSample cpu = {i*200000,200000,180000,0,0};
+        cpuPublish(&box.cpu[CPU_WKUP],cpu);
+        cpu.idle = 80000;
+        cpuPublish(&box.cpu[CPU_MCU],cpu);
+        cpu.idle = 40000;
+        cpuPublish(&box.ai.cpu,cpu);
+        r.back = i%3;
+        gfxBegin(&g,submit,NULL);
+        assert(drawScene(&g,&box,SEGMENTATION,false,i*200,(SceneClock){0}) && gfxPresent(&g));
+        assert(!frames->bank[AI_IMAGE].slots[h.slot].refs[APPLICATION]);
+        assert(!frames->bank[AI_IMAGE].slots[h.slot].refs[SUBMISSION]);
+        assert(r.sample.indexed && r.sample.imageGeneration == h.generation && r.sample.imageId == 42+i/4*4);
+        assert(r.sample.captureTime == 50+i/4*4);
+        assert(r.buffers[r.back].intactRows == HEIGHT/2-36);
+        assert(!r.video.x && !r.video.y && r.video.w == 960 && r.video.h == 540);
+    }
+    const uint32_t *surface = r.buffers[r.back].pixels;
+    unsigned traces[2][3] = {0};
+    const unsigned colors[] = {0x5ce0bd,0xff9f43,0xc19bff};
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        for (unsigned x = 0; x < WIDTH; ++x) {
+            unsigned pixel = surface[y*WIDTH+x];
+            if (x >= WIDTH/2) {
+                assert(pixel>>24 == 255);
+                for (unsigned k = 0; k < 3; ++k)
+                    if ((pixel&0xffffff) == colors[k]) ++traces[y/(HEIGHT/2)][k];
+            } else if (y < HEIGHT/2) assert(!pixel);
+            else if (y < HEIGHT-36) {
+                unsigned row = ((y-HEIGHT/2)*2+1)*AI_OUTPUT/HEIGHT;
+                assert(pixel == pixels[row*AI_OUTPUT+(2*x+1)*AI_OUTPUT/WIDTH]);
+            }
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        for (unsigned j = 0; j < 3; ++j) assert(traces[i][j] > 100);
+    labels[0] = AI_CLASSES;
+    assert(!colorMask(pixels,labels));
+    frameUnpublish(frames,AI_IMAGE);
+    box.ai.state = AI_FAILED;
+    gfxBegin(&g,submit,NULL);
+    assert(drawScene(&g,&box,SEGMENTATION,false,12000,(SceneClock){0}) && gfxPresent(&g));
+    assert(r.buffers[r.back].pixels[WIDTH*600] == 0xff111820);
+    puts("@INFO Segmentation layout, mask scale, six traces and frame release passed\r");
+}
+
+static void predictionScores(void)
+{
+    float rows[YOLO_ROWS][5] = {{0}}, classes[YOLO_ROWS] = {0};
+    YoloOverlay overlay;
+    unsigned ids[TOP_CLASSES];
+    for (unsigned i = 0; i < YOLO_ROWS; ++i) {
+        rows[i][2] = 100;
+        rows[i][3] = 100;
+        rows[i][4] = 0.01f;
+        classes[i] = 5;
+    }
+    rows[0][4] = 0.125f;
+    rows[1][4] = 0.49f;
+    rows[2][4] = 0.50f;
+    classes[2] = 2;
+    /* The final row still competes for first place after 16 boxes. */
+    rows[YOLO_ROWS-1][4] = 0.75f;
+    classes[YOLO_ROWS-1] = 79;
+    assert(decodeDetections(&rows[0][0],classes,&overlay) == YOLO_ROWS);
+    assert(overlay.count == MAX_BOXES && overlay.boxes[0].category == 79);
+    assert(topClasses(overlay.scores,ids) == 3 && ids[0] == 79 && ids[1] == 2 && ids[2] == 5);
+    assert(overlay.scores[5] == 4900 && overlay.scores[2] == 5000);
+    assert(visibleBoxes(&overlay,50) == 2 && visibleBoxes(&overlay,20) == 3);
+    assert(visibleBoxes(&overlay,1) == MAX_BOXES && !visibleBoxes(&overlay,100));
+    memset(rows,0,sizeof(rows));
+    assert(!decodeDetections(&rows[0][0],classes,&overlay));
+    assert(!topClasses(overlay.scores,ids));
+    for (unsigned i = 0; i < YOLO_CLASSES; ++i) overlay.scores[i] = i/2+100;
+    assert(topClasses(overlay.scores,ids) == TOP_CLASSES);
+    for (unsigned i = 0; i < TOP_CLASSES; ++i) assert(ids[i] == 78-2*(i/2)+i%2);
+    puts("@INFO YOLO per-frame maxima, top-ten ranking, ties and independent box threshold passed\r");
+}
+
+/* Render the actual SDK detection with simulated secondary scores and CPU
+ * samples. Composite the top left like the hardware video plane. */
+static void yoloLayout(const char *image, const char *previewPath, Detection elephant)
+{
+    enum { W = WIDTH/2, H = HEIGHT/2 };
+    static uint8_t tensor[3][YOLO_INPUT][YOLO_INPUT];
+    FILE *file = fopen(image,"rb");
+    assert(file && fread(tensor,1,sizeof(tensor),file) == sizeof(tensor) && !fclose(file));
+    FrameHandle h = frameBegin(&box.frames,AI_IMAGE,(FrameInfo){W,H,W*4,ARGB8888,0,0});
+    YoloOverlay *overlay = &box.result.overlay[h.slot];
+    box.result.results[h.slot].scene = YOLO;
+    *overlay = (YoloOverlay){.count=1,.boxes={elephant}};
+    unsigned categories[] = {20,0,2,9,16,3,35,1,17,24,44};
+    unsigned scores[] = {elephant.score,5000,4923,3630,2000,1999,1053,746,404,100,100};
+    for (unsigned i = 0; i < 11; ++i) overlay->scores[categories[i]] = scores[i];
+    uint32_t *rgb = (uint32_t *)framePixels(h);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            int sy = y*YOLO_HEIGHT/H, sx = x*YOLO_INPUT/W;
+            rgb[y*W+x] = 0xff000000U | (tensor[2][sy][sx]<<16) |
+                         (tensor[1][sy][sx]<<8) | tensor[0][sy][sx];
+        }
+    assert(framePublishCpu(&box.frames,h,125,458));
+    for (unsigned i = 0; i <= 50; ++i) {
+        box.ai.sample[(i+1)&1] = (AiSample){.id=125,.fps10=300,.prepUs=11000+400*sin(i),
+                                           .inferenceUs=7400+160*cos(i)};
+        box.ai.count = i+1;
+        box.graphics.renderUs = 8600+650*cos(i*0.3);
+        CpuSample cpu = {i*200000,200000,192000,0,0};
+        cpuPublish(&box.cpu[CPU_WKUP],cpu);
+        cpu.idle = 140000+6000*sin(i);
+        cpuPublish(&box.cpu[CPU_MCU],cpu);
+        cpu.idle = 85000+4000*cos(i);
+        cpuPublish(&box.ai.cpu,cpu);
+        r.back = i%3;
+        gfxBegin(&g,submit,NULL);
+        assert(drawScene(&g,&box,YOLO,!i,i*200,(SceneClock){0}) && gfxPresent(&g));
+    }
+    const uint32_t *surface = r.buffers[r.back].pixels;
+    for (unsigned i = 0; i < 10; ++i) {
+        unsigned color = i < 2 ? 0xff4de391 : i < 5 ? 0xffff9f43 : 0xffff6066;
+        const uint32_t *bar = surface+(130+41*i)*WIDTH+W+212;
+        unsigned width = (600*scores[i]+5000)/10000;
+        assert(bar[0] == color && bar[width-1] == color && bar[width] != color);
+    }
+    file = fopen(previewPath,"wb");
+    assert(file);
+    fprintf(file,"P6\n%d %d\n255\n",WIDTH,HEIGHT);
+    for (unsigned y = 0; y < HEIGHT; ++y)
+        for (unsigned x = 0; x < WIDTH; ++x) {
+            uint32_t p = surface[y*WIDTH+x];
+            if (x < W && y < H) {
+                assert(!p);
+                p = rgb[y*W+x];
+            } else assert(p>>24 == 255);
+            fputc(p>>16,file);
+            fputc(p>>8,file);
+            fputc(p,file);
+        }
+    assert(!ferror(file) && !fclose(file));
+}
+
+static void yolo(const char *path, const char *image, const char *previewPath)
+{
+    assert(checkPreview());
+    float output[YOLO_ROWS*6];
+    FILE *file = fopen(path,"rb");
+    assert(file && fread(output,1,sizeof(output),file) == sizeof(output) && !fclose(file));
+    AiSample *sample = &box.ai.sample[1];
+    *sample = (AiSample){.id=123,.timestamp=456};
+    float *classes = output+5*YOLO_ROWS;
+    FrameInfo format = {WIDTH/2,HEIGHT/2,WIDTH*2,ARGB8888,0,0};
+    FrameHandle h = frameBegin(&box.frames,AI_IMAGE,format);
+    YoloOverlay *overlay = &box.result.overlay[h.slot];
+    box.result.results[h.slot].scene = YOLO;
+    sample->detections = decodeDetections(output,classes,overlay);
+    assert(visibleBoxes(overlay,50) == 1 && elephantMatch(overlay->boxes));
+    Detection elephant = overlay->boxes[0];
+    static uint8_t bars[WIDTH*HEIGHT*3/2];
+    nv12Pattern(bars,false);
+    yoloPreview((uint32_t *)framePixels(h),bars,WIDTH);
+    assert(framePublishCpu(&box.frames,h,123,456));
+    box.ai.state = AI_RUN;
+    box.ai.model = YOLO;
+    box.ai.count = 1;
+    gfxBegin(&g,submit,NULL);
+    assert(drawScene(&g,&box,YOLO,true,0,(SceneClock){0}));
+    bool labeled = false;
+    for (unsigned i = 0; i < g.batch.commands; ++i) {
+        Command *cmd = &g.batch.cmd[i];
+        if (cmd->op == TEXT && !strcmp(cmd->text,"elephant 95.85%")) labeled = true;
+    }
+    assert(labeled && gfxPresent(&g));
+    assert(r.video.w == WIDTH/2 && r.video.h == HEIGHT/2);
+    assert(!r.sample.indexed && r.sample.imageId == 123 && r.sample.captureTime == 456);
+    const uint32_t *surface = r.buffers[r.back].pixels;
+    assert(!surface[250*WIDTH+75] && surface[790*WIDTH+75] != 0xffffffff);
+    assert(surface[790*WIDTH+15] == 0xffffffff && surface[790*WIDTH+940] == 0xff000000);
+    assert(surface[130*WIDTH+1200] == 0xff4de391);
+    assert(!box.frames.bank[AI_IMAGE].slots[h.slot].refs[SUBMISSION]);
+    /* A threshold change on the very same frame hides just the box. */
+    box.result.boxPercent = 100;
+    gfxBegin(&g,submit,NULL);
+    assert(drawScene(&g,&box,YOLO,false,100,(SceneClock){0}) && gfxPresent(&g));
+    assert(surface[790*WIDTH+75] == 0xffffffff && surface[130*WIDTH+1200] == 0xff4de391);
+    box.result.boxPercent = 50;
+    FrameHandle next = frameBegin(&box.frames,AI_IMAGE,format);
+    memcpy(framePixels(next),framePixels(h),frameBytes(format));
+    box.result.overlay[next.slot] = (YoloOverlay){0};
+    box.result.results[next.slot].scene = YOLO;
+    assert(framePublishCpu(&box.frames,next,124,457));
+    gfxBegin(&g,submit,NULL);
+    assert(drawScene(&g,&box,YOLO,false,10000,(SceneClock){0}) && gfxPresent(&g));
+    assert(surface[790*WIDTH+75] == 0xffffffff && surface[130*WIDTH+1200] == 0xff000000);
+    assert(r.sample.imageId == 124 && r.sample.captureTime == 457);
+    yoloLayout(image,previewPath,elephant);
+    frameUnpublish(&box.frames,AI_IMAGE);
+    YoloOverlay decoded;
+    /* Reject NaNs, low scores, unknown classes and padding-only boxes. */
+    memset(output+5,0,(YOLO_ROWS-1)*5*sizeof(float));
+    output[4] = NAN;
+    assert(!decodeDetections(output,classes,&decoded));
+    output[4] = 0.009f;
+    assert(!decodeDetections(output,classes,&decoded));
+    output[4] = 0.49999f;
+    assert(decodeDetections(output,classes,&decoded) == 1 && decoded.scores[20] == 4999);
+    assert(!visibleBoxes(&decoded,50));
+    output[4] = 0.5f;
+    classes[0] = 80;
+    assert(!decodeDetections(output,classes,&decoded));
+    classes[0] = 0;
+    output[1] = 300;
+    output[3] = 350;
+    assert(!decodeDetections(output,classes,&decoded));
+    output[0] = output[1] = -10;
+    output[2] = 416;
+    assert(decodeDetections(output,classes,&decoded) == 1);
+    Detection d = decoded.boxes[0];
+    assert(!d.left && !d.top && d.right == WIDTH-1 && d.bottom == HEIGHT-1);
+    puts("@INFO YOLOX elephant, confidence, clipping, overlay and empty frame passed\r");
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 6);
     statistics();
     cpuStatistics();
     renderInit(&r,a,b,c,background,offscreen);
@@ -206,4 +459,7 @@ int main(int argc, char **argv)
         }
     }
     puts("@INFO RGB sampling, dual-core CPU histories, dashboard layout and repeated refresh passed\r");
+    segmentation(argv[2]);
+    predictionScores();
+    yolo(argv[3],argv[4],argv[5]);
 }

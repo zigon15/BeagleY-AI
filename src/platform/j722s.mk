@@ -13,6 +13,11 @@ KEY := $(SIGN)/app_degenerateKey.pem
 NODE := $(SYSCFG)/nodejs/node
 WKUP := $(MCU)/examples/drivers/sciclient/sciclient_get_version/j722s-evm/wkup-r5fss0-0_freertos
 RENDER := $(MCU)/examples/hello_world/j722s-evm/mcu-r5fss0-0_freertos
+DSP := $(MCU)/examples/hello_world/j722s-evm/c75ss0-0_freertos
+TIDL := $(SDK)/c7x-mma-tidl
+DSP_LIBS := $(addprefix $(TIDL)/ti_dl/lib/J722S/dsp/algo/release/,tidl_algo.lib tidl_priv.lib tidl_kernels.lib tidl_ref.lib) \
+	$(addprefix $(SDK)/mmalib_11_02_00_06/lib/C7524/release/,mmalib_C7524.lib mmalib_cn_C7524.lib common_C7524.lib) \
+	$(MCU)/source/drivers/dmautils/lib/dmautils.j722s.c75ss0-0.ti-c7000.release.lib
 SBL := $(MCU)/examples/drivers/boot/sbl_sd/j722s-evm/wkup-r5fss0-0_nortos
 DDR := $(TOOLS)/beagley-boot/k3-am67a-beagley-ddr-lp4.dtsi
 DDR_REGS := $(MCU)/source/drivers/ddr/v1/soc/j722s/board_ddrReginit.h
@@ -54,11 +59,12 @@ CSI := $(wildcard $(DRIVERS)/csirx/v0/src/*.c $(DRIVERS)/csirx/v0/hw_include/*.c
 	$(DRIVERS)/csirx/v0/soc/j722s/*.c $(DRIVERS)/fvid2/v0/*.c)
 include components.mk
 export PATH := $(PATH):$(TOOLS)/mtools/usr/bin
-INCS += $(if $(MCU_SRC),-DPLATFORM_MCU) $(PROJECT_FLAGS)
+INCS += $(if $(MCU_SRC),-DPLATFORM_MCU) $(if $(DSP_SRC),-DPLATFORM_DSP) $(PROJECT_FLAGS)
 SBL_CFG ?= $(PLATFORM)/sbl.syscfg
 WKUP_CFG ?= src/app/app.syscfg
 MCU_CFG ?= src/mcu/mcu.syscfg
 IPC_CFG ?= src/shared/ipc.syscfg
+DSP_CFG ?= src/dsp/dsp.syscfg
 
 .PHONY: all sd _image test clean
 all: sd
@@ -155,6 +161,27 @@ $(OBJ)/wkup/wkup.out $(OBJ)/mcu/mcu.out: $(SHARED) $(RTOS) $(IPC_CFG) Makefile
 		LIBS_release='$(if $(EXTRA),$(VISS_LIB)) $(if $(FAT_FILES),$(FAT_LIB))' \
 		FILES_release='$(EXTRA) $(FAT_FILES) $(notdir $(COMPONENTS) $(filter-out $(SOURCE)/main.c,$(wildcard $(SOURCE)/*.c) $(COMMON_SRC)))' $(@F)
 
+C75_DPL := $(MCU)/source/kernel/nortos/dpl/c75
+$(OBJ)/dsp/dsp.out: $(wildcard src/dsp/*) $(DSP_SRC) $(SHARED) $(DSP_LIBS) $(DSP)/ti-c7000/makefile $(DSP)/ti-c7000/linker.cmd Makefile $(MODEL_DEPS) $(DSP_CFG) $(if $(DSP_FAULT_HOOK),$(C75_DPL)/c7x_module_config.c)
+	mkdir -p $(@D)
+	cp $(DSP_CFG) $(@D)/example.syscfg
+	cp src/dsp/main.c $(filter-out $(@D)/%,$(DSP_SRC)) $(PLATFORM)/task_Monitor.c $(@D)/
+ifdef DSP_FAULT_HOOK
+	sed -e 's/Exception_enablePrint = 1/Exception_enablePrint = 0/' \
+		-e '/volatile int loop = 1;/i\    extern void $(DSP_FAULT_HOOK)(void); $(DSP_FAULT_HOOK)();' \
+		$(C75_DPL)/c7x_module_config.c > $(@D)/c7x_module_config.c
+	test "$$(grep -c '$(DSP_FAULT_HOOK)();' $(@D)/c7x_module_config.c)" = 2
+endif
+	sed -e '/^--args /d' -e '/\.stack /s/ALIGN(0x2000)/ALIGN(0x20000)/' \
+		$(DSP)/ti-c7000/linker.cmd > $(@D)/linker.cmd
+	sed -e 's|\.\./example\.syscfg|example.syscfg|g' -e '/^\s*hello_world\.c /d' \
+		-e '/--disable_inlining/d' $(DSP)/ti-c7000/makefile > $(@D)/firmware.mk
+	$(MAKE) -B -C $(@D) -f firmware.mk DEPS= $(TI_FLAGS) CGT_TI_C7000_PATH=$(TOOLS)/ti-cgt-c7000_5.0.0.LTS \
+		OUTNAME=$(@F) FILES_release='$(notdir $(DSP_SRC)) task_Monitor.c $(if $(DSP_FAULT_HOOK),c7x_module_config.c)' \
+		CFLAGS_release='--c11 --opt_level=3 --symdebug:dwarf -Dxdc_target_name__=C71 -DBUILD_C75X \
+		-I$(abspath src/dsp) $(INCS) -I$(C75_DPL) -I$(SDK)/ivision -I$(TIDL)/arm-tidl/rt/inc' \
+		LIBS_release='$(DSP_LIBS)' $(@F)
+
 $(OBJ)/sbl/sbl.bin: $(PLATFORM)/sbl.c $(SBL_CFG) $(SHARED) $(SBL_DEPS) \
 		$(BOARD)/board-ddr.py $(BOARD)/mmc1-card-detect.patch $(DDR) $(DDR_REGS) $(MMC) $(SBL)/example.syscfg Makefile
 	mkdir -p $(@D)
@@ -189,7 +216,7 @@ $(OBJ)/%.rprc: $(OBJ)/%.out $(MCU)/imports.mak $(BOOT)/out2rprc/elf2rprc.js Make
 	$(if $(filter wkup.rprc,$(@F)),python3 $(BOARD)/csi.py provision $(BOARDCFG) $@)
 	test -s $@
 
-CORES := wkup/wkup.rprc@1 $(if $(MCU_SRC),mcu/mcu.rprc@0)
+CORES := wkup/wkup.rprc@1 $(if $(MCU_SRC),mcu/mcu.rprc@0) $(if $(DSP_SRC),dsp/dsp.rprc@3)
 $(OBJ)/app: $(addprefix $(OBJ)/,$(foreach c,$(CORES),$(firstword $(subst @, ,$(c))))) $(BOARD)/check-rprc.py Makefile
 	python3 $(BOARD)/check-rprc.py "$(SW_VERSION)" $(filter %.rprc,$^)
 	cd $(OBJ) && $(NODE) $(BOOT)/multicoreImageGen/multicoreImageGen.js --devID 55 \

@@ -1,9 +1,16 @@
+#ifdef PLATFORM_SAMPLE
+#include "sample.h"
+#else
 #include "ipc.h"
+#endif
 #include "rtosprint.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include <kernel/dpl/SemaphoreP.h>
 #include <kernel/nortos/dpl/common/printf.h>
+#ifdef BUILD_C75X
+#include "gtc_time.h"
+#endif
 
 enum {
     RTOS_MONITOR_PERIOD_MS = 4000,
@@ -24,7 +31,22 @@ static SemaphoreP_Object request;
 static bool started;
 static volatile TickType_t lastSample, lastCpu;
 
-#ifdef BUILD_MCU_R5
+static TickType_t monitorTime(void)
+{
+#ifdef BUILD_C75X
+    /* TIDL masks DSP interrupts during execution. Its RTOS tick may fall
+     * behind the other cores, so sample against elapsed wall time. */
+    return (TickType_t)(gtcToUsec(gtcCount(),gtcFrequency()) / 1000U);
+#else
+    return xTaskGetTickCount();
+#endif
+}
+
+#if defined(BUILD_C75X)
+#define report (MAILBOX->ai.report)
+#define ready (MAILBOX->ai.reportReady)
+#define CORE "C75"
+#elif defined(BUILD_MCU_R5)
 #define report (MAILBOX->report)
 #define ready (MAILBOX->reportReady)
 #define CORE "MCU"
@@ -77,7 +99,7 @@ static void sampleTasks(bool format)
         for (UBaseType_t j = 0; j < previousCount; ++j) {
             if (elapsed && previous[j].number == task->xTaskNumber) {
                 configRUN_TIME_COUNTER_TYPE delta = task->ulRunTimeCounter - previous[j].ticks;
-                unsigned tenths = delta * 1000 / elapsed;
+                unsigned tenths = (uint64_t)delta * 1000 / elapsed;
                 snprintf(cpu, sizeof(cpu), "%2u.%u%%", tenths / 10, tenths % 10);
                 break;
             }
@@ -112,10 +134,27 @@ static void sampleTasks(bool format)
  * so all three counters include their most recent switch-out. */
 static void sampleCpu(void)
 {
+#ifndef PLATFORM_SAMPLE
+#if defined(BUILD_C75X)
+    /* The C75 port uses 32-bit counters. Subtract before widening. */
+    static uint32_t total, idle;
+    static bool primed;
+    if (!monitorFeedEnabled()) {
+        primed = false;
+        return;
+    }
+    uint32_t now = portGET_RUN_TIME_COUNTER_VALUE();
+    uint32_t rest = ulTaskGetIdleRunTimeCounter();
+    if (primed && now != total)
+        cpuPublish(&MAILBOX->ai.cpu,(CpuSample){monitorTime()*1000U,now-total,rest-idle,0,0});
+    total = now;
+    idle = rest;
+    primed = true;
+#else
     static TaskHandle_t mainTask, auxTask;
     static CpuCounters previousCpu;
     static bool primed;
-    if (MAILBOX->scene != DASHBOARD) {
+    if (!monitorFeedEnabled()) {
         primed = false;
         return;
     }
@@ -136,6 +175,8 @@ static void sampleCpu(void)
         cpuPublish(&MAILBOX->cpu[CPU_INDEX],sample);
     previousCpu = now;
     primed = true;
+#endif
+#endif
 }
 
 static void taskMonitor(void *args)
@@ -144,11 +185,11 @@ static void taskMonitor(void *args)
     const TickType_t period = pdMS_TO_TICKS(RTOS_MONITOR_PERIOD_MS);
     const TickType_t graph = pdMS_TO_TICKS(CPU_PERIOD_MS);
     sampleTasks(false);
-    lastCpu = lastSample = xTaskGetTickCount();
+    lastCpu = lastSample = monitorTime();
     for (;;) {
         /* A CLI wake must neither shorten a graph interval nor reset its
          * baseline. Keep the full task/stack scan on its own schedule. */
-        TickType_t now = xTaskGetTickCount();
+        TickType_t now = monitorTime();
         TickType_t age = now-lastCpu;
         TickType_t fullAge = now-lastSample;
         if (age < graph && fullAge < period) {
@@ -156,7 +197,7 @@ static void taskMonitor(void *args)
             if (period-fullAge < wait) wait = period-fullAge;
             SemaphoreP_pend(&request,wait);
         }
-        now = xTaskGetTickCount();
+        now = monitorTime();
         if (now-lastCpu >= graph) {
             lastCpu = now;
             sampleCpu();
@@ -166,7 +207,7 @@ static void taskMonitor(void *args)
         bool requested = ticket != ready;
         if (requested || now-lastSample >= period) {
             sampleTasks(requested);
-            lastSample = xTaskGetTickCount();
+            lastSample = monitorTime();
             if (requested) {
                 barrier();
                 ready = ticket;
@@ -179,8 +220,15 @@ bool startMonitor(void)
 {
     if (SemaphoreP_constructBinary(&request, 0) != SystemP_SUCCESS)
         return false;
+#if defined(BUILD_C75X)
+    static StackType_t stack[32768/sizeof(StackType_t)] __attribute__((aligned(8192)));
+    static StaticTask_t task;
+    started = xTaskCreateStatic(taskMonitor,"monitor",sizeof(stack)/sizeof(stack[0]),NULL,
+                                RTOS_PRIO_MONITOR,stack,&task) != NULL;
+#else
     started = xTaskCreate(taskMonitor, "monitor", 2 * configMINIMAL_STACK_SIZE, NULL,
                           RTOS_PRIO_MONITOR, NULL) == pdPASS;
+#endif
     return started;
 }
 
@@ -190,37 +238,55 @@ void monitorWake(void)
         SemaphoreP_post(&request);
 }
 
-#ifdef BUILD_MCU_R5
+#if defined(BUILD_MCU_R5) || defined(BUILD_C75X)
 void yieldToMonitor(void)
 {
     /* Continuous rendering can keep the low-priority monitor from running
      * indefinitely. Yield a tick only for a due baseline or CLI request. */
-    TickType_t now = xTaskGetTickCount();
+    TickType_t now = monitorTime();
     if (MAILBOX->reportRequest != ready ||
         now-lastSample >= pdMS_TO_TICKS(RTOS_MONITOR_PERIOD_MS) ||
-        (MAILBOX->scene == DASHBOARD && now-lastCpu >= pdMS_TO_TICKS(CPU_PERIOD_MS)))
+        (monitorFeedEnabled() && now-lastCpu >= pdMS_TO_TICKS(CPU_PERIOD_MS)))
         vTaskDelay(1);
 }
 #endif
 
-#ifndef BUILD_MCU_R5
+#if defined(BUILD_WKUP_R5)
 void reportMonitors(void)
 {
     uint32_t ticket = ++MAILBOX->reportRequest;
+#ifndef PLATFORM_SAMPLE
     notifyMonitor();
+    notifyAi();
+#endif
     monitorWake();
     TickType_t start = xTaskGetTickCount();
-    while ((ready != ticket || MAILBOX->reportReady != ticket) &&
-           xTaskGetTickCount() - start < pdMS_TO_TICKS(500))
+    while ((ready != ticket
+#ifdef PLATFORM_MCU
+            || MAILBOX->reportReady != ticket
+#endif
+#ifdef PLATFORM_DSP
+            || MAILBOX->ai.reportReady != ticket
+#endif
+           ) &&
+           xTaskGetTickCount() - start < pdMS_TO_TICKS(2000))
         vTaskDelay(1);
     barrier();
     if (ready == ticket)
         rtosPrintf("%s", report);
     else
         rtosPrintf("@WARN WKUP monitor unavailable\r\n");
+#ifdef PLATFORM_MCU
     if (MAILBOX->reportReady == ticket)
         rtosPrintf("%s", MAILBOX->report);
     else
         rtosPrintf("@WARN MCU monitor unavailable\r\n");
+#endif
+#ifdef PLATFORM_DSP
+    if (MAILBOX->ai.reportReady == ticket)
+        rtosPrintf("%s", MAILBOX->ai.report);
+    else
+        rtosPrintf("@WARN C75 monitor unavailable\r\n");
+#endif
 }
 #endif

@@ -1,0 +1,6 @@
+{
+  "partitions": [
+    {"number": 1, "filesystem": "fat32", "label": "BOOT", "size_mib": 256, "update": "replace"},
+    {"number": 2, "filesystem": "fat32", "label": "DATA", "size_mib": "remaining", "update": "preserve"}
+  ]
+}

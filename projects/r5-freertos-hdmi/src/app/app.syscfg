@@ -10,3 +10,11 @@ debug_log.uartLog.UART.$assign = "USART0";
 debug_log.uartLog.UART.RXD.$assign = "UART0_RXD";
 debug_log.uartLog.UART.TXD.$assign = "UART0_TXD";
 const peer = "mcu_r5fss0_0";
+
+// The SBL leaves the card powered at 3.3 V. WKUP reopens it on demand.
+const sd = scripting.addModule("/drivers/mmcsd/mmcsd", {}, false).addInstance();
+sd.$name = "CONFIG_SD";
+sd.moduleSelect = "MMC1";
+sd.cardType = "SD";
+sd.dmaEnable = true;
+sd.MMC1.$assign = "MMC1";

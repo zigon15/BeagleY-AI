@@ -1,6 +1,7 @@
 #include <string.h>
 #include "command.h"
 #include "camera_controls.h"
+#include "vision.h"
 
 static bool number(const char **p, unsigned min, unsigned max, unsigned *out)
 {
@@ -126,6 +127,65 @@ static enum Input parse(CommandLine *line)
     if (!strcmp(s,"demo images")) return DEMO_IMAGES;
     if (!strcmp(s,"demo camera") || !strcmp(s,"demo dashboard")) return DEMO_CAMERA;
     if (!strcmp(s,"demo preview")) return DEMO_PREVIEW;
+    if (!strcmp(s,"demo yolo")) return DEMO_YOLO;
+    if (!strcmp(s,"demo segmentation") || !strcmp(s,"ai start")) return AI_START;
+    if (!strcmp(s,"ai stop")) return AI_STOP;
+    if (!strcmp(s,"ai status")) return AI_STATUS;
+    if (!strcmp(s,"ai alignment")) return AI_ALIGNMENT;
+    if (!strcmp(s,"ai bench")) return AI_BENCH;
+    if (!strcmp(s,"ai profile")) return AI_PROFILE;
+    if (!strcmp(s,"ai stats")) return AI_STATS;
+    if (!strcmp(s,"ai models") || !strcmp(s,"ai cache")) return AI_MODELS;
+    static const struct { const char *name; unsigned scene; } demos[] = {
+        {"demo faces",FACES},{"demo classify",CLASSIFY},{"demo pose",POSE},
+        {"demo tracking",TRACKING},{"demo depth",DEPTH},{"demo pose6d",POSE6D}
+    };
+    for (unsigned i = 0; i < sizeof(demos)/sizeof(*demos); ++i)
+        if (!strcmp(s,demos[i].name)) {
+            line->value = demos[i].scene;
+            return DEMO_VISION;
+        }
+    static const struct { const char *key; enum Input command; } switches[] = {
+        {"ai fullscreen ",AI_FULLSCREEN},{"ai overlay ",AI_OVERLAY},{"ai grid ",AI_GRID},
+        {"ai pixelate ",AI_PIXELATE},{"ai contours ",AI_CONTOURS}
+    };
+    for (unsigned i = 0; i < sizeof(switches)/sizeof(*switches); ++i) {
+        size_t len = strlen(switches[i].key);
+        if (strncmp(s,switches[i].key,len)) continue;
+        line->value = !strcmp(s+len,"on");
+        return line->value || !strcmp(s+len,"off") ? switches[i].command : UNKNOWN;
+    }
+    if (!strcmp(s,"ai freeze") || !strcmp(s,"ai resume")) {
+        line->value = s[3] == 'f';
+        return AI_FREEZE;
+    }
+    if (!strcmp(s,"ai palette gray") || !strcmp(s,"ai palette color")) {
+        line->value = s[11] == 'g';
+        return AI_PALETTE;
+    }
+    if (!strncmp(s,"ai line ",8)) {
+        const char *p = s+8;
+        return number(&p,1,99,&line->value) && !*p ? AI_LINE : UNKNOWN;
+    }
+    if (!strncmp(s,"ai lens ",8)) {
+        const char *p = s+8;
+        if (!strcmp(p,"default")) {
+            memset(line->lens,0,sizeof(line->lens));
+            return AI_LENS;
+        }
+        for (unsigned i = 0; i < 4; ++i)
+            if (!number(&p,i<2 ? 50 : 0,i<2 ? 4096 : i==2 ? 639 : 359,&line->lens[i]) ||
+                (i<3 && *p++ != ' ')) return UNKNOWN;
+        return *p ? UNKNOWN : AI_LENS;
+    }
+    if (!strcmp(s,"ai threshold")) {
+        line->value = 0; /* query */
+        return AI_THRESHOLD;
+    }
+    if (!strncmp(s,"ai threshold ",13)) {
+        const char *p = s+13;
+        return number(&p,1,100,&line->value) && !*p ? AI_THRESHOLD : UNKNOWN;
+    }
     if (!strncmp(s,"camera ",7)) {
         s += 7;
         if (!strcmp(s,"probe")) return CAM_PROBE;
